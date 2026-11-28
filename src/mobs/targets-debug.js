@@ -6,9 +6,11 @@
 // The overlay shows the selection — a block, an area on the ground or
 // on a wall, a volume — as a single translucent green box in its own
 // extent, outlined by its 12 subtle edges, and the planned path in the
-// same green — as floor squares while the mob walks, as cubes when it
-// moves in 3D, and as cubes on the very steps where a ground plan changes
-// level. The targeted mob is painted green too. A
+// same green — floor slabs where a dry mob holds its level, green cubes on
+// dry level changes (up or down) and for 3D movers, half-height boxes
+// centred on the liquid surface for wet legs (see nav-debug.js: one rule
+// for every nav overlay). Only the unconsumed tail draws: cells behind
+// the mob disappear as it walks. The targeted mob is painted green too. A
 // target with no path is refused at once; an arrival clears the overlay;
 // a C press while a mob walks cancels everything.
 //
@@ -29,18 +31,20 @@ import {
   PHASE, createDebugState, startSelection, updateSelection, closeSelection,
   selectionBounds, cancelDebugState, cellChecksum, TINT,
 } from "./targets-debug-state.js";
+import {
+  NAV_OVERLAY_MIN, NAV_OVERLAY_MAX, nextNavCap,
+  eachNavKind, navCellPose, remainingNavCells,
+} from "./nav-debug.js";
 
 // The overlay: the green cells (the path) and the box (the selection,
 // outlined by its edges). The cell mesh grows with the path; the box
 // and its edges are single meshes whatever the selection's size.
-const OVERLAY_MIN = 8192;
-const OVERLAY_MAX = 262144;
-// The floor square a walking path is drawn with: a thin slab on the
-// cell's floor, so the trail reads on the ground.
-const PATH_SLAB = 0.06;
-// The path slab and the selection box float a hair off the surfaces they
-// sit on: no face is exactly coplanar with the terrain, so none of them
-// fights it.
+// Slab/cube geometry and the slab-vs-level-change rule live in nav-debug.js
+// (shared with the soak overlay); only the selection box keeps local lifts.
+const OVERLAY_MIN = NAV_OVERLAY_MIN;
+const OVERLAY_MAX = NAV_OVERLAY_MAX;
+// The selection box floats a hair off the surfaces it sits on: no face is
+// exactly coplanar with the terrain, so none of them fights it.
 const SHEET_LIFT = 0.002;
 // The edges float a hair outside the box's own faces: polygon offset
 // does not apply to lines, so this geometric pad is what keeps an edge
@@ -131,10 +135,7 @@ function makeOverlay(n) {
 
 // The mesh grows with the path: a longer plan needs more instances.
 function ensureCapacity(n) {
-  if (n <= capacity) return;
-  let next = capacity || OVERLAY_MIN;
-  while (next < n) next *= 2;
-  next = Math.min(next, OVERLAY_MAX);
+  const next = nextNavCap(capacity, n);
   if (next === capacity) return;
   const old = overlay;
   overlay = makeOverlay(next);
@@ -190,25 +191,17 @@ function refreshOverlay() {
   signature = sig;
   const m = new THREE.Matrix4();
   let n = 0;
-  // The path: floor squares for a mob that walks, cubes for a 3D one. A
-  // ground plan draws its level changes as cubes too: a cell whose level
-  // differs from the previous one is a step, so it reads as a 1-block
-  // cube; the rest stays a floor slab.
-  let prevY = null;
-  for (const c of path) {
-    if (n >= capacity) break;
-    const step = state.pathFlat ? (prevY != null && c.y !== prevY) : true;
-    if (!step) {
-      m.makeScale(1, PATH_SLAB, 1);
-      // The slab floats a hair above the cell's floor: its own bottom
-      // face never shares the terrain's.
-      m.setPosition(c.x + 0.5, c.y + SHEET_LIFT + PATH_SLAB / 2, c.z + 0.5);
-    } else {
-      m.makeTranslation(c.x + 0.5, c.y + 0.5, c.z + 0.5);
-    }
-    prevY = c.y;
+  // The path: one rule behind every nav overlay (see nav-debug.js) —
+  // floor slabs while the level holds, green cubes on level changes
+  // (up or down, dry or wet) and for 3D movers. Only the unconsumed tail
+  // draws (see tickTargetDebug: state.path is already sliced).
+  eachNavKind(path, !state.pathFlat, (kind, c) => {
+    if (n >= capacity) return;
+    const p = navCellPose(c, kind);
+    if (p.cube) m.makeTranslation(p.px, p.py, p.pz);
+    else { m.makeScale(p.sx, p.sy, p.sz); m.setPosition(p.px, p.py, p.pz); }
     overlay.setMatrixAt(n++, m);
-  }
+  });
   overlay.count = n;
   overlay.instanceMatrix.needsUpdate = true;
   overlay.visible = n > 0;
@@ -295,7 +288,7 @@ export function tickTargetDebug(camera) {
     refreshOverlay();
     return;
   }
-  state.path = mob.nav.path;
+  state.path = remainingNavCells(mob);
   state.pathFlat = !mob.nav.moves3D;
   refreshOverlay();
 }

@@ -3,6 +3,14 @@
 // displacement primitives (open roam, wall-follow, 1-wide, 2-wide) along
 // the planned cells, so no new locomotion code is introduced.
 //
+// Debug rendering (one rule, see nav-debug.js): 3D strategies draw cubes
+// everywhere; otherwise dry cells draw a floor slab while they hold their
+// level and a green cube on any level change (down or up), while wet cells
+// draw a half-height box centred on their liquid surface (cruise, shore,
+// air-exit and water-landing legs alike). Only the unconsumed tail
+// (path.slice(nav.index)) draws, so walked cells disappear as the mob
+// advances.
+//
 // Two registries keep the engine generic:
 //   - traversal strategies (this file): how a mob crosses the world.
 //     Each strategy owns its neighbour rule; the planner only knows
@@ -96,6 +104,9 @@ function floatStep(ctx, from, x, z) {
     }
     // Shore exit: a dry landing at most at the water surface level, within
     // the step-down bound; the executor performs the physical hop onto it.
+    // The overlay reads this landing flat (slab): the mob hops out onto
+    // the shore — a dry landing below the surface (the air-exit fall)
+    // keeps the drop cube.
     const g = groundBelow(cx, from.y + 1, cz);
     if (g == null || from.surface == null || g > from.surface + SHORE_EXIT_EPS) return null;
     if (g < from.y - (mob.maxDrop ?? 1) - 1e-3) return null;
@@ -146,15 +157,19 @@ function floatStartCell(mob) {
 registerTraversalStrategy({
   key: "float-walk",
   capabilities: ["walk", "float"],
-  // Flat for execution and the green overlay: the surface path is drawn
-  // as floor squares at the planned float levels.
+  // Flat for execution; the green overlay draws wet legs as half-height
+  // boxes centred on the liquid surface (never at the floating feet
+  // level) and dry legs as slabs/cubes — the one nav-debug.js rule
+  // shared with ground walk (see the module header).
   moves3D: false,
   startCell: floatStartCell,
   neighbors: floatWalkNeighbors,
 });
 
 // Ground walk: flat and step-down ground only (never up — walkers have
-// no jump capability yet), dry feet, body and headroom clear. Diagonal
+// no jump capability yet), dry feet, body and headroom clear. All its
+// cells are dry, so the overlay draws slabs on the level and cubes on
+// changes — the one nav-debug.js rule. Diagonal
 // moves never cut a corner: both orthogonal neighbours must walk from
 // the same node, so corridors stay cardinal — and a corner (lone-tread,
 // vector-driven) diagonal must sweep clear: no solid in either corner
@@ -250,6 +265,15 @@ export const NAV_SAME_ROUTE = 1.0;
 
 function cellKey(c) {
   return `${c.x},${c.y},${c.z}`;
+}
+
+// A planned cell: position plus the traversal regime. Wet nodes (float
+// legs: cruise, entry, air-exit, water landing) carry their liquid
+// surface so the debug overlay can straddle it; dry nodes carry neither.
+// Stable shape — every plan, every strategy, every test.
+function planCell(node) {
+  const wet = node.wet === true;
+  return { x: node.x, y: node.y, z: node.z, wet, surface: wet ? (node.surface ?? null) : null };
 }
 
 function resolveCapabilities(mob, opts = {}) {
@@ -436,7 +460,7 @@ function planToGoals(mob, opts, goalCells, tier) {
   const goals = new Set(goalCells.map(cellKey));
   const moves3D = !!strategy.moves3D;
   if (goals.has(cellKey(start))) {
-    return { cells: [start], goalCells, goal: start, cost: 0, tier, moves3D };
+    return { cells: [planCell(start)], goalCells, goal: start, cost: 0, tier, moves3D };
   }
   const ctx = makeCtx(mob, mob.maxDrop ?? 1, opts.obstacles ?? null);
   // Search radius: the target plus a margin, bounded.
@@ -459,7 +483,7 @@ function planToGoals(mob, opts, goalCells, tier) {
       const cells = [];
       let node = cur.node;
       while (node) {
-        cells.push({ x: node.x, y: node.y, z: node.z });
+        cells.push(planCell(node));
         node = came.get(cellKey(node));
       }
       cells.reverse();

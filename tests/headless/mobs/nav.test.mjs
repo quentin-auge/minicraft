@@ -81,8 +81,8 @@ floor(-6, -6, 10, 10);
   const p = plan(mob, target);
   assert.ok(p, "straight: a path exists");
   assert.deepEqual(p.goal, { x: 5, y: 1, z: 0 }, "straight: goal is the cell on top of the block");
-  assert.deepEqual(p.cells[0], { x: 0, y: 1, z: 0 }, "straight: starts at the mob's cell");
-  assert.deepEqual(p.cells[p.cells.length - 1], { x: 5, y: 1, z: 0 });
+  assert.deepEqual(p.cells[0], { x: 0, y: 1, z: 0, wet: false, surface: null }, "straight: starts at the mob's cell");
+  assert.deepEqual(p.cells[p.cells.length - 1], { x: 5, y: 1, z: 0, wet: false, surface: null });
   assert.equal(p.moves3D, false, "straight: the ground walk plans a flat path");
   // 5 cells across with diagonals allowed: 6 nodes.
   assert.equal(p.cells.length, 6, `straight: shortest path (${p.cells.length} nodes)`);

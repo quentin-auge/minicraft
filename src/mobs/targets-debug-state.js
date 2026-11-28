@@ -86,13 +86,17 @@ function bounds(state) {
 }
 
 // A checksum over a cell list: the overlay change detection has to catch
-// a reshape that keeps the cell count and the first cell.
+// a reshape that keeps the cell count and the first cell. Planned cells
+// may carry a fractional level (float feet) and a liquid surface — both
+// hashed at milli-block precision, since the integer truncation of ^
+// would hide a pure float-level shift on the same x/z cells.
 export function cellChecksum(cells) {
   let h = 2166136261;
   for (const c of cells) {
     h = Math.imul(h ^ c.x, 16777619);
     h = Math.imul(h ^ c.y, 16777619);
     h = Math.imul(h ^ c.z, 16777619);
+    h = Math.imul(h ^ Math.round((c.surface ?? c.y) * 1000), 16777619);
   }
   return h >>> 0;
 }
