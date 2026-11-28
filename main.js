@@ -49,6 +49,7 @@ import { resetItems, select, selected, selectedId, initHotbarInput, setItem, get
 import { initMenu, enterGame, started, isLocked } from "./src/ui/menu.js";
 import { initHelp, openHelp } from "./src/ui/help.js";
 import { toggleDebug, tickDebug } from "./src/ui/debug.js";
+import { FEEL_SHIFT_MUL, FEEL_ATTACK, FEEL_RELEASE, fovFeelOffset, stepFeel } from "./src/fx/rocketfx.js";
 import { setLiquidFogOverride } from "./src/core/textures.js";
 import { tickWaterFog, eyeMediumId } from "./src/render/waterfog.js";
 import { tickSky } from "./src/render/sky.js";
@@ -90,7 +91,7 @@ import {
 import { setMobExtraSolid } from "./src/mobs/step.js";
 import {
   initRocket, resetRocket, tickRocket, rocketTakesOver, mobFadeOp,
-  rocketEditingBlocked, rocketSolidAt, rocketFlying, rocketSpeed, rocketClampEye, carryRiders,
+  rocketEditingBlocked, rocketSolidAt, rocketFlying, rocketSpeed, rocketThrustF, rocketBrakeF, carryRiders,
 } from "./src/vehicles/rocket.js";
 import { initHomingTnt, fireHomingTnt, tickHomingTnt, clearHomingTnt } from "./src/mobs/homing.js";
 import { enterEndMobs, clearEndMobs, clearEndermenDim, tickEndMobs, notifyEndermanVoxelChange, teleportBlastEndermen, dragonHealth, setDragonVictoryHook, setMobSeed } from "./src/mobs/end.js";
@@ -299,6 +300,12 @@ const BLAST_T = MEGA_BLAST_T;
 // Last-blast FOV kick decays back to 75 on sim-time.
 let fovKickV = 0;
 const BASE_FOV = 75;
+// Pilot-eye FOV feel (FOV-only: the eye never moves): one hardcoded law —
+// a speed ramp (light at 60, hard at 1000) plus a regime-scaled command
+// punch, eased toward its target; Shift hurries the chase.
+// Chasing FOV offset (degrees). Gated with the target below (dt 0 freezes
+// it mid-pause like the kick).
+let feelFov = 0;
 function fireMegaOverlay(flash, veil) {
   if (!megaFlashEl) megaFlashEl = document.getElementById("blastFlash");
   if (!megaVeilEl) megaVeilEl = document.getElementById("fireVeil");
@@ -355,13 +362,23 @@ function updateCamera(dt = 0) {
   // skips the block entirely, freezing the frame instead of settling it).
   if (dt > 0) {
     // FOV kick: brief wide-angle souffle on point-blank ignition, eased
-    // back to base on sim-time (pause freezes it mid-kick).
+    // back to base on sim-time (pause freezes it mid-kick). The shipped
+    // feel rides on top, gated on flight: eased by the already gliding
+    // speed and command levels plus its own chase (hotter variants converge
+    // slower), so no pop and no extra state beyond one scalar.
+    const feelTarget = rocketFlying() ? fovFeelOffset(rocketSpeed(), rocketThrustF(), rocketBrakeF()) : 0;
+    // Sprint hurries the chase (same target, faster arrival) — the boost key
+    // doubles as the feel accelerator.
+    const rateMul = isSprint(keys) ? FEEL_SHIFT_MUL : 1;
+    feelFov = stepFeel(feelFov, feelTarget, dt, FEEL_ATTACK * rateMul, FEEL_RELEASE * rateMul);
+    const breath = feelFov;
+    const target = BASE_FOV + breath;
     if (fovKickV > 0) {
       fovKickV = Math.max(0, fovKickV - dt * (5 / 0.3));
-      camera.fov = BASE_FOV + fovKickV;
+      camera.fov = target + fovKickV;
       camera.updateProjectionMatrix();
-    } else if (camera.fov !== BASE_FOV) {
-      camera.fov = BASE_FOV;
+    } else if (camera.fov !== target) {
+      camera.fov = target;
       camera.updateProjectionMatrix();
     }
   }
@@ -376,10 +393,8 @@ function updateCamera(dt = 0) {
     camera.position.y += Math.sin(st * 71.9) * 0.6 * sh;
     camera.position.z += Math.sin(st * 59.7 + 2.1) * 0.6 * sh;
   }
-  // Rocket eye breathing (flight only): the eye dips/rises with the
-  // climb/sink for the accel/decel feel, clamped so it never enters the
-  // hull — no horizontal trail, so the pilot turns in place at any speed.
-  rocketClampEye(camera.position);
+  // The pilot eye stays exactly at the pilot: the FOV strategies above
+  // carry the whole speed feel, so no eye offset survives in flight.
 }
 
 let worldReady = false;

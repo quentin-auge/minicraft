@@ -278,7 +278,7 @@ const RENDERERS = {
 //              pool routing by source family
 //   vel        the emitter velocity the cloud drifts with (carve follows
 //              the vessel instead of hanging in world space)
-//   variant    the E-cycled impact variant key (see CARVE_IMPACT_VARIANTS):
+//   variant    the selectable impact variant key (see CARVE_IMPACT_VARIANTS):
 //              only the layers carrying one of its tags play (untagged
 //              layers always play)
 //
@@ -294,7 +294,7 @@ export function playFx(key, ctx = {}) {
   // The landing's surrounding cloud is the single shipped halo: its layers
   // play after the effect's own, with the same scale.
   const halo = effect.halo ? ROCKET_FX_HALOS[ROCKET_FX_HALO_KEYS[0]] : null;
-  // The E-cycled impact variant: only the layers carrying one of its tags
+  // The selectable impact variant: only the layers carrying one of its tags
   // play, so the pilot tunes fire+cubes+ring against cubes alone.
   const tags = ctx.variant ? new Set(CARVE_IMPACT_VARIANTS[ctx.variant]?.tags ?? []) : null;
   const layers = [...effect.layers.filter((l) => !tags || !l.tag || tags.has(l.tag)), ...(halo ? halo.layers : [])];

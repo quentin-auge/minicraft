@@ -15,7 +15,7 @@ import {
   FX_LAYER_KINDS, FX_PLACES,
   fxScale, speedFactor, resolveLayer, validateRocketFx, exposedFaces,
   landingRingPoints, coneSpreadK, coneBaseMul,
-  CAM_LAG_TAU, CAM_LAG_MAX, CAM_LAG_STEPS, camLagOffset, pullEyeFree,
+  FEEL_RAMP_MAX, FEEL_RAMP_REF, FEEL_PUNCH_MAX, FEEL_ATTACK, FEEL_RELEASE, FEEL_SHIFT_MUL, fovFeelOffset, stepFeel,
   CARVE_DEBRIS_HALF, CARVE_IMPACT_VARIANTS, CARVE_IMPACT_VARIANT_ORDER, CARVE_IMPACT_VARIANT_DEFAULT,
 } from "../../../src/fx/rocketfx.js";
 import { BLOCK_DEBRIS_COLORS, BLOCK_DEBRIS_UNLIT, srgbToLinear } from "../../../src/core/blocks.js";
@@ -188,7 +188,7 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
       assert.ok(impact.layers.some((l) => l.tag === tag), `${key}: tag ${tag} names an impact layer`);
     }
   }
-  assert.deepEqual(CARVE_IMPACT_VARIANT_ORDER, ["fireCubesRing", "debrisOnly"], "E cycles the full look and cubes alone");
+  assert.deepEqual(CARVE_IMPACT_VARIANT_ORDER, ["fireCubesRing", "debrisOnly"], "the registry lists the full look and cubes alone");
   assert.equal(CARVE_IMPACT_VARIANT_DEFAULT, "fireCubesRing", "fire + cubes + ring ship");
   assert.deepEqual(CARVE_IMPACT_VARIANTS.fireCubesRing.tags, ["fire", "debris", "ring"], "the default plays fire, cubes and ring");
   assert.deepEqual(CARVE_IMPACT_VARIANTS.debrisOnly.tags, ["debris"], "the spare variant plays cubes alone");
@@ -515,52 +515,49 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(rocket2.includes("countdownEl.textContent !== t"), "the overlay writes on change only");
 }
 
-// --- the velocity camera lag -------------------------------------------------
+// --- the pilot-eye FOV feel --------------------------------------------------
 {
-  // Shipped trail: a fraction-of-a-frame lag, hard-capped below the eye
-  // height so the pull-back always has room above the hull floor.
-  assert.equal(CAM_LAG_TAU, 0.012, "the trail reads a speed slice");
-  assert.equal(CAM_LAG_MAX, 1.6, "the cap stays under the eye height");
-  assert.equal(CAM_LAG_STEPS, 8, "the pull-back walks a short ladder");
-  // Zero speed holds level; the trail points back along the motion.
-  assert.deepEqual(camLagOffset(0, 0, 0), { x: 0, y: 0, z: 0 }, "rest holds level");
-  const up = camLagOffset(0, 360, 0);
-  assert.ok(near(up.x, 0) && up.y < 0 && near(up.z, 0), `climb trails down (${up.y})`);
-  const dive = camLagOffset(0, -100, 30);
-  assert.ok(near(dive.x, 0) && dive.y > 0 && dive.z < 0, "a dive trails up and back");
-  // Length grows with speed, then saturates at the cap.
-  const len = (o) => Math.hypot(o.x, o.y, o.z);
-  const slow = camLagOffset(0, 30, 0);
-  assert.ok(near(len(slow), 30 * CAM_LAG_TAU), `planet cruise trails (${len(slow)})`);
-  const cruise = camLagOffset(0, 60, 0);
-  assert.ok(len(cruise) > len(slow) && len(cruise) < CAM_LAG_MAX, "boost trails further, uncapped");
-  const warp = camLagOffset(0, 360, 0);
-  assert.ok(near(len(warp), CAM_LAG_MAX), "deep-space boost saturates the cap");
-  const warp2 = camLagOffset(200, 200, 200);
-  assert.ok(len(warp2) <= CAM_LAG_MAX + 1e-12, "the cap holds diagonally");
-  assert.deepEqual(camLagOffset(NaN, 0, 0), { x: 0, y: 0, z: 0 }, "NaN velocity holds level");
-  // pullEyeFree: a free candidate passes through untouched.
-  const free = () => false;
-  assert.deepEqual(pullEyeFree(1, 2, 3, 0, 1.62, 0, free), { x: 1, y: 2, z: 3 }, "free eye untouched");
-  // A solid candidate is pulled back to the first free rung: the floor of a
-  // 1-block ship (solid below y = 1) keeps an eye at 1.62 from ever dipping in.
-  const floorSolid = (x, y, z) => y < 1;
-  const held = pullEyeFree(0, 1.62 - 1.2, 0, 0, 1.62, 0, floorSolid);
-  assert.ok(held.y >= 1, `the eye stops above the floor (${held.y})`);
-  assert.ok(held.y < 1.62, "the eye still trails down");
-  // An eye buried past every rung falls back to the pilot eye (boarding
-  // keeps it out of hull solids).
-  const allSolid = () => true;
-  assert.deepEqual(pullEyeFree(0, 0, 0, 0, 1.62, 0, allSolid), { x: 0, y: 1.62, z: 0 }, "no rung free falls back");
-  // Wiring: the runtime clamps the eye through the hull test; the loop
-  // applies it after the sim move (no stale frame under a fast hull).
+  // One hardcoded law: ramp with the speed, punch with the commanded push.
+  assert.equal(FEEL_RAMP_MAX, 24, "the ramp opens widest in the void");
+  assert.equal(FEEL_RAMP_REF, 1000, "the ramp reads full at void cruise");
+  assert.equal(FEEL_PUNCH_MAX, 20, "the punch hits hardest on boost");
+  assert.equal(FEEL_ATTACK, 10, "the chase hurries up");
+  assert.equal(FEEL_RELEASE, 3, "the drift-back settles within a second");
+  assert.equal(FEEL_SHIFT_MUL, 2.5, "Shift hurries the chase two-and-a-half-fold");
+  assert.equal(fovFeelOffset(1000, 2, 0), 44, "void boost opens full");
+  assert.equal(fovFeelOffset(0, 0, 0), 0, "rest holds flat");
+  assert.ok(near(fovFeelOffset(60, 2, 0), 24 * 0.06 + 20 * (0.15 + 0.85 * 60 / 500)), "overworld taps stay light");
+  assert.ok(fovFeelOffset(60, 2, 0) < 7, "the feel stays readable at 60");
+  assert.equal(fovFeelOffset(2000, 2, 0), 44, "past the void the ramp clamps");
+  assert.equal(fovFeelOffset(NaN, 0, 0), 0, "NaN speed holds flat");
+  // stepFeel: fast chase on the way up, slow drift back — frozen at dt 0,
+  // exact on Infinity rates (the light feels track their signals directly).
+  const atk = stepFeel(0, -1, 1 / 60, 6, 1.5);
+  assert.ok(near(atk, -6 / 60), `the chase runs at the attack rate (${atk})`);
+  const rel = stepFeel(-1, 0, 1 / 60, 6, 1.5);
+  assert.ok(near(rel, -1 + 1.5 / 60), `the drift-back runs at the release rate (${rel})`);
+  const rev = stepFeel(0.9, -1, 1 / 60, 6, 1.5);
+  assert.ok(near(rev, 0.9 - 1.9 * 6 / 60), `reversals re-chase at once (${rev})`);
+  assert.equal(stepFeel(0.5, -1, 0, 6, 1.5), 0.5, "dt 0 freezes");
+  assert.equal(stepFeel(0.3, -1, 1 / 60, Infinity, Infinity), -1, "Infinity rates track exactly");
+  let s = 0;
+  for (let i = 0; i < 600; i++) s = stepFeel(s, -0.5, 1 / 60, 6, 1.5);
+  assert.ok(near(s, -0.5), `the chase converges (${s})`);
+  assert.equal(stepFeel(-0.2, -1, 10, 6, 1.5), -1, "huge dt lands exactly");
+  // Wiring: the runtime feeds the shipped feel with speed and command, and
+  // the loop refreshes post-sim (no stale frame under a fast hull).
   const rocket3 = readFileSync(fileURLToPath(new URL("../../../src/vehicles/rocket.js", import.meta.url)), "utf8");
-  assert.ok(rocket3.includes("export function rocketClampEye(eye)"), "the eye clamp is exported");
-  assert.ok(rocket3.includes("camLagOffset(0, rvel.y, 0)"), "the clamp breathes vertically only: no positional swing on turns");
-  assert.ok(rocket3.includes("pullEyeFree("), "the clamp pulls back out of hull solids");
+  assert.ok(rocket3.includes("export function rocketThrustF()"), "the gliding climb push is exported for the punch");
+  assert.ok(rocket3.includes("export function rocketBrakeF()"), "the gliding descent push is exported for the punch");
   const mainSrc = readFileSync(fileURLToPath(new URL("../../../main.js", import.meta.url)), "utf8");
+  assert.ok(mainSrc.includes("fovFeelOffset(rocketSpeed(), rocketThrustF(), rocketBrakeF())"), "the loop feeds speed and command to the hardcoded feel");
+  assert.ok(!mainSrc.includes('"KeyE"'), "no feel toggle survives on E");
+  assert.ok(!mainSrc.includes("FOV_FEELS"), "no feel registry survives");
+  assert.ok(!mainSrc.includes("| feel "), "no feel pick survives in the HUD");
+  assert.ok(mainSrc.includes("const rateMul = isSprint(keys) ? FEEL_SHIFT_MUL : 1"), "Shift hurries the chase at the loop");
+  assert.ok(mainSrc.includes("feelFov = stepFeel(feelFov, feelTarget, dt, FEEL_ATTACK * rateMul, FEEL_RELEASE * rateMul)"), "the loop chases with the Shift-scaled rates");
   assert.ok(mainSrc.includes("updateCamera(simActive ? dt : 0);\n  updateBossBar();"), "the camera refreshes post-sim");
-  assert.ok(mainSrc.includes("rocketClampEye(camera.position)"), "the loop clamps the eye");
+  assert.ok(!mainSrc.includes("rocketClampEye"), "no eye offset survives in flight");
   assert.ok(!mainSrc.includes("isLagPresetCode"), "no lag key binding survives");
 }
 

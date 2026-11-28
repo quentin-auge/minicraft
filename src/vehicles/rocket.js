@@ -41,7 +41,7 @@ import { rideSigFromKey } from "../world/portalfills.js";
 import { severHook } from "../player/hook.js";
 import { refreshBlocks, queueRefreshBlocks } from "../render/mesher.js";
 import { ORDERS } from "../render/orders.js";
-import { exposedFaces, speedFactor, countdownFactor, fxScale, camLagOffset, pullEyeFree, CARVE_IMPACT_VARIANT_DEFAULT } from "../fx/rocketfx.js";
+import { exposedFaces, speedFactor, countdownFactor, fxScale, CARVE_IMPACT_VARIANT_DEFAULT } from "../fx/rocketfx.js";
 import { playFx } from "../fx/rocketimpact.js";
 import { shiftFollowDebris } from "../fx/particles.js";
 import { REACTOR_SETUP, mergeReactors } from "./reactors.js";
@@ -89,8 +89,9 @@ const TRAUMA_DECAY = 1.4;
 const TREMOR_TRACK = TRAUMA_DECAY * 0.12;
 const ACCEL = 26;
 // Opposition brake rate (1/s): extra thrust when pushing against the motion
-// (Up while falling, Down while climbing), so a void-speed inversion takes
-// ~1 s while the base caps barely feel it.
+// (Up while falling, Down while climbing), linear to the base envelope and
+// square-root past it (see BRAKE_REF/brakeOpp) — a void-speed inversion
+// glides in ~4 s while the base caps feel exactly as before.
 const BRAKE_K = 1.5;
 // Liftoff burn: the old instant 5.2 kick as a real 0.2 s push at ACCEL, so
 // the exhaust burns exactly while the hull accelerates off the pad.
@@ -99,6 +100,11 @@ const LAUNCH_BURN = 0.2;
 const THRUST_RAMP = 8;
 const MAX_SPEED = FLY * 3;
 const BOOST_SPEED = FLY * 6;
+// Base-envelope boundary for the opposition brake below: linear at and
+// under it (today's feel, untouched), square-root past it — high-speed
+// inversions glide instead of slamming, while the stop time grows
+// sublinearly (never the ~14 s of a pure engine-rate stop from void speed).
+const BRAKE_REF = BOOST_SPEED;
 // Absolute vertical ceiling in the void: the boosted void cap would read
 // ~1125 at the shipped band, it is clipped to 1000 instead.
 const VOID_CAP = 1000;
@@ -442,25 +448,19 @@ export function rocketFlying() {
   return piloting && phase === "flight";
 }
 
-// Hull speed in blocks/s (magnitude of the flight velocity), for the debug HUD.
+// Hull speed in blocks/s (current velocity magnitude), for the debug HUD.
 export function rocketSpeed() {
   return rvel.length();
 }
 
-// Eye clamp for the pilot's camera while flying: breathes the eye vertically
-// with the climb/sink (the accel/decel feel, capped in length), then pulls
-// it back out of hull solids — so the eye never enters the hull, not even
-// the floor of a 1-block ship. No horizontal trail: the pilot turns in
-// place, whatever the speed. Mutates the eye in place, no-op outside flight.
-export function rocketClampEye(eye) {
-  if (dim !== "over" || !rocketFlying()) return eye;
-  const off = camLagOffset(0, rvel.y, 0);
-  if (off.x === 0 && off.y === 0 && off.z === 0) return eye;
-  const px = eye.x, py = eye.y, pz = eye.z;
-  const p = pullEyeFree(px + off.x, py + off.y, pz + off.z, px, py, pz,
-    (x, y, z) => rocketSolidAt(x, y, z));
-  eye.x = p.x; eye.y = p.y; eye.z = p.z;
-  return eye;
+// Gliding command pushes 0..2 (nominal 1, boosted 2 — ramped instead of
+// stepping, so the camera never feels a pop): the FOV punch feel reads
+// them. Only meaningful in flight.
+export function rocketThrustF() {
+  return thrustLevel;
+}
+export function rocketBrakeF() {
+  return brakeLevel;
 }
 
 // Extra collider consulted by physics while the hull is out of the store.
@@ -1370,6 +1370,14 @@ function holdForBlockedLanding() {
   toast("Can't land here: there are mobs");
 }
 
+// Opposition-brake magnitude for a head-on speed v: linear at and under the
+// base envelope (today's feel, untouched), square-root past it — the two
+// branches meet at BRAKE_REF, so high-speed inversions glide instead of
+// slamming while the stop time grows sublinearly.
+function brakeOpp(v) {
+  return v <= BRAKE_REF ? BRAKE_K * v : BRAKE_K * Math.sqrt(v * BRAKE_REF);
+}
+
 function tickFlight(dt) {
   _fwd.set(-Math.sin(yaw), 0, -Math.cos(yaw));
   _right.set(Math.cos(yaw), 0, -Math.sin(yaw));
@@ -1417,19 +1425,20 @@ function tickFlight(dt) {
     rvel.x += (_hv.x - rvel.x) * k;
     rvel.z += (_hv.z - rvel.z) * k;
     // Vertical stays acceleration-driven with the ramped cap, plus an
-    // opposition brake proportional to the speed: holding the thrust
-    // against the motion inverts fast even at void speed (~1 s from 800),
-    // while staying near-invisible around the base caps.
+    // opposition brake against the motion: linear to the base envelope,
+    // square-root past it (see brakeOpp) — a void-speed inversion glides
+    // instead of slamming, in ~4 s rather than the ~14 s of a pure
+    // engine-rate stop, while the base caps feel exactly as before.
     const accel = ACCEL * (1 + boostF);
     let upAccel = 0;
     let downAccel = 0;
     if (isUp(keys)) {
-      const opp = rvel.y < 0 ? BRAKE_K * -rvel.y : 0;
+      const opp = rvel.y < 0 ? brakeOpp(-rvel.y) : 0;
       rvel.y += (accel + opp) * dt;
       upAccel = accel;
     }
     if (isDown(keys)) {
-      const opp = rvel.y > 0 ? BRAKE_K * rvel.y : 0;
+      const opp = rvel.y > 0 ? brakeOpp(rvel.y) : 0;
       rvel.y -= (accel + opp) * dt;
       downAccel = accel;
     }
@@ -1450,7 +1459,7 @@ function tickFlight(dt) {
     if (Math.abs(target - thrustLevel) < 0.01) thrustLevel = target;
     const brakeTarget = downAccel / ACCEL;
     brakeLevel += (brakeTarget - brakeLevel) * Math.min(1, THRUST_RAMP * dt);
-    if (Math.abs(brakeTarget - brakeLevel) < 0.01) brakeLevel = brakeTarget;
+    if (Math.abs(brakeTarget - brakeLevel) < 0.01) brakeLevel = brakeLevel;
   } else {
     thrustLevel = 0;
     brakeLevel = 0;

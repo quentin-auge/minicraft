@@ -39,7 +39,7 @@ import { fileURLToPath } from "node:url";
   console.log("PASS rocketflight-debris-box");
 }
 
-// --- flight caps: soft decay both sides, no snap, proportional brake, v HUD ---
+// --- flight caps: soft decay both sides, no snap, hardcoded FOV feel, v HUD ---
 {
   const src = readFileSync(fileURLToPath(new URL("../../../src/vehicles/rocket.js", import.meta.url)), "utf8");
   assert.ok(!src.includes("if (rvel.y > cap) rvel.y = cap;"), "no hard snap survives");
@@ -47,8 +47,11 @@ import { fileURLToPath } from "node:url";
   assert.ok(src.includes("Math.max(cap, rvel.y - dec)"), "overspeed decays instead of snapping");
   assert.ok(src.includes("Math.min(-cap, rvel.y + dec)"), "underspeed decays instead of snapping");
   assert.ok(src.includes("BRAKE_K = 1.5"), "opposition brake ships at 1.5/s");
-  assert.ok(src.includes("BRAKE_K * -rvel.y"), "up-thrust brakes a fall proportionally");
-  assert.ok(src.includes("BRAKE_K * rvel.y"), "down-thrust brakes a climb proportionally");
+  assert.ok(src.includes("BRAKE_REF = BOOST_SPEED"), "the brake elbow sits at the base envelope");
+  assert.ok(src.includes("function brakeOpp(v)"), "the opposition law is one shared helper");
+  assert.ok(src.includes("v <= BRAKE_REF ? BRAKE_K * v : BRAKE_K * Math.sqrt(v * BRAKE_REF)"), "linear to the envelope, square-root past it");
+  assert.ok(src.includes("brakeOpp(-rvel.y)"), "up-thrust brakes a fall through the helper");
+  assert.ok(src.includes("brakeOpp(rvel.y)"), "down-thrust brakes a climb through the helper");
   assert.ok(!src.includes("rvel.x = cap") && !src.includes("rvel.z = cap"), "horizontal stays free of any cap");
   assert.ok(src.includes("VOID_CAP = 1000"), "void ceiling ships at 1000");
   assert.ok(src.includes("Math.min((MAX_SPEED + (BOOST_SPEED - MAX_SPEED) * boostF) * spaceF, VOID_CAP)"), "the vertical cap is clipped to the void ceiling");
@@ -56,8 +59,15 @@ import { fileURLToPath } from "node:url";
   assert.ok(src.includes("gapBelowFootprint(getBlock, origin.x, yBottom, origin.z, vesselBox, SPACE_BUFFER)"), "descent scans voxels under the footprint");
   assert.ok(src.includes("spaceFactorFromDist(Math.min(bodyGap, voxGap))"), "descent caps on the nearest surface, body or voxel");
   assert.ok(src.includes("export function rocketSpeed()"), "hull speed is exported for the HUD");
+  assert.ok(src.includes("export function rocketThrustF()"), "the gliding climb push is exported for the punch feel");
+  assert.ok(src.includes("export function rocketBrakeF()"), "the gliding descent push is exported for the punch feel");
   const main = readFileSync(fileURLToPath(new URL("../../../main.js", import.meta.url)), "utf8");
-  assert.ok(main.includes('" | v = " + Math.round(rocketFlying() ? rocketSpeed() : vel.length())'), "the debug HUD always shows the scalar speed");
+  assert.ok(main.includes('" | v = " + Math.round(rocketFlying() ? rocketSpeed() : vel.length())'), "the debug HUD shows the scalar speed, no feel pick");
+  // FOV-only: the eye never offsets, one hardcoded law, no key binding.
+  assert.ok(!main.includes('"KeyE"'), "E owns nothing, the feel is hardcoded");
+  assert.ok(main.includes("fovFeelOffset(rocketSpeed(), rocketThrustF(), rocketBrakeF())"), "the loop feeds speed and command to the hardcoded feel");
+  assert.ok(!main.includes("rocketClampEye"), "no eye offset survives in flight");
+  assert.ok(!src.includes("rocketClampEye"), "no dead clamp survives in the runtime");
   console.log("PASS rocketflight-softcap-hud");
 }
 

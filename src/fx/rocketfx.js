@@ -206,9 +206,9 @@ export const ROCKET_FX_EFFECTS = {
   // and a shock ring lying in the plane of the dominant contact normal, so
   // a wall hit throws its ring across the wall. The fire leads, the debris
   // follows through it, all at the true face positions (bbox–obstacle
-  // intersections). Each layer carries a variant tag (`tag`); the E-cycled
-  // `CARVE_IMPACT_VARIANTS` (fire+cubes+ring shipping, cubes-only spare)
-  // pick which tags play.
+// intersections). Each layer carries a variant tag (`tag`); the selectable
+// `CARVE_IMPACT_VARIANTS` (fire+cubes+ring shipping, cubes-only spare)
+// pick which tags play.
   impact: {
     key: "impact",
     label: "Debris + shock",
@@ -391,7 +391,7 @@ export const ROCKET_FX_EFFECTS = {
   },
 };
 
-// The E-cycled carve impact variants (HUD readout): each names the layer
+// The selectable carve impact variants: each names the layer
 // tags that play — untagged layers (none in `impact` today) always play.
 // `fireCubes` ships: voxel cubes plus the bow fire, nothing else.
 export const CARVE_IMPACT_VARIANTS = {
@@ -429,38 +429,46 @@ export function speedFactor(speed, refSpeed) {
   return Math.max(0, Math.min(1, speed / refSpeed));
 }
 
-// Velocity lag for the pilot's eye: the eye trails the hull against the
-// motion — the pre-space-boost feel — but the length is capped and the eye
-// is then pulled back out of hull solids (see pullEyeFree), so it never
-// reaches the hull floor, not even on a 1-block ship. Pure, so the
-// headless suite can pin it.
-// Fixed eye trail (three-free): the eye trails the hull against the motion,
-// capped in length and pulled back out of hull solids (see pullEyeFree), so
-// it never reaches the hull floor, not even on a 1-block ship. Pure, so the
-// headless suite can pin it.
-export const CAM_LAG_TAU = 0.012;
-export const CAM_LAG_MAX = 1.6;
-export const CAM_LAG_STEPS = 8;
-// Desired lag offset for a velocity: back along the motion, growing with
-// speed, saturated at the cap. Zero vector at rest.
-export function camLagOffset(vx, vy, vz) {
-  const s = Math.hypot(vx, vy, vz);
-  if (!(s > 0) || !Number.isFinite(s)) return { x: 0, y: 0, z: 0 };
-  const len = Math.min(s * CAM_LAG_TAU, CAM_LAG_MAX);
-  const k = -len / s;
-  return { x: vx * k, y: vy * k, z: vz * k };
+// Pilot-eye FOV feel (FOV-only: the eye never moves). One hardcoded law:
+// the ramp grows with the speed — light in the overworld (60 reads ~1.4°),
+// hard in the void (1000 reads the full 44°); the punch grows with the
+// commanded push (braking counts — it is a deceleration), scaled by the
+// regime so taps stay light at 60 and hit hard at 1000. Pure, so the
+// headless suite can pin the law.
+export const FEEL_RAMP_MAX = 24;
+export const FEEL_RAMP_REF = 1000;
+export const FEEL_PUNCH_MAX = 20;
+export const FEEL_ATTACK = 10;
+export const FEEL_RELEASE = 3;
+// Sprint multiplier on the chase rates: holding Shift (the boost signal)
+// hurries the FOV toward its target without moving the target itself.
+export const FEEL_SHIFT_MUL = 2.5;
+// Regime scale for the punch: a floor at rest so taps always read, full past
+// 500 blocks/s so the void hits hard while the overworld stays light.
+const PUNCH_REGIME_REF = 500;
+const PUNCH_REGIME_FLOOR = 0.15;
+function fovRamp(speed) {
+  if (!Number.isFinite(speed)) return 0;
+  return Math.max(0, Math.min(1, speed / FEEL_RAMP_REF)) * FEEL_RAMP_MAX;
 }
-// First free point walking from the lagged eye back to the pilot eye:
-// the candidate first (usually free, one lookup), then evenly spaced steps.
-// Falls back to the pilot eye, which boarding keeps out of hull solids.
-export function pullEyeFree(ex, ey, ez, px, py, pz, isSolid, steps = CAM_LAG_STEPS) {
-  const n = Math.max(1, Math.floor(steps));
-  for (let i = 0; i <= n; i++) {
-    const t = i / n;
-    const x = ex + (px - ex) * t, y = ey + (py - ey) * t, z = ez + (pz - ez) * t;
-    if (!isSolid(x, y, z)) return { x, y, z };
-  }
-  return { x: px, y: py, z: pz };
+function fovPunch(speed, upCmd, downCmd) {
+  const cmd = (Number.isFinite(upCmd) ? upCmd : 0) + (Number.isFinite(downCmd) ? downCmd : 0);
+  const regime = Number.isFinite(speed)
+    ? Math.max(PUNCH_REGIME_FLOOR, Math.min(1, PUNCH_REGIME_FLOOR + (1 - PUNCH_REGIME_FLOOR) * (speed / PUNCH_REGIME_REF)))
+    : PUNCH_REGIME_FLOOR;
+  return Math.max(0, Math.min(1, cmd / 2)) * regime * FEEL_PUNCH_MAX;
+}
+// Desired FOV offset (degrees): the ramp reads the speed, the punch reads
+// the commanded push scaled by the regime.
+export function fovFeelOffset(speed, upCmd, downCmd) {
+  return fovRamp(speed) + fovPunch(speed, upCmd, downCmd);
+}
+// One feel step toward the target: fast chase on the way up, slow drift
+// back — direction reversals re-chase at once since |target| jumps.
+export function stepFeel(prev, target, dt, attack, release) {
+  const rate = Math.abs(target) > Math.abs(prev) ? attack : release;
+  const k = dt <= 0 ? 0 : Math.min(1, rate * dt);
+  return prev + (target - prev) * k;
 }
 
 // The effective props of a layer: the ramp added, the live smoke Y
