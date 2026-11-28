@@ -1678,22 +1678,6 @@ function loop(now) {
       else if (flyOn) updateFly(dt);
       else updatePlayer(dt);
     }
-    // Held-mob pose: pinned in front of the eye every sim frame while held
-    // (hook flights position the mob themselves; held is null then), kept
-    // at the master held alpha (after displacement-color, which reassigns
-    // paintable materials every tick). While the rocket takes over, the held
-    // mob fades on the shared hull curve instead, aligned with the vessel.
-    const heldPose = heldMob();
-    if (heldPose) {
-      camera.getWorldDirection(_hookDir);
-      tickHeld(
-        { x: camera.position.x, y: camera.position.y, z: camera.position.z },
-        { x: _hookDir.x, y: _hookDir.y, z: _hookDir.z },
-        player.yaw,
-      );
-      if (rocketTakesOver()) setMobAlphaFaded(heldPose, HELD_ALPHA * mobFadeOp());
-      else setMobAlpha(heldPose, HELD_ALPHA);
-    }
     // Per-dimension floor, bounded dims only (overworld: below -20 means out
     // of the world, so respawn). respawnY: null (TNT sky) means no floor: the
     // fall never ends. A piloting player never respawns — the rocket dives
@@ -1925,6 +1909,24 @@ function loop(now) {
   // the camera for a frame. FOV kick and trauma still run once per frame.
   updateCamera(simActive ? dt : 0);
   updateBossBar();
+  // Held-mob pose, pinned after the camera refresh: in front of the fresh
+  // eye every frame while held (hook flights position the mob themselves;
+  // held is null then), so the hand never trails the eye by a frame — no
+  // sink/rise under thrust, no sideways slide while running or flying. Kept
+  // at the master held alpha (after displacement-color, which reassigns
+  // paintable materials every tick). While the rocket takes over, the held
+  // mob fades on the shared hull curve instead, aligned with the vessel.
+  const heldPose = heldMob();
+  if (heldPose) {
+    camera.getWorldDirection(_hookDir);
+    tickHeld(
+      { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+      { x: _hookDir.x, y: _hookDir.y, z: _hookDir.z },
+      player.yaw,
+    );
+    if (rocketTakesOver()) setMobAlphaFaded(heldPose, HELD_ALPHA * mobFadeOp());
+    else setMobAlpha(heldPose, HELD_ALPHA);
+  }
   if (!isLocked()) chainResetOnUnlock(chain);
   // Suspended while a travel transition owns the loader: streaming around
   // the stale position inside the new dimension's bounds would generate and

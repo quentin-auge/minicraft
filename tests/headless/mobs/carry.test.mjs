@@ -3,6 +3,8 @@
 // solidity arrives as an injected isSolidAt predicate, bodies as duck-typed
 // {pos, hw, h} (pos.set only where mutated).
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import {
   rayAabbT, mobHitOffset, mobCenterOffset, mobBlockedBySolid, pickMob,
   GRAB_SCALE_RATE, GRAB_SCALE_T0, GRAB_SCALE_MIN, GRAB_SCALE_MAX, grabScale,
@@ -424,5 +426,13 @@ spotClose(mobReleaseSpot(soloSlab, 0.3, 1, 0, 5, 0, [0, 1, 0]), 0.5, 6.001, 0.5)
 }
 // Fully peer-vetoed: null, the caller keeps holding (or reports No spot).
 assert.equal(mobReleaseSpot(soloSlab, 0.3, 1, 0, 5, 0, [0, 1, 0], () => false), null);
+
+{
+  // Hand wiring: the hold pose pins after the late camera refresh, never on
+  // the stale pre-camera eye — the hand cannot trail the eye by a frame, so
+  // no sink/rise under thrust and no sideways slide while running or flying.
+  const mainSrc = readFileSync(fileURLToPath(new URL("../../../main.js", import.meta.url)), "utf8");
+  assert.ok(mainSrc.indexOf("tickHeld(") > mainSrc.indexOf("updateCamera(simActive ? dt : 0);"), "the hold pose pins after the camera refresh");
+}
 
 console.log("carry.test.mjs: ok");
