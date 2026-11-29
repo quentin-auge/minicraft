@@ -7,7 +7,9 @@
 // then quit to roam at a deflected heading (or keep riding when boxed in).
 // The legacy rigs below pin the pre-budget ride (mob.pinWallRide: always
 // latch, never expire) so they assert geometry, not probability; the
-// entry/budget/keep-riding rigs at the end run unpinned. Junctions keep
+// entry/budget/keep-riding rigs at the end run unpinned (a vanished wall
+// still releases even a pinned ride — pin only skips the entry draw and
+// the roam-clock budget, never the wall-gone abandon). Junctions keep
 // the same physical wall (forced, straights first); wall ends round the
 // corner (inner and outer, all four directions, stepped 1-bloc zigzags
 // paraded) or U-turn in place. A ride
@@ -637,8 +639,9 @@ console.log("PASS no-switch-decoy");
 }
 console.log("PASS doorway-ride");
 
-// --- mined wall: the followed wall vanishes mid-ride — U-turn in place
-// and keep the line instead of wandering off ---
+// --- mined wall: the followed wall vanishes mid-ride (mined, or a TNT
+// wall block blasted away) — abandon to free roam instead of U-turning on
+// the ghost line (which shakes and crawls) ---
 {
   flat(-10, 24, -4, 8);
   for (let x = -4; x <= 6; x++) wall(x, 2);
@@ -650,19 +653,21 @@ console.log("PASS doorway-ride");
       `mined: clean before mining @${t}`);
   }
   assert.ok(mob.wallFollow, `mined: glued before mining`);
-  for (let x = -1; x <= 6; x++) { setBlock(x, 1, 2, AIR); setBlock(x, 2, 2, AIR); }
-  let flipped = false, minX = 1e9, maxX = -1e9, blueAfter = 0;
+  for (let x = -4; x <= 6; x++) { setBlock(x, 1, 2, AIR); setBlock(x, 2, 2, AIR); }
+  let blueAfter = 0, path = 0, px = mob.pos.x, pz = mob.pos.z;
   for (let t = 0; t < 400; t++) {
     tickFarmMob(mob, DT, () => target, mob.rand);
     assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
       `mined: clean after mining @${t}`);
     if (mob.wallFollow) blueAfter++;
-    if (mob.lane && mob.lane.axis === -Math.PI / 2) flipped = true;
-    minX = Math.min(minX, mob.pos.x); maxX = Math.max(maxX, mob.pos.x);
+    path += Math.hypot(mob.pos.x - px, mob.pos.z - pz);
+    px = mob.pos.x; pz = mob.pos.z;
   }
-  assert.ok(blueAfter === 400, `mined: blue never breaks (blue ${blueAfter}/400)`);
-  assert.ok(flipped, `mined: U-turned instead of leaving`);
-  assert.ok(maxX - minX < 10, `mined: stayed near the wall (span ${(maxX - minX).toFixed(1)})`);
+  assert.ok(blueAfter <= 5, `mined: ride abandoned promptly (blue ${blueAfter}/400)`);
+  assert.ok(!mob.wallFollow && mob.lane == null && mob.followLine == null,
+    `mined: fully released to roam`);
+  assert.ok(mob.roam?.mode === "commit", `mined: roam owns the mob after`);
+  assert.ok(path > 4, `mined: walks on freely instead of crawling (${path.toFixed(1)} m)`);
 }
 console.log("PASS mined-wall");
 

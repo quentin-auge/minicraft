@@ -35,7 +35,7 @@ import {
 import {
   upkeepFollowLine, roamStep, roamSpan, ARRIVE_D, FOLLOW_COOL,
   latchTouchWall, latchFlankTouch, measureWallTake, cornerTurn,
-  sameWallFace, connectedTake, tipOuterCorner, wallQuitHeading, wallQuitCommit,
+  sameWallFace, connectedTake, tipOuterCorner, wallGone, wallQuitHeading, wallQuitCommit,
   exitMouth, tryGuidedErect, guidedDock, entryStallLatch, faceIsLiquid,
   GENTLE_RATE, GENTLE_FRESH_TICKS, HEADON_TOL,
 } from "./roam.js";
@@ -1645,6 +1645,14 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
           mob.stuckT = 0;
           res.event = "lock-turn";
           res.lane = mob.lane;
+        } else if (wallGone(mob, prevAxis)) {
+          // The followed wall vanished mid-ride (mined block, blasted wall
+          // block): no face alongside nor ahead, no tip behind, no corner
+          // to round — abandon to free roam instead of U-turning on a ghost
+          // line (which shakes and crawls). Doors/gaps resuming within two
+          // cells, tip ends and corners never reach here.
+          dropRail(mob);
+          return false;
         } else {
           // No solution with the way ahead open: U-turn in place and keep
           // the line (never drop) — the way back re-measures every tick, so

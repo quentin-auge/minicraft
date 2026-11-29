@@ -740,6 +740,31 @@ function wallTip(mob, travelAxis) {
   };
 }
 
+// Vanished-wall check for touch rides: the followed face shows no solid
+// from the current cell nor one/two cells ahead along travel (the same
+// triple lookahead as the forced exits, so doors and gaps resuming within
+// two cells parade instead of releasing) and no tip cell remains behind
+// (a true wall end keeps its tip — only a mined/blasted row reads null).
+// Callers invoke it where no corner take was found, so it is true only
+// when the wall is gone: ordinary rides (tip roundings, setbacks, gaps,
+// pockets) never see it.
+// Guided (violet) and liquid-faced rides keep their own release paths.
+export function wallGone(mob, travelAxis) {
+  const vw = mob.followLine;
+  if (!vw || vw.touch !== true) return false;
+  if (vw.liquidFace === true) return false;
+  if (vw.guideKey != null) return false;
+  const rel = vw.rel ?? 1;
+  const check = normYaw(travelAxis - rel * Math.PI / 2);
+  const [ax, az] = dirVec(travelAxis);
+  for (const k of [0, 1, 2]) {
+    if (measureWallTake(mob, travelAxis, check,
+      { x: mob.pos.x + ax * k, z: mob.pos.z + az * k })) return false;
+  }
+  if (wallTip(mob, travelAxis) != null) return false;
+  return true;
+}
+
 // Follow-line upkeep: the servo owns motion while a lane holds, this
 // pass only maintains the lateral bias. Latches when a wall runs near,
 // drops on axis turns, hands true 1-wide corridors to the rail, and drops
