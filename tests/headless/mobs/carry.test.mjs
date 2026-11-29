@@ -397,6 +397,29 @@ assert.deepEqual(mobCenterOffset(enderman), { x: 0, y: 1.35, z: 0 });
   assert.equal(heldMob(), null); // latch claims no hand: hold still owns that
 }
 
+// --- latch breaks the displacement: a grabbed mob loses its mode colour
+// (all five displacement flags plus lane/passage/roam/target drop, so the
+// mover can never resume a frozen ride on abort or release) ---
+{
+  const riding = {
+    pos: { x: 0, y: 1, z: 0 }, vel: { set() {} }, _carried: false,
+    target: { x: 5, z: 5 }, roam: { mode: "commit" },
+    lane: { axis: 0 }, followLine: { touch: true }, passage: { key: "k" },
+    tunnelPass: true, inPassage: true, oneWide: true, stepping: true, wallFollow: true,
+  };
+  latchMob(riding);
+  assert.equal(isCarried(riding), true);
+  assert.equal(riding.target, null);
+  assert.equal(riding.roam, null);
+  assert.equal(riding.lane, null);
+  assert.equal(riding.passage, null);
+  assert.equal(riding.tunnelPass, false);
+  assert.equal(riding.inPassage, false);
+  assert.equal(riding.oneWide, false);
+  assert.equal(riding.stepping, false);
+  assert.equal(riding.wallFollow, false);
+}
+
 // --- mobReleaseSpot: the shared grapple-equivalent resolution ---
 // (hook ferry and cheat spawn menu resolve through this one function)
 const spotClose = (s, x, y, z) =>

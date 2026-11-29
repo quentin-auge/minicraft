@@ -39,11 +39,14 @@ export function holdMob(mob) {
 // Latch: the grab head just reached a live body — freeze the movers from
 // here on (the head tracked it live until now), without claiming the hand.
 // Separate from holdMob so firing never freezes: a falling mob keeps
-// falling while the head flies, and only stops at the latch.
+// falling while the head flies, and only stops at the latch. The grab
+// breaks the displacement outright (lanes, passages, mode flags, commits),
+// so a grabbed mob loses its 1-wide/2-wide/wall-follow colour on the spot
+// instead of freezing with it.
 export function latchMob(mob) {
   if (!mob) return null;
+  resetMobMotion(mob); // zeroes velocity too
   mob._carried = true;
-  if (mob.vel?.set) mob.vel.set(0, 0, 0);
   return mob;
 }
 

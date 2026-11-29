@@ -39,6 +39,7 @@ import { flyOn } from "./fly.js";
 import { pickMob, grabScale, mobCenterOffset } from "../mobs/pick.js";
 import { heldMob, holdMob, latchMob, holdFeet, releasePeerFree, settleReleased, grabHaulProtected, resolveBlockLanding, mobReleaseSpot } from "../mobs/carry.js";
 import { mobType, allMobs } from "../mobs/registry.js";
+import { applyDisplacementColor } from "../mobs/displacement-color.js";
 
 const HOOK_DEFAULTS = {
   throwSpeed: 70,
@@ -506,6 +507,9 @@ function abortMobGrab(h) {
 // from here on.
 function latchMobGrab(h) {
   latchMob(h.ref);
+  // The tick loop never repaints a carried mob, so drop the broken
+  // displacement's colour here (no-op unless ?color=1).
+  applyDisplacementColor(h.ref);
 }
 
 function arriveMobRelease(h) {
