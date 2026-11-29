@@ -8,6 +8,7 @@ import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import {
   planPath, assignNav, clearNav, pickStrategy, registerTraversalStrategy, NAV_MAX_GOALS,
+  beginSearch, stepSearch, searchStatus,
 } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { diagonalSweepFree } from "../../../src/mobs/step.js";
@@ -251,6 +252,36 @@ for (const [x, z, s] of [[0, 0, 5], [0, 1, 5], [1, 0, 5], [1, 1, 4], [2, 1, 4], 
         `sweep: diagonal ${a.x},${a.z}->${b.x},${b.z} clears the corner squares`);
     }
   }
+}
+
+// --- resumable search: zero-ms slices find the single-shot plan ------
+resetWorld("over");
+setDimension("over");
+floor(-2, -10, 72, 10);
+wall(18, -10, 18, 8);
+wall(34, -9, 34, 10);
+wall(50, -10, 50, 8);
+{
+  const mob = makeMob(4.5, FEET, 0.5);
+  const target = createTarget("block", { x: 66, y: 0, z: 0 });
+  const opts = { capabilities: CAPS, maxRadius: Infinity, maxNodes: 60000 };
+  const ref = planPath(mob, target, opts);
+  assert.ok(ref, "resume: the single-shot plan exists");
+  // Zero-ms slices: every step suspends after its expansions, so the
+  // suspension count is maze-sized, never timer-sized — deterministic on
+  // any machine fast enough to run the suite.
+  const search = beginSearch(mob, target, opts);
+  let steps = 0;
+  let status = searchStatus(search);
+  while (status === "suspended" && steps < 10000) {
+    stepSearch(search, 0);
+    status = searchStatus(search);
+    steps++;
+  }
+  assert.ok(steps > 0, `resume: the search suspended (${steps} slices)`);
+  assert.equal(status, "found", `resume: slices find the plan (got ${status})`);
+  assert.deepEqual(search.plan.cells, ref.cells, "resume: the sliced plan equals the single-shot plan");
+  assert.deepEqual(search.plan.goal, ref.goal, "resume: the same goal cell");
 }
 
 // --- determinism -------------------------------------------------------

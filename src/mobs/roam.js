@@ -1005,9 +1005,11 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   // the approach cell; detours and post-latch walks deflect like any roam
   // instead of grinding in place. Progress re-arms the latch, so
   // wall-following stays preferred wherever a wall exists. A step commit
-  // never deflects: the staircase owns the segment (stairs.js).
+  // never deflects: the staircase owns the segment (stairs.js). A soak
+  // dwell pin never deflects either: it faces the block dead-on and the
+  // blocked step clamps, so the mob stops instead of sliding along it.
   if (!c.entry || c.latchTried || c.detour) {
-    if (!isStepCommit(mob)) yawGoal = slideDeflect(mob, dt, yawGoal, supported, floating);
+    if (!isStepCommit(mob) && !c.soak) yawGoal = slideDeflect(mob, dt, yawGoal, supported, floating);
   }
   // Startle turn: a turn-away maneuver snaps at quintuple rate — a
   // nose-to-nose about-face can never unwind while every partial yaw is

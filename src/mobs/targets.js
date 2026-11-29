@@ -28,7 +28,13 @@ export function createTarget(key, data) {
 }
 
 // Block cells the target covers. Kinds own the enumeration; callers
-// never inspect the target shape.
+// never inspect the target shape. A kind may also ship `goalTiers`
+// (arrival tiers, default: on top then beside), `goalsFor(target, mob)`
+// (per-mob tier filter — a kind whose goals depend on the body, e.g. a
+// soaked block whose faces need turn clearance for that mob's
+// nose/tail sweep; takes precedence over `goalTiers` when present) and
+// `avoid` (no-enter discs {x, z, r} the planner routes around — cells
+// the mob may touch but never center on).
 export function targetCells(target) {
   const spec = targetKind(target?.key);
   if (!spec) return [];
@@ -60,9 +66,13 @@ export function targetContains(target, x, y, z) {
 // The tiers are ordered, not merged: a block reachable both ways is
 // reached on top, and only a block the mob cannot climb is approached
 // from the side.
-export function* contactGoalTiers(target) {
+export function* contactGoalTiers(target, mob = null) {
   const spec = targetKind(target?.key);
   if (!spec) return;
+  if (spec.goalsFor) {
+    yield* spec.goalsFor(target, mob) ?? [];
+    return;
+  }
   if (spec.goalTiers) {
     yield* spec.goalTiers(target) ?? [];
     return;

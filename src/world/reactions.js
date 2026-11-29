@@ -153,6 +153,12 @@ function emit(ev) {
   for (const fn of listeners) fn(ev);
 }
 
+// A soaked block deactivated at activation time: crowded by neighbours.
+// The render layer blinks it red; the dispatch already cleared it.
+export function noteSoakCrowded(dimName, x, y, z) {
+  emit({ type: "crowded", x, y, z, dim: dimName });
+}
+
 // The reaction accepting this trigger on this base block, or null.
 export function reactionFor(baseId, triggerId) {
   for (const spec of REACTION_TYPES) {
@@ -229,7 +235,7 @@ export function tickReactions(dt) {
       if (extra) for (const c of extra) touched.push(c);
     }
     if (run.mark) variants[dim].set(k, run.mark);
-    settled.push({ x: run.x, y: run.y, z: run.z, mark: run.mark, absorb, touched });
+    settled.push({ x: run.x, y: run.y, z: run.z, key: spec.key, mark: run.mark, absorb, touched });
     emit({ type: "settled", x: run.x, y: run.y, z: run.z, mark: run.mark, spec });
   }
   return { settled, released };
@@ -247,6 +253,12 @@ export function variantAt(x, y, z) {
     return null;
   }
   return variant;
+}
+
+// Every running reaction of a dimension (the soak dispatch scans them
+// for crowded activations).
+export function activeRunsIn(name) {
+  return [...(runs[name] ?? []).values()];
 }
 
 // Every running reaction of the current dimension (the FX layer reads them).

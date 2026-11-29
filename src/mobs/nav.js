@@ -23,6 +23,7 @@
 // rigs drive it on live voxels.
 import { getBlock } from "../core/store.js";
 import { isLiquid } from "../core/blocks.js";
+import { mobXZLimit } from "../world/level.js";
 import {
   groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, floatLevelAt,
   SHORE_EXIT_EPS, liquidSurface, NO_EXPIRY,
@@ -324,9 +325,18 @@ function makeCtx(mob, maxDrop, obstacles = null) {
     },
     // A whole feet cell walks: the body fits, the head has room, the
     // feet are dry. Live mobs block the plan like blocks: their bodies
-    // are obstacles the route must go around.
+    // are obstacles the route must go around. Plus the level walls: the
+    // executor vetoes any step whose centre crosses them (mobXZLimit at
+    // the mob's altitude), so the planner must never offer such cells
+    // either — a stance at a border column would plan fine and wedge
+    // forever on arrival. Same rule, same altitude, both sides.
     walkable: (x, y, z) => {
       const cx = x + 0.5, cz = z + 0.5;
+      const wallLim = mobXZLimit(mob.dim ?? "over", mob.pos.y);
+      if (wallLim != null) {
+        const lim = wallLim - (mob.hw ?? 0.3);
+        if (cx > lim || cx < -lim || cz > lim || cz < -lim) return false;
+      }
       if (obstacles && obstacleAt(obstacles, cx, cz)) return false;
       if (aabbIntersectsSolid(cx, y, cz, mob.hw, mob.h)) return false;
       if (!centerHeadroom(cx, y, cz, mob.h)) return false;
@@ -407,27 +417,198 @@ function before(a, b) {
 }
 
 function heuristic(a, b) {
-  return Math.hypot(a.x - b.x, a.z - b.z);
+  // Hot path (per neighbour per goal): manual sqrt, Math.hypot is slower.
+  const dx = a.x - b.x, dz = a.z - b.z;
+  return Math.sqrt(dx * dx + dz * dz);
 }
 
 // Plan a path from the mob to any goal cell of the target. Returns
 // {cells, goalCells, goal, cost, tier} or null when no path exists (the
 // mob gives up). Deterministic: same world, same mob, same target, same
-// path.
+// path. Single-shot run of the resumable core below (same tiers, same
+// caps, same report): every other caller reads the same plans.
 //
 // The goal cells come in tiers (on top of the target, then beside it):
 // the planner tries them in order and keeps the first tier it can reach,
 // so a block the mob can climb is reached on top and a block it cannot
 // is approached from the side.
 export function planPath(mob, target, opts = {}) {
-  let tier = 0;
-  for (const goalCells of contactGoalTiers(target)) {
-    if (!goalCells.length) continue;
-    const plan = planToGoals(mob, opts, goalCells, tier);
-    if (plan) return plan;
-    tier++;
+  const search = beginSearch(mob, target, opts);
+  stepSearch(search, Infinity);
+  if (search.plan) {
+    if (opts.stats) { opts.stats.timedOut = false; opts.stats.capped = false; }
+    return search.plan;
   }
+  if (opts.stats) { opts.stats.timedOut = search.timedOut; opts.stats.capped = search.capped; }
   return null;
+}
+
+// Resumable A*: a far search spans ticks in wall-clock slices instead of
+// restarting from zero every attempt (the timed-out prefix used to be
+// thrown away and re-paid). beginSearch snapshots the goal tiers and the
+// per-call caps; stepSearch advances the current tier until the slice
+// runs out. Status via searchStatus: found (search.plan set), suspended
+// (slice spent — resume it later, never replan), proven (every frontier
+// exhausted within the caps — no path), unknown (node cap or absolute
+// deadline hit).
+export function beginSearch(mob, target, opts = {}) {
+  // Target-owned no-enter cells (a soaked block's own column: the mob goes
+  // against it, never onto it) ride with the target, so every replan —
+  // including the generic mover replan that only knows nav.target — keeps
+  // them. Same {x, z, r} shape as the peer obstacles.
+  const avoid = targetKind(target?.key)?.avoid?.(target) ?? [];
+  const held = [...(opts.obstacles ?? []), ...avoid];
+  const merged = held.length ? { ...opts, obstacles: held } : opts;
+  const tiers = [];
+  for (const goalCells of contactGoalTiers(target, mob)) {
+    if (goalCells.length) tiers.push(goalCells);
+  }
+  return {
+    mob, target, opts: merged, tiers, tier: 0, tierState: null,
+    plan: null, timedOut: false, capped: false, finished: false,
+    deadlineAt: merged.deadline ?? (merged.maxMs != null ? performance.now() + merged.maxMs : Infinity),
+  };
+}
+
+export function searchStatus(search) {
+  if (search.plan) return "found";
+  if (!search.finished) return "suspended";
+  return (search.capped || search.timedOut) ? "unknown" : "proven";
+}
+
+// Prime the current tier (strategy, start cell, radius, heap). Tiers that
+// need no search (no strategy, no support under the mob) are skipped,
+// exactly like the single-shot planner skipping them. Returns false when
+// no tier is left to prime.
+function primeTierSearch(search) {
+  while (search.tier < search.tiers.length) {
+    const capabilities = resolveCapabilities(search.mob, search.opts);
+    const strategy = pickStrategy(capabilities);
+    const start = strategy
+      ? (strategy.startCell ? strategy.startCell(search.mob) : startCell(search.mob))
+      : null;
+    if (!strategy || !start) { search.tier++; continue; }
+    const goalCells = capGoals(search.tiers[search.tier], start);
+    const goals = new Set(goalCells.map(cellKey));
+    // Wet-node match: a floating node rides a fractional level, so its
+    // exact key can never equal an integer goal — match those on XZ
+    // instead. Dry nodes keep the exact match.
+    const goalsXZ = new Set(goalCells.map((g) => g.x + "," + g.z));
+    const moves3D = !!strategy.moves3D;
+    if (goals.has(cellKey(start)) ||
+        (start.wet === true && goalsXZ.has(start.x + "," + start.z))) {
+      search.plan = { cells: [planCell(start)], goalCells, goal: start, cost: 0, tier: search.tier, moves3D };
+      search.timedOut = false;
+      search.capped = false;
+      return true;
+    }
+    const ctx = makeCtx(search.mob, search.mob.maxDrop ?? 1, search.opts.obstacles ?? null);
+    // Search radius: the target plus a margin, bounded. Callers that must
+    // reach past the shipped radius (soak dispatch: no distance limit) pass
+    // maxRadius (Infinity keeps the node cap as the only bound); maxNodes
+    // caps the work per plan either way.
+    let far = 0;
+    for (const g of goalCells) far = Math.max(far, heuristic(start, g));
+    const cap = search.opts.maxRadius ?? NAV_MAX_RADIUS;
+    const budget = search.opts.maxNodes ?? NAV_MAX_NODES;
+    const maxR = Math.min(cap, Math.max(NAV_RADIUS_MARGIN, far + NAV_RADIUS_MARGIN));
+    const open = new MinHeap();
+    const gScore = new Map();
+    const came = new Map();
+    const startKey = cellKey(start);
+    gScore.set(startKey, 0);
+    open.push({ f: heuristic(start, goalCells[0]), g: 0, order: 0, node: start });
+    search.tierState = {
+      strategy, ctx, start, goals, goalsXZ, goalCells, moves3D,
+      open, gScore, came, order: 1, expanded: 0, budget, maxR2: maxR * maxR,
+    };
+    return true;
+  }
+  return false;
+}
+
+// Advance the primed tier until the slice runs out. Returns "found",
+// "suspended" (slice spent — the frontier waits for the next step),
+// "timedout" (absolute deadline hit — finished unknown), "tier-capped"
+// (node budget spent — next tier) or "tier-proven" (frontier exhausted —
+// next tier).
+function stepTierSearch(search, sliceEnd) {
+  const ts = search.tierState;
+  const { open, gScore, came, goals, goalsXZ, goalCells, strategy, ctx, start, maxR2 } = ts;
+  while (open.size) {
+    const cur = open.pop();
+    const curKey = cellKey(cur.node);
+    if (cur.g > (gScore.get(curKey) ?? Infinity)) continue;
+    if (goals.has(curKey) ||
+        (cur.node.wet === true && goalsXZ.has(cur.node.x + "," + cur.node.z))) {
+      const cells = [];
+      let node = cur.node;
+      while (node) {
+        cells.push(planCell(node));
+        node = came.get(cellKey(node));
+      }
+      cells.reverse();
+      search.plan = {
+        cells,
+        goalCells,
+        goal: { x: cur.node.x, y: cur.node.y, z: cur.node.z },
+        cost: cur.g,
+        tier: search.tier,
+        moves3D: ts.moves3D,
+      };
+      search.timedOut = false;
+      search.capped = false;
+      return "found";
+    }
+    if (++ts.expanded > ts.budget) {
+      search.capped = true;
+      return "tier-capped";
+    }
+    // Optional absolute deadline plus the slice end: checked every 256
+    // expansions so the fast path (success in ms) never notices it.
+    if ((ts.expanded & 255) === 0) {
+      const now = performance.now();
+      if (now > search.deadlineAt) {
+        search.timedOut = true;
+        search.tierState = null;
+        search.finished = true;
+        return "timedout";
+      }
+      if (now > sliceEnd) return "suspended";
+    }
+    for (const nb of strategy.neighbors(ctx, cur.node)) {
+      const rdx = nb.x - start.x, rdz = nb.z - start.z;
+      if (rdx * rdx + rdz * rdz > maxR2) continue;
+      const nk = cellKey(nb);
+      const g = cur.g + nb.cost;
+      if (g >= (gScore.get(nk) ?? Infinity)) continue;
+      gScore.set(nk, g);
+      came.set(nk, cur.node);
+      let h = Infinity;
+      for (const goal of goalCells) h = Math.min(h, heuristic(nb, goal));
+      open.push({ f: g + h, g, order: ts.order++, node: nb });
+    }
+  }
+  return "tier-proven";
+}
+
+// Run the search until the slice runs out (sliceMs), a plan is found, or
+// every tier is decided. A suspended search keeps its frontier: resume it
+// with another stepSearch instead of planning from zero.
+export function stepSearch(search, sliceMs = Infinity) {
+  if (search.plan || search.finished) return search;
+  const sliceEnd = Math.min(performance.now() + sliceMs, search.deadlineAt);
+  for (;;) {
+    if (!search.tierState && !primeTierSearch(search)) {
+      search.finished = true;
+      return search;
+    }
+    if (search.plan) return search;
+    const outcome = stepTierSearch(search, sliceEnd);
+    if (outcome !== "tier-capped" && outcome !== "tier-proven") return search;
+    search.tierState = null;
+    search.tier++;
+  }
 }
 
 // The goal cells a plan may use. A huge target would make the search
@@ -449,74 +630,11 @@ function capGoals(goalCells, start) {
   return sorted.slice(0, NAV_MAX_GOALS);
 }
 
-// The A* itself: a path to any of the given goal cells.
-function planToGoals(mob, opts, goalCells, tier) {
-  const capabilities = resolveCapabilities(mob, opts);
-  const strategy = pickStrategy(capabilities);
-  if (!strategy) return null;
-  const start = strategy.startCell ? strategy.startCell(mob) : startCell(mob);
-  if (!start) return null;
-  goalCells = capGoals(goalCells, start);
-  const goals = new Set(goalCells.map(cellKey));
-  const moves3D = !!strategy.moves3D;
-  if (goals.has(cellKey(start))) {
-    return { cells: [planCell(start)], goalCells, goal: start, cost: 0, tier, moves3D };
-  }
-  const ctx = makeCtx(mob, mob.maxDrop ?? 1, opts.obstacles ?? null);
-  // Search radius: the target plus a margin, bounded.
-  let far = 0;
-  for (const g of goalCells) far = Math.max(far, heuristic(start, g));
-  const maxR = Math.min(NAV_MAX_RADIUS, Math.max(NAV_RADIUS_MARGIN, far + NAV_RADIUS_MARGIN));
-  const open = new MinHeap();
-  const gScore = new Map();
-  const came = new Map();
-  const startKey = cellKey(start);
-  gScore.set(startKey, 0);
-  open.push({ f: heuristic(start, goalCells[0]), g: 0, order: 0, node: start });
-  let order = 1;
-  let expanded = 0;
-  while (open.size) {
-    const cur = open.pop();
-    const curKey = cellKey(cur.node);
-    if (cur.g > (gScore.get(curKey) ?? Infinity)) continue;
-    if (goals.has(curKey)) {
-      const cells = [];
-      let node = cur.node;
-      while (node) {
-        cells.push(planCell(node));
-        node = came.get(cellKey(node));
-      }
-      cells.reverse();
-      return {
-        cells,
-        goalCells,
-        goal: { x: cur.node.x, y: cur.node.y, z: cur.node.z },
-        cost: cur.g,
-        tier,
-        moves3D,
-      };
-    }
-    if (++expanded > NAV_MAX_NODES) return null;
-    for (const nb of strategy.neighbors(ctx, cur.node)) {
-      if (Math.hypot(nb.x - start.x, nb.z - start.z) > maxR) continue;
-      const nk = cellKey(nb);
-      const g = cur.g + nb.cost;
-      if (g >= (gScore.get(nk) ?? Infinity)) continue;
-      gScore.set(nk, g);
-      came.set(nk, cur.node);
-      let h = Infinity;
-      for (const goal of goalCells) h = Math.min(h, heuristic(nb, goal));
-      open.push({ f: g + h, g, order: order++, node: nb });
-    }
-  }
-  return null;
-}
-
 // Assign a target: plan the path and latch it on the mob. Returns the
 // plan, or null (no path — the mob keeps walking free and the caller
 // knows the target was refused).
-export function assignNav(mob, target, opts = {}) {
-  const plan = planPath(mob, target, opts);
+export function assignNav(mob, target, opts = {}, preplanned = null) {
+  const plan = preplanned ?? planPath(mob, target, opts);
   if (!plan) {
     clearNav(mob);
     return null;
@@ -535,6 +653,12 @@ export function assignNav(mob, target, opts = {}) {
     tier: plan.tier ?? 0,
     moves3D: !!plan.moves3D,
     capabilities: resolveCapabilities(mob, opts),
+    // Search caps for mid-route replans: the same radius/node budget
+    // the head plan used, so a replan far from the goal cannot spuriously
+    // fail under the shipped defaults (undefined-safe: planPath falls
+    // back per key). No time box rides along: a stall-triggered replan
+    // must not abandon a reachable route on a timeout.
+    caps: { maxRadius: opts.maxRadius, maxNodes: opts.maxNodes, maxMs: opts.maxMs },
     index: 0,
     plan: { x: 0, z: 1 },
     steer: null,
@@ -585,11 +709,25 @@ function segLen(pts, i) {
   return Math.hypot(b.x - a.x, b.z - a.z, (b.y ?? 0) - (a.y ?? 0));
 }
 
+// Goal level for the arrival checks: the goal's own level, or the liquid
+// surface for a water goal — a floating mob rides surface − h/3, so the
+// integer cell level would never read reached (and a found plan would
+// wedge instead of arriving). Soak goals carry their exact surface;
+// generic liquid goals scan up to the top of the column, so those read at
+// their true surface too.
+function goalRefY(g) {
+  if (g.surface != null) return g.surface;
+  if (!isLiquid(getBlock(g.x, g.y, g.z))) return g.y;
+  let top = g.y + 1, by = g.y + 1;
+  for (let n = 0; n < 32 && isLiquid(getBlock(g.x, by, g.z)); n++, by++) top = by + 1;
+  return top;
+}
+
 // Arrived: the mob stands on one of the target blocks — its centre is
 // over the goal cell, at the goal level.
 function arrivedAtGoal(mob, nav) {
   for (const g of nav.goalCells) {
-    if (Math.abs(mob.pos.y - g.y) > 0.5) continue;
+    if (Math.abs(mob.pos.y - goalRefY(g)) > 0.5) continue;
     const dx = mob.pos.x - (g.x + 0.5);
     const dz = mob.pos.z - (g.z + 0.5);
     if (Math.abs(dx) <= 0.5 && Math.abs(dz) <= 0.5) return g;
@@ -613,7 +751,7 @@ function pressedAtGoal(mob, nav) {
   if (nav.index < nav.path.length - 2) return null;
   const reach = (mob.hw ?? 0.3) + 0.5;
   for (const g of nav.goalCells) {
-    if (Math.abs(mob.pos.y - g.y) > 0.5) continue;
+    if (Math.abs(mob.pos.y - goalRefY(g)) > 0.5) continue;
     const dx = mob.pos.x - (g.x + 0.5);
     const dz = mob.pos.z - (g.z + 0.5);
     if (dx * dx + dz * dz <= reach * reach) return g;
@@ -638,7 +776,7 @@ function pressedAtSide(mob, nav) {
   const near = [];
   const reach = (mob.hw ?? 0.3) + 0.6;
   for (const g of nav.goalCells) {
-    if (Math.abs(mob.pos.y - g.y) > 0.5) continue;
+    if (Math.abs(mob.pos.y - goalRefY(g)) > 0.5) continue;
     const dx = mob.pos.x - (g.x + 0.5);
     const dz = mob.pos.z - (g.z + 0.5);
     if (dx * dx + dz * dz <= reach * reach) near.push(g);
@@ -862,7 +1000,13 @@ function publishNavCommit(mob, tx, tz, extra = {}) {
   const target = { x: tx, z: tz };
   mob.target = target;
   mob.wanderT = NO_EXPIRY;
-  mob.roam = { mode: "commit", heading, target, tgt: target, t: 0, span: NO_EXPIRY, runT: 0, nav: true, ...extra };
+  // The plan republishes the commit every tick, which used to wipe the
+  // anti-orbit rotation counter (roam.js) back to zero each time — a nav
+  // pirouette could never trip it. Carry the counter across republications
+  // (fresh plans start from zero); the guard drops the commit like any
+  // other lost roam stride.
+  const rot = mob.roam?.nav === true ? (mob.roam.rot ?? 0) : 0;
+  mob.roam = { mode: "commit", heading, target, tgt: target, t: 0, span: NO_EXPIRY, runT: 0, nav: true, rot, ...extra };
   return true;
 }
 
@@ -984,11 +1128,15 @@ export function navTick(mob, dt, supported, floating, peers = null) {
   if (nav.pressT >= NAV_BLOCKED_T) {
     nav.pressT = 0;
     nav.replans++;
+    // Replan with the head plan's search caps (radius/nodes ride
+    // on the nav — no time box: a stall-triggered replan must not
+    // abandon a reachable route on a timeout): a replan far from the
+    // goal uses the same budget the head plan used instead of failing
+    // under the shipped defaults.
+    const caps = { capabilities: nav.capabilities, ...(nav.caps ?? {}) };
     const obstacles = peerObstacles(peers, mob);
-    let plan = obstacles.length
-      ? planPath(mob, nav.target, { capabilities: nav.capabilities, obstacles })
-      : null;
-    if (!plan) plan = planPath(mob, nav.target, { capabilities: nav.capabilities });
+    let plan = obstacles.length ? planPath(mob, nav.target, { ...caps, obstacles }) : null;
+    if (!plan) plan = planPath(mob, nav.target, caps);
     if (!plan) {
       // Unreachable: no route exists now and none can be built. The mob
       // gives the target up — it cannot arrive at what nothing reaches.

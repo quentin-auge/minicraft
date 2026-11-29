@@ -79,7 +79,7 @@ const GLOW_SUSPENDED = new Set(["glowstone"]);
 let wasBridgeHeld = false;
 let wasChainHeld = false;
 const bridgeTouchedUnion = [];
-import { CHUNK, renderDist, dim, setDimension, setBlock, getBlock, isSolid, outOfWorld, skyFreeY, worlds, chunkOf, noteFrameBudget } from "./src/core/store.js";
+import { CHUNK, renderDist, dim, setDimension, setBlock, getBlock, isSolid, outOfWorld, skyFreeY, worlds, chunkOf, noteFrameBudget, frameBudgetScale } from "./src/core/store.js";
 import { dimEnv, dimSpec, dimHasMoon, dimHotbar } from "./src/world/dimensions.js";
 import { EYE, setFlyStepAllow, updateFreeSwim } from "./src/player/physics.js";
 import { setExtraSolid } from "./src/player/physics.js";
@@ -105,6 +105,8 @@ import { anyModalOpen, anyMenuOpen, anyPanelOpen, routeMenuKey, routeMenuKeyUp }
 import {
   initTargetDebug, targetDebugKeyDown, targetDebugKeyUp, tickTargetDebug, resetTargetDebug,
 } from "./src/mobs/targets-debug.js";
+import { noteSoakSettled, tickSoak, clearSoakDim, resetSoak, SOAK_FRAME_MS } from "./src/mobs/soak.js";
+import { initSoakDebug, tickSoakDebug, resetSoakDebug } from "./src/mobs/soak-debug.js";
 import { heldMob, tickHeld, severCarry, isCarried, mobReleaseSpot, releasePeerFree, settleReleased } from "./src/mobs/carry.js";
 import { endPortalFrameKeys, resetEndDimension, setEndCleared } from "./src/world/end.js";
 import { resetTntUnlocks } from "./src/world/tntunlock.js";
@@ -186,6 +188,8 @@ highlight.renderOrder = 999;
 scene.add(highlight);
 // Target debug overlay (green cells: selection, target, planned path).
 initTargetDebug(scene);
+// Soak debug overlay (?color=1: green mobs + green soak paths).
+initSoakDebug(scene);
 const _hookDir = new THREE.Vector3();
 const _spawnDir = new THREE.Vector3();
 // Cheat B press tracking: tap (<250 ms) spawns the next selected kind, a
@@ -530,6 +534,8 @@ async function buildWorld() {
   resetGlowstoneMemory();
   resetFlowerMemory();
   resetReactionMemory();
+  resetSoak();
+  resetSoakDebug();
   clearReactionFx();
   resetPoolLightMemory();
   proxyClear();
@@ -827,6 +833,7 @@ async function runTravel(dest, msg) {
       clearGlowstoneDim(dest);
       clearFlowerDim(dest);
       clearReactionsDim(dest);
+      clearSoakDim(dest);
       clearRegularTntDim(dest);
       // Regenerate dims rebuild: drop that dim's placed Endermen too.
       if (dest !== "end") clearEndermenDim(dest);
@@ -906,6 +913,7 @@ async function runTravel(dest, msg) {
     if (dest === "end") enterEndMobs(scene);
     handleFarmTravel(scene, dest);
     resetTargetDebug();
+    resetSoakDebug();
     updateBossBar();
     updateCamera();
     // Compile behind the spiral, once per dimension per session: programs
@@ -1726,6 +1734,8 @@ function loop(now) {
     // Target debug: the selection follows the aim while C is held, and
     // an active target ends when its plan does (arrival or give-up).
     tickTargetDebug(camera);
+    // Soak dispatch overlay (?color=1: green owners + green paths).
+    tickSoakDebug();
     // Riding mobs inherit the hull delta after their own tick ran, so their
     // gravity never pulls them through the moving (voxel-less) hull.
     carryRiders();
@@ -1747,6 +1757,10 @@ function loop(now) {
         for (const c of s.touched) touched.push(c);
       }
       for (const c of react.released) touched.push(c);
+      // Newly settled soak blocks enter the mob dispatch (soak.js).
+      for (const s of react.settled) {
+        if (s.key === "soak_dirt") noteSoakSettled(dim, s.x, s.y, s.z);
+      }
       if (bandActive()) {
         notePortalFramesOnly(touched);
         queueBlastRefresh(touched);
@@ -1755,6 +1769,22 @@ function loop(now) {
         refreshBlocks(touched);
       }
       if (touched.length) notifyEndermanVoxelChange(touched, camera, dim);
+    }
+    // Soak dispatch (mobs/soak.js): owners walk, dwell 1.5 s, handled blocks
+    // dry back to plain dirt. Dried cells refresh for their plain look.
+    // The planning slice scales with the display refresh (120 Hz+ screens
+    // hold their rate): rank probes, deep slices and leg refreshes share
+    // this one deadline and defer past it instead of hitching.
+    const soakDone = tickSoak(sdt, undefined, SOAK_FRAME_MS * frameBudgetScale());
+    if (soakDone.length) {
+      const touched = soakDone.map((c) => [c.x, c.y, c.z]);
+      if (bandActive()) {
+        notePortalFramesOnly(touched);
+        queueBlastRefresh(touched);
+      } else {
+        notePortalEdits(touched);
+        refreshBlocks(touched);
+      }
     }
     // GPU relief while a wipe, dense mega, or sliced carve runs (master's
     // quality-tier dip): full resolution restores the frame the queues

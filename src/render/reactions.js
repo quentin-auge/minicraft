@@ -9,6 +9,9 @@
 // region-owned clones instead (tracked below): they breathe the same way,
 // composed with their region's fade factor.
 import * as THREE from "three";
+import { DIRT } from "../core/blocks.js";
+import { getBlock } from "../core/store.js";
+import { SOAK_DWELL_T } from "../mobs/soak.js";
 import { TEX, faceTex } from "../core/textures.js";
 import { spawnBurst } from "../fx/particles.js";
 import { VARIANT_LOOKS, activeRuns, hasActiveRuns, hasSettledVariants, onReaction } from "../world/reactions.js";
@@ -160,17 +163,61 @@ export function initReactionFx(scene) {
   onReaction((ev) => {
     if (ev.type === "armed") drips(ev.x + 0.5, ev.y + 1.5, ev.z + 0.5, ev.mark);
     else if (ev.type === "settled") drips(ev.x + 0.5, ev.y + 1.2, ev.z + 0.5, ev.mark);
+    else if (ev.type === "crowded") startFailBlink(ev.x, ev.y, ev.z, ev.dim);
   });
+}
+
+// Fail blink (master visual): a deactivated soaked block flashes red —
+// hard on/off, 3 blinks over exactly SOAK_DWELL_T — while its base stays
+// dirt. One shared material (visibility toggles per mesh). Keyed per
+// dimension; travel and world resets drop them with the cubes.
+const FAIL_BLINK_STEP = SOAK_DWELL_T / 6;
+const failBlinks = new Map(); // "dim|x,y,z" -> { x, y, z, dim, t, mesh }
+let failBlinkMat = null;
+let lastBlinkSim = 0;
+function startFailBlink(x, y, z, dimName) {
+  const k = `${dimName}|${x},${y},${z}`;
+  if (!sceneRef) return;
+  const prev = failBlinks.get(k);
+  // A fresh refusal restarts the blink instead of stacking a twin.
+  if (prev) { prev.t = 0; return; }
+  if (!failBlinkMat) {
+    failBlinkMat = new THREE.MeshBasicMaterial({
+      color: 0xff2222, transparent: true, opacity: 0.55, depthWrite: false,
+    });
+  }
+  const mesh = new THREE.Mesh(shellGeometry(), failBlinkMat);
+  mesh.position.set(x + 0.5, y + 0.5, z + 0.5);
+  sceneRef.add(mesh);
+  failBlinks.set(k, { x, y, z, dim: dimName, t: 0, mesh });
+}
+function tickFailBlinks(dt) {
+  for (const [k, b] of failBlinks) {
+    if (getBlock(b.x, b.y, b.z) !== DIRT || b.t + dt >= SOAK_DWELL_T) {
+      sceneRef.remove(b.mesh);
+      failBlinks.delete(k);
+      continue;
+    }
+    b.t += dt;
+    b.mesh.visible = Math.floor(b.t / FAIL_BLINK_STEP) % 2 === 0;
+  }
 }
 
 // Sync the sinking cubes with the live reaction list and breathe the shells.
 export function tickReactionFx(simTime) {
   if (!sceneRef) return;
+  // The blink clock tracks sim time continuously — even with no blink
+  // alive — so a fresh blink starts at t ~= 0 instead of eating the whole
+  // session clock at once (which skipped its first blink cycle).
+  const dtBlink = Math.max(0, simTime - lastBlinkSim);
+  lastBlinkSim = simTime;
   // Idle fast path: no per-frame Set allocation when nothing runs, no
-  // cubes remain (the loop below owns stale-cube cleanup), and no settled
+  // cubes remain (the loop below owns stale-cube cleanup), no settled
   // variant exists — settled shells keep breathing otherwise, so a new
-  // soak never pops every shell back to the live pulse phase at once.
-  if (cubes.size === 0 && !hasActiveRuns() && !hasSettledVariants()) return;
+  // soak never pops every shell back to the live pulse phase at once —
+  // and no fail blink alive.
+  if (cubes.size === 0 && !hasActiveRuns() && !hasSettledVariants() && failBlinks.size === 0) return;
+  if (failBlinks.size) tickFailBlinks(dtBlink);
   const live = new Set();
   for (const run of activeRuns()) {
     const k = `${run.x},${run.y},${run.z}`;
@@ -196,9 +243,11 @@ export function tickReactionFx(simTime) {
   pulseReactionShells(simTime);
 }
 
-// Drop every cube (new world / dimension travel).
+// Drop every cube and fail fade (new world / dimension travel).
 export function clearReactionFx() {
   if (!sceneRef) return;
   for (const mesh of cubes.values()) sceneRef.remove(mesh);
   cubes.clear();
+  for (const [k, b] of failBlinks) sceneRef.remove(b.mesh);
+  failBlinks.clear();
 }

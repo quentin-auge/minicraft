@@ -21,6 +21,8 @@ import {
 import { entryTick, passageTick } from "./entry.js";
 import { transitionTick, armTransitionVeto, tickTransitionTimers, exitVetoed } from "./transitions.js";
 import { mobCanFloat } from "./registry.js";
+import { targetKind } from "./targets.js";
+import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { navTick, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND } from "./nav.js";
 import { maybeStepCommit, isStepCommit } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
@@ -30,7 +32,7 @@ import {
   makeCellFree, makeCellSolid, makeStepOk, descendOk, turnTo,
   moveClamped, moveVector, driveToward, dropLane, spawnRng, stepVertical,
   mobFloatDrive, shoreExitTarget, stepShoreHop, floatLevelAt, floatEntryOkAt, waterSurfaceTopAt, centerHeadroom,
-  SERVO_STEP, VIRTUAL_W, NO_EXPIRY, slideDeflect, segmentWalkable,
+  SERVO_STEP, VIRTUAL_W, NO_EXPIRY, slideDeflect, segmentWalkable, TURN_RATE,
 } from "./step.js";
 import {
   upkeepFollowLine, roamStep, roamSpan, ARRIVE_D, FOLLOW_COOL,
@@ -1791,6 +1793,13 @@ function senseLane(mob, supported, floating) {
 function installShoreHop(mob, dx, dz) {
   const hop = shoreExitTarget(mob, dx, dz);
   if (!hop) return false;
+  // A hop never lands on the mob's own target when the kind keeps bodies
+  // off it: soak-side serves against the block, never onto it, so the mob
+  // stops in front of the block instead of mounting it to activate it.
+  // Kinds without no-enter discs (a lure to stand on) hop unchanged.
+  const kind = targetKind(mob.nav?.target?.key);
+  const avoid = kind?.avoid?.(mob.nav.target) ?? [];
+  if (avoid.some((a) => Math.hypot(hop.toX - a.x, hop.toZ - a.z) < (a.r ?? 0.5))) return false;
   mob.hop = hop;
   return true;
 }
@@ -2135,7 +2144,9 @@ function floatingLatchAxis(mob, supported, floating, fallback) {
 // erected the lane (sense again along it), undefined when a lane update
 // is due.
 function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
-  if (mob.roam?.entry || mob.roam?.smooth || mob.liquid) return undefined;
+  // A soak leave stride never rides: it quits its block instead of
+  // rounding it (a ride around the quit block is not a quit).
+  if (mob.roam?.entry || mob.roam?.smooth || mob.roam?.noRide || mob.liquid) return undefined;
   if (!mob.lane && (mob.followCool ?? 0) <= 0) {
     const headon = mob.yawTarget == null || Math.abs(normYaw(mob.yawTarget - mob.yaw)) <= HEADON_TOL;
     // A latched plan or maneuver outranks the lottery: the planner already
@@ -3422,6 +3433,14 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // The column regime preempts it (the plan survives underneath and
   // resumes at release).
   const navHold = mob.liquid ? false : (mob.nav ? navTick(mob, dt, supported, floating, peers) : false);
+  // Soak freeze (face + dwell + about-face pivot): the mob stands beside
+  // its handled block (soak.js owns the yaw). The hold pauses entry,
+  // re-picks and refresh exactly like a latched plan so nothing steals
+  // the freeze, and every translation below is revoked afterwards — a held
+  // mob never moves, it only turns.
+  const soakHold = (mob._soakDwell ?? 0) > 0;
+  const frozen = soakHold || mob._soakFace === true || mob._soakPivot === true;
+  const fx0 = mob.pos.x, fz0 = mob.pos.z, leg0 = mob.legPhase;
   // Tunnel-entry attraction primes over everything (open roam, wall rides,
   // wander picks): draws repeat every scan until one accepts, steered as a
   // plain roam commit. While one runs, the picks below pause (stuck/refresh
@@ -3470,14 +3489,14 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // hold the next draw off. The veto timers make ignore/ride decisions
   // survive until the stuck detector re-picks the mob away.
   tickTransitionTimers(mob, dt);
-  const entryHold = supported && !floating && !mob.liquid ? entryTick(mob, dt, rand, { supported, floating, pickTarget }) : false;
+  const entryHold = supported && !floating && !mob.liquid && !frozen ? entryTick(mob, dt, rand, { supported, floating, pickTarget }) : false;
   // 2-wide crossing state: maintained while the mouth holds, draws the exit
   // at the first hold tick and closes with cooldown at the leave
   // (passageTick owns it; lane owners and entry commits are exempt).
   // A live water-door passage also ticks while floating.
-  if ((supported && !floating) || mob.passage) passageTick(mob, dt, supported, floating, rand, pickTarget);
+  if (!frozen && ((supported && !floating) || mob.passage)) passageTick(mob, dt, supported, floating, rand, pickTarget);
   const peersEff = peers;
-  if (!entryHold && !navHold) {
+  if (!entryHold && !navHold && !frozen) {
     mob.wanderT -= dt;
     const dx = mob.target ? mob.target.x - mob.pos.x : 0;
     const dz = mob.target ? mob.target.z - mob.pos.z : 0;
@@ -3547,8 +3566,11 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
         // rand draws (roamSpan) in slow-but-steady solo walkers and shift
         // pinned seeds — the peer path owns progress escalation, where
         // herds move fast enough to tell dawdling from wedging.
-        if (mob.stuckT >= stuckNeed && mob.roam?.smooth !== true && !isStepCommit(mob)
-          && mob.liquid == null && !liquidHold) {
+        // A noRide leave stride owns its target past stuck: the commit
+      // persists (the soak timeout bounds a truly blocked stride), so the
+      // quit walk is never re-picked into a wall ride.
+      if (mob.stuckT >= stuckNeed && mob.roam?.smooth !== true && !isStepCommit(mob)
+          && mob.roam?.noRide !== true && mob.liquid == null && !liquidHold) {
           mob.target = pickTarget(mob, rand);
           mob.wanderT = roamSpan(rand);
           mob.stuckT = 0;
@@ -3566,7 +3588,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
       // committed liquid bodies never maneuver here either: the regime's
       // own pocket escape owns wedges instead of stealing its exit bearing.
       if ((mob.stuckT >= stuckNeed || progStuck) && mob.roam?.smooth !== true
-        && !isStepCommit(mob) && mobRank(mob) < 3 && mob.liquid == null && !liquidHold) {
+        && !isStepCommit(mob) && mob.roam?.noRide !== true && mobRank(mob) < 3 && mob.liquid == null && !liquidHold) {
         // Shuffle within snout-sweep range of walls: no forced maneuver —
         // its turn would sweep the snout along the rock — hand decide a
         // fresh wall-aware commit instead (open headings read clearance),
@@ -3785,6 +3807,10 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   if (peersEff) slow = Math.min(slow, followSlow(mob, peersEff, grid));
   let savedSpeed = 0;
   if (slow !== 1) { savedSpeed = mob.speed; mob.speed *= slow; }
+  // Soak hurry: twice the feet while navigating to a soaked block (face,
+  // dwell, pivot and the quit walk run without nav, so they keep the base
+  // pace). Same save/restore as slow above — every drive below reads it.
+  if (soakHurrying(mob)) { if (!savedSpeed) savedSpeed = mob.speed; mob.speed *= SOAK_HURRY; }
   // The standing step offer: a drop straight ahead (the mob is at the
   // head of a flight) is taken without a draw, so the staircase is walked
   // instead of ridden. It is offered BEFORE the servo, because the flight
@@ -3796,7 +3822,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // at a stair head) is fair game, or the rail would keep it there.
   // Never a latched plan, an entry commit or a 2-wide crossing. A
   // floating body never takes it (the column regime owns its own slice).
-  if (supported && !floating && !mob.nav && !mob.liquid &&
+  if (supported && !floating && !mob.nav && !mob.liquid && !frozen &&
       (mob.followLine?.touch !== true || (mob.stuckT ?? 0) >= STUCK_T) &&
       mob.roam?.entry !== true && !mob.passage && !isStepCommit(mob) &&
       (mob._turnAway ?? 0) <= 0) {
@@ -3805,21 +3831,32 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // The column regime drives itself (enter + cruise + exit, see
   // liquidTickDrive): the servo, roam, and wander planes below stay off
   // while it holds, exactly like a latched hop owns its slice.
+  // The corridor servo stays off while frozen on a soaked block too: it
+  // would re-latch a lane and steer the yaw away from the soak pin (a
+  // dead-end U-turn blend fighting pinFace forever, dwell never starting)
+  // while translation is revoked anyway — the frozen turn below is the
+  // only yaw writer.
   let servoed = false;
   let roamed = false;
-  if (mob.liquid) {
+  if (mob.liquid && !frozen) {
     liquidTickDrive(mob, dt, supported, floating, peersEff, grid, turnGate);
-  } else {
+  } else if (!mob.liquid && !frozen) {
     servoed = servoTick(mob, dt, supported, floating, rand, pickTarget, lanePeerGate, peersEff, turnGate);
   // A lane release hands the mob an exit commit of its own; the plan
   // wins, so the nav commit is re-published before the step below.
+  // Frozen on a soaked block, the roam drives stay off too: the commit
+  // drive would re-aim (wall-touch latch, stall recovery) and fight the
+  // frozen turn exactly like the servo did — the pin owns the heading.
   if (navHold) navCommit(mob);
-  if (!servoed && supported && (!floating || floatDrive)) {
-    // Latched while navigating: the plan owns the commit, so the decide
-    // branch stays off and the peer dodge never re-aims the mob away
-    // from its path.
+  if (!frozen && !servoed && supported && (!floating || floatDrive)) {
+    // Latched while navigating (or frozen on a soaked block): the plan —
+    // or the soak pin — owns the commit, so the decide branch stays off
+    // and the peer dodge never re-aims the mob away from its path. Face
+    // and pivot hold no commit at all: latched keeps decide off them too,
+    // so the frozen turn below is the only yaw writer.
+    const latched = navHold || frozen;
     roamed = roamStep(mob, dt, supported, floating, rand, pickTarget, blockedByMob,
-      navHold ? null : (plan ? plan.heading : cruise), turnGiveGate, navHold);
+      latched ? null : (plan ? plan.heading : cruise), turnGiveGate, latched);
   }
   }
   // Lane-less peer-grind watch (same discipline as the laned cruise,
@@ -3828,9 +3865,9 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // Stationary mobs, holders, smooth crossings, entry commits, and column
   // bodies never maneuver — their peers' episodes yield instead (the
   // column passes under peers by rule).
-  if (!mob.lane && peersEff && supported && (!floating || floatDrive) && (mob.speed ?? 0) > 0 &&
-    mobRank(mob) < 3 && mob.roam?.smooth !== true && mob.roam?.entry !== true
-    && !isStepCommit(mob) && mob.liquid == null && !(mob._turnAway > 0)) {
+  if (!frozen && !mob.lane && peersEff && supported && (!floating || floatDrive) && (mob.speed ?? 0) > 0 &&
+      mobRank(mob) < 3 && mob.roam?.smooth !== true && mob.roam?.entry !== true
+      && !isStepCommit(mob) && mob.liquid == null && !(mob._turnAway > 0)) {
     grindWatchTick(mob, dt, supported, floating, peersEff, grid);
   } else if (!mob.lane) mob._peerStall = 0;
   // While airborne roamStep is skipped and this fallback is the only
@@ -3838,7 +3875,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // landing cell (down the drop, never away from it). Grounded, roamStep
   // drives (roamed) so this never runs. A committed liquid body never
   // takes it: the regime owns its own slice.
-  if (mob.liquid == null && mob.target && !servoed && !roamed && (!floating || floatDrive)) {
+  if (!frozen && mob.liquid == null && mob.target && !servoed && !roamed && (!floating || floatDrive)) {
     // Legal-step gate (non-jumping walkers): never up, down at most
     // maxDrop. A deeper drop is a vertical air wall — rejected exactly
     // like solid, so the stuck detector re-picks instead of cliff walking.
@@ -3895,7 +3932,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // re-rolling, so this path draws only when the lane flow never saw it.
   // Planned contacts skip the draw and hop on the legacy line. Column
   // bodies own their exit (liquidTickDrive above) and never draw here.
-  if (mob.liquid == null && floatDrive && !mob.hop && (mob.hopCd ?? 0) <= 0 && !exitVetoed(mob)
+  if (!frozen && mob.liquid == null && floatDrive && !mob.hop && (mob.hopCd ?? 0) <= 0 && !exitVetoed(mob)
     && Math.abs(normYaw(mob.yawTarget - mob.yaw)) <= HEADON_TOL) {
     const hx = Math.sin(mob.yaw), hz = Math.cos(mob.yaw);
     const blocked = !makeStepOk(mob, true, true, mob.nose.along, mob.yaw)(
@@ -3921,6 +3958,16 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
         mob._transDecision = null;
       }
     }
+  }
+  // Soak freeze (dwell + pivot): every drive above ran on live state on
+  // purpose — clocks, latches and the group plan stay warm — then the
+  // translation is revoked: the body stands exactly still and only turns
+  // toward the yaw the dispatch owns.
+  if (frozen) {
+    mob.pos.x = fx0; mob.pos.z = fz0;
+    if (mob.vel) { mob.vel.x = 0; mob.vel.z = 0; }
+    mob.legPhase = leg0;
+    turnTo(mob, dt, TURN_RATE * 2);
   }
   // One-tick plan: consumed above (roam or wander) or ignored (servo) —
   // never carried over, the planner re-runs (and re-latches holds) every
@@ -3952,7 +3999,8 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // Vertical plane (support state computed above, pre-move).
   stepVertical(mob, dt, surface, floating, supported);
   // Cosmetic: alternating leg swing + tail sway while walking (scene only).
-  mob.legPhase += dt * mob.speed * 4;
+  // Frozen mobs keep their restored phase: no moonwalking in place.
+  if (!frozen) mob.legPhase += dt * mob.speed * 4;
   if (mob.root) {
     const legs = mob.root.userData.legs;
     for (let i = 0; i < legs.length; i++) {

@@ -192,6 +192,79 @@ export function aabbIntersectsSolid(px, py, pz, hw, h) {
 // Worst body-vs-rock overlap depth (max intersection volume over the
 // overlapped solid cells), or 0 for a free pose. Lets an already-touching
 // floating hull hold or ease off a contact without ever deepening it.
+// In-place spin sweep kernel: the body stands centred on (px, pz) at feet
+// level py and turns — the frozen soak face/dwell/pivot owns the yaw alone.
+// The body box is yaw-independent (one check); the nose/tail discs sweep a
+// circle (sampled headings). `ignore` names one voxel cell skipped by every
+// solid test (the handled block itself: the nose overlaps it by design when
+// the mob faces it). Tail included: it stays out of the step probes (mobs
+// turn, never reverse) but it sweeps in place. Vertical headroom reads the
+// centre column like the step probes.
+//
+// The raw sweep ({bodyFree, headFree, free per heading}) lets callers rank
+// stances instead of just vetoing them: `spinClearAt` is the all-free case,
+// `spinFacingClear` the one-pose case (the dwell facing toward the block).
+function sweepBoxHits(py, h, ign, cx, cz, r) {
+  const x0 = Math.floor(cx - r), x1 = Math.floor(cx + r);
+  const z0 = Math.floor(cz - r), z1 = Math.floor(cz + r);
+  const y0 = Math.floor(py), y1 = Math.floor(py + h - 1e-4);
+  for (let by = y0; by <= y1; by++)
+    for (let bx = x0; bx <= x1; bx++)
+      for (let bz = z0; bz <= z1; bz++) {
+        if (bx + 1 <= cx - r || bx >= cx + r) continue;
+        if (bz + 1 <= cz - r || bz >= cz + r) continue;
+        if (by + 1 <= py || by >= py + h) continue;
+        if (ign(bx, by, bz)) continue;
+        if (isSolidCell(bx, by, bz)) return true;
+        if (mobExtraSolid && mobExtraSolid(bx, by, bz)) return true;
+      }
+  return false;
+}
+
+export function spinSweep(px, py, pz, hw, h, nose, tail, ignore = null, samples = 12) {
+  const ign = (bx, by, bz) => ignore != null && bx === ignore.x && by === ignore.y && bz === ignore.z;
+  const n = Math.max(4, samples | 0);
+  const free = [];
+  for (let i = 0; i < n; i++) {
+    const yaw = (i * Math.PI * 2) / n;
+    const sx = Math.sin(yaw), cz = Math.cos(yaw);
+    let blocked = false;
+    if (nose && (nose.along || nose.r)) {
+      blocked = sweepBoxHits(py, h, ign, px + sx * (nose.along ?? 0), pz + cz * (nose.along ?? 0), nose.r ?? 0.2);
+    }
+    if (!blocked && tail && (tail.along || tail.r)) {
+      blocked = sweepBoxHits(py, h, ign, px + sx * (tail.along ?? 0), pz + cz * (tail.along ?? 0), tail.r ?? 0.2);
+    }
+    free.push(!blocked);
+  }
+  return {
+    bodyFree: !sweepBoxHits(py, h, ign, px, pz, hw),
+    headFree: centerHeadroom(px, py, pz, h),
+    free,
+  };
+}
+
+export function spinClearAt(px, py, pz, hw, h, nose, tail, ignore = null, samples = 12) {
+  const s = spinSweep(px, py, pz, hw, h, nose, tail, ignore, samples);
+  return s.bodyFree && s.headFree && s.free.every((f) => f);
+}
+
+// One-pose check along a single yaw (the dwell facing toward the block):
+// body box plus nose and tail discs at that heading. Same ignore rule.
+export function spinFacingClear(px, py, pz, hw, h, nose, tail, yaw, ignore = null) {
+  const ign = (bx, by, bz) => ignore != null && bx === ignore.x && by === ignore.y && bz === ignore.z;
+  if (sweepBoxHits(py, h, ign, px, pz, hw)) return false;
+  if (!centerHeadroom(px, py, pz, h)) return false;
+  const sx = Math.sin(yaw), cz = Math.cos(yaw);
+  if (nose && (nose.along || nose.r)) {
+    if (sweepBoxHits(py, h, ign, px + sx * (nose.along ?? 0), pz + cz * (nose.along ?? 0), nose.r ?? 0.2)) return false;
+  }
+  if (tail && (tail.along || tail.r)) {
+    if (sweepBoxHits(py, h, ign, px + sx * (tail.along ?? 0), pz + cz * (tail.along ?? 0), tail.r ?? 0.2)) return false;
+  }
+  return true;
+}
+
 export function bodyOverlapDepth(px, py, pz, hw, h) {
   const x0 = Math.floor(px - hw), x1 = Math.floor(px + hw);
   const z0 = Math.floor(pz - hw), z1 = Math.floor(pz + hw);

@@ -1,0 +1,1601 @@
+// Soaked-dirt dispatch (mobs/soak.js) on real voxels: settle -> pending,
+// nearest-by-nav mob assigned, walk, 1.5 s dwell, block dries (non-soaked).
+// Give-up stays pending and retries when the world opens; n >= 2 blocks
+// chain onto the cheapest owner tail; a broken base aborts.
+import assert from "node:assert/strict";
+import { AIR, DIRT, STONE, WATER } from "../../../src/core/blocks.js";
+import { setDimension, resetWorld, setBlock, getBlock, worldRevision } from "../../../src/core/store.js";
+import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
+import { FARM_WALK, tickFarmMob, aabbIntersectsSolid } from "../../../src/mobs/mover.js";
+import { NO_EXPIRY } from "../../../src/mobs/step.js";
+import {
+  armReaction, tickReactions, variantAt, clearReactionAt, resetReactionMemory,
+  onReaction,
+} from "../../../src/world/reactions.js";
+import {
+  noteSoakSettled, tickSoak, soakPending, resetSoak, SOAK_DWELL_T,
+  soakRankSlots, soakOwners, SOAK_DEEP_SLICE,
+} from "../../../src/mobs/soak.js";
+
+const DT = 1 / 60;
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+function fresh() {
+  resetWorld("over");
+  setDimension("over");
+  resetReactionMemory();
+  resetSoak();
+}
+
+function makeMob(x, y, z, seed = 1) {
+  const spec = LIVESTOCK_SPECS.pig;
+  const shape = specCircles(spec);
+  const mob = {
+    type: "pig", dim: "over", pos: { x, y, z }, vel: { x: 0, y: 0, z: 0 },
+    hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
+    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
+    capabilities: { walk: true, float: true },
+    yaw: 0, yawTarget: 0, target: null, wanderT: NO_EXPIRY,
+    legPhase: 0, speed: FARM_WALK, rand: mulberry32(seed),
+    stuckT: 0, lastX: x, lastZ: z, fallFrom: y, lane: null, servoStall: 0,
+    blendFrom: null, blendT: 0, roam: null, followLine: null, followCool: 0,
+    turnHold: 0, entryScanT: 0, jrng: null, stepRng: null, stepping: false,
+    wallFollow: false, oneWide: false, tunnelPass: false, inPassage: false, passage: null,
+    entryCoolT: 0, entryCoolKey: null,
+  };
+  return mob;
+}
+
+function floor(x0, z0, x1, z1, y = 0) {
+  for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) setBlock(x, y, z, STONE);
+}
+
+function pool(x0, z0, x1, z1, y = 1) {
+  for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) setBlock(x, y, z, WATER);
+}
+
+// Wet a dirt block through the real reaction (arm + 0.5 s settle) and feed
+// the dispatch exactly like main.js does.
+function wet(x, y, z) {
+  setBlock(x, y, z, DIRT);
+  const arm = armReaction(x, y, z, WATER);
+  assert.ok(arm?.armed, `wet: arms at (${x},${y},${z})`);
+  const res = tickReactions(0.5);
+  assert.ok(res.settled.length, "wet: settles");
+  assert.equal(variantAt(x, y, z), "wet_water");
+  noteSoakSettled("over", x, y, z);
+}
+
+const stay = (m) => ({ x: m.pos.x, z: m.pos.z });
+
+function stepAll(mobs, dt = DT) {
+  for (const m of mobs) tickFarmMob(m, dt, stay, m.rand, null, null);
+  return tickSoak(dt, mobs);
+}
+
+// --- nearest-by-nav mob wins, walks, dwells ~1.5 s, block dries ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+const near = makeMob(-3.5, 1, 0.5, 11);
+const far = makeMob(8.5, 1, 0.5, 22);
+stepAll([near, far]);
+assert.ok(near._soakQueue?.length === 1, "nearest: the close mob owns the block");
+assert.ok(!far._soakQueue, "nearest: the far mob stays free");
+let ticks = 0;
+let dwelled = false;
+for (; ticks < 3000; ticks++) {
+  stepAll([near, far]);
+  if ((near._soakDwell ?? 0) > 0) dwelled = true;
+  if (variantAt(0, 1, 0) == null) break;
+}
+assert.ok(variantAt(0, 1, 0) == null, "handled: the block dries back to dirt");
+assert.ok(dwelled, "handled: the mob dwelled beside the block first");
+assert.equal(getBlock(0, 1, 0), DIRT, "handled: the dirt base stays");
+assert.ok(Math.hypot(near.pos.x - 0.5, near.pos.z - 0.5) < 2.5, "handled: the mob stood by the block");
+assert.ok(near._soakPivot === true, "handled: pivot runs after drying");
+// The release lands once pivot + quit walk end.
+for (let t = 0; t < 400 && near._soakQueue; t++) stepAll([near, far]);
+assert.ok(!near._soakQueue, "handled: the mob is released");
+assert.ok(near._soakDwell === 0, "handled: no dwell residue");
+console.log(`PASS nearest-walk-dwell-dry (${ticks} ticks)`);
+
+// --- dwell lasts ~1.5 s before drying ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+const dw = makeMob(-2.5, 1, 0.5, 33);
+let arriveTick = -1, dryTick = -1;
+for (let t = 0; t < 3000; t++) {
+  stepAll([dw]);
+  if (arriveTick < 0 && (dw._soakDwell ?? 0) > 0) arriveTick = t;
+  if (variantAt(0, 1, 0) == null) { dryTick = t; break; }
+}
+assert.ok(arriveTick >= 0 && dryTick > arriveTick, "dwell: arrival then drying");
+const dwellS = (dryTick - arriveTick) * DT;
+assert.ok(Math.abs(dwellS - SOAK_DWELL_T) < 0.25, `dwell: ~1.5 s (got ${dwellS.toFixed(2)} s)`);
+console.log(`PASS dwell-hold (${dwellS.toFixed(2)} s)`);
+
+// --- unreachable: give up, stays pending (still soaked-marked) ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+// Wall all eight neighbours (sides + corners): no stance slot stands,
+// top is never an option.
+setBlock(-1, 1, 0, STONE); setBlock(1, 1, 0, STONE);
+setBlock(0, 1, -1, STONE); setBlock(0, 1, 1, STONE);
+setBlock(-1, 1, -1, STONE); setBlock(1, 1, -1, STONE);
+setBlock(-1, 1, 1, STONE); setBlock(1, 1, 1, STONE);
+const stuck = makeMob(-4.5, 1, 0.5, 44);
+for (let t = 0; t < 120; t++) stepAll([stuck]);
+assert.ok(!stuck._soakQueue, "sealed: no mob is assigned");
+assert.ok(!stuck.nav, "sealed: no nav latches");
+assert.equal(soakPending("over").length, 1, "sealed: the block stays pending");
+assert.equal(variantAt(0, 1, 0), "wet_water", "sealed: still soaked-marked");
+console.log("PASS sealed-give-up-stays-pending");
+
+// --- opening the world retries the pending block ---
+setBlock(1, 1, 0, AIR); // worldRevision bumps: the retry gate reopens
+let assigned = false;
+for (let t = 0; t < 120; t++) {
+  stepAll([stuck]);
+  if (stuck._soakQueue?.length || stuck.nav) { assigned = true; break; }
+}
+assert.ok(assigned, "retry: the pending block assigns once a side opens");
+console.log("PASS retry-on-open");
+
+// --- n = 2 chains onto the cheapest route block, not the tail ---
+fresh();
+floor(-20, -10, 20, 10);
+wet(0, 1, 0); // A first: oldest pending assigns first
+const chaser = makeMob(-4.5, 1, 0.5, 55);
+const rival = makeMob(19.5, 1, 0.5, 66);
+stepAll([chaser, rival]);
+assert.ok(chaser._soakQueue?.length === 1, "chain: the close mob takes A");
+wet(3, 1, 0); // B: 3 from A's tail, ~16 from the rival
+stepAll([chaser, rival]);
+assert.ok(chaser._soakQueue?.length === 2, "chain: B stacks behind A's owner (route distance 3 wins)");
+assert.ok(!rival._soakQueue, "chain: the rival stays out");
+let done2 = 0;
+for (let t = 0; t < 4000; t++) {
+  stepAll([chaser, rival]);
+  if (variantAt(0, 1, 0) == null && variantAt(3, 1, 0) == null) { done2 = t; break; }
+}
+assert.ok(variantAt(0, 1, 0) == null && variantAt(3, 1, 0) == null, "chain: both blocks dry");
+for (let t = 0; t < 120 && chaser._soakQueue; t++) stepAll([chaser, rival]);
+assert.ok(!chaser._soakQueue, "chain: the owner is released at the end");
+console.log(`PASS chain-two-blocks (${done2} ticks)`);
+
+// --- a second free mob takes a far block instead ---
+fresh();
+floor(-20, -10, 20, 10);
+wet(-8, 1, 0);
+const left = makeMob(-11.5, 1, 0.5, 77);
+const right = makeMob(7.5, 1, 0.5, 88);
+stepAll([left, right]);
+assert.ok(left._soakQueue?.length === 1, "split: left takes its block");
+wet(8, 1, 0); // far from left's tail, next to right
+for (let t = 0; t < 10; t++) stepAll([left, right]);
+assert.ok(right._soakQueue?.length === 1, "split: the far block goes to the nearer free mob");
+console.log("PASS split-two-mobs");
+
+// --- face, dwell frozen, pivot in place, quit walk, release ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+const face = makeMob(-3.5, 1, 0.5, 111);
+for (let t = 0; t < 3000 && !face._soakFace && (face._soakDwell ?? 0) <= 0; t++) stepAll([face]);
+assert.ok(face._soakFace === true, "face: turns in place on arrival");
+// Face phase: zero translation, yaw sweeps onto the block.
+let maxStep = 0, px = face.pos.x, pz = face.pos.z, faceDot = -2;
+for (let t = 0; t < 200 && face._soakFace; t++) {
+  stepAll([face]);
+  maxStep = Math.max(maxStep, Math.hypot(face.pos.x - px, face.pos.z - pz));
+  px = face.pos.x; pz = face.pos.z;
+  const dx = 0.5 - face.pos.x, dz = 0.5 - face.pos.z;
+  const l = Math.hypot(dx, dz) || 1;
+  faceDot = Math.max(faceDot, (Math.sin(face.yaw) * dx + Math.cos(face.yaw) * dz) / l);
+}
+assert.equal(maxStep, 0, `face: exactly still while facing (max step ${maxStep})`);
+assert.ok(faceDot > 0.8, `face: block ahead at dwell start (dot ${faceDot.toFixed(2)})`);
+// Dwell: 1.5 s, still exactly frozen, still facing.
+assert.ok((face._soakDwell ?? 0) > 0, "dwell: starts after facing");
+assert.ok(soakOwners([face]).includes(face), "tint: green while dwelling (queue non-empty)");
+maxStep = 0;
+for (let t = 0; t < 200 && (face._soakDwell ?? 0) > 0; t++) {
+  stepAll([face]);
+  maxStep = Math.max(maxStep, Math.hypot(face.pos.x - px, face.pos.z - pz));
+  px = face.pos.x; pz = face.pos.z;
+}
+assert.equal(maxStep, 0, `dwell: exactly still (max step ${maxStep})`);
+assert.ok(variantAt(0, 1, 0) == null, "dwell: dried while stopped");
+// Pivot in place: no nav, no translation, yaw sweeps to face away.
+assert.ok(!face.nav, "pivot: no instant re-nav after drying");
+assert.ok(face._soakPivot === true, "pivot: pivot phase runs");
+assert.ok(soakOwners([face]).includes(face), "tint: green through the about-face (queue empty, pivot on)");
+let maxPivotStep = 0, qx = face.pos.x, qz = face.pos.z;
+for (let t = 0; t < 200 && face._soakPivot; t++) {
+  stepAll([face]);
+  maxPivotStep = Math.max(maxPivotStep, Math.hypot(face.pos.x - qx, face.pos.z - qz));
+  qx = face.pos.x; qz = face.pos.z;
+}
+assert.equal(maxPivotStep, 0, `pivot: no translation while pivoting (max ${maxPivotStep})`);
+const ax = face.pos.x - 0.5, az = face.pos.z - 0.5, al = Math.hypot(ax, az) || 1;
+const awayDot = (Math.sin(face.yaw) * ax + Math.cos(face.yaw) * az) / al;
+assert.ok(awayDot > 0.9, `pivot: faces away (dot ${awayDot.toFixed(2)})`);
+// Quit walk: leaves on foot, never rides, then releases.
+assert.ok(face._soakLeave, "leave: quit walk starts (queue was empty)");
+assert.ok(!soakOwners([face]).includes(face), "tint: untinted at the quit walk (handling done)");
+const g0 = Math.hypot(face.pos.x - 0.5, face.pos.z - 0.5);
+let rode = 0;
+for (let t = 0; t < 400 && face._soakQueue; t++) {
+  stepAll([face]);
+  if (face.wallFollow || face.lane || face.oneWide) rode++;
+}
+const g1 = Math.hypot(face.pos.x - 0.5, face.pos.z - 0.5);
+assert.ok(g1 > g0 + 1.5, `leave: moves away (gap ${g0.toFixed(2)} -> ${g1.toFixed(2)})`);
+assert.equal(rode, 0, "leave: never wall-rides around the quit block");
+assert.ok(!face._soakQueue, "leave: released after the quit walk");
+console.log("PASS face-dwell-pivot-leave");
+
+// --- a chained block ahead skips the pivot: immediate green path ---
+fresh();
+floor(-20, -10, 20, 10);
+wet(0, 1, 0);
+const ch2 = makeMob(-4.5, 1, 0.5, 222);
+stepAll([ch2]);
+wet(3, 1, 0); // east of A: ahead of the east-facing dweller
+for (let t = 0; t < 10; t++) stepAll([ch2]);
+assert.ok(ch2._soakQueue?.length === 2, "chain-skip: stacked");
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([ch2]);
+assert.ok(variantAt(0, 1, 0) == null, "chain-skip: A dried");
+assert.ok(!ch2._soakPivot, "chain-skip: no pivot with next block ahead");
+let sawLeave = false;
+for (let t = 0; t < 10; t++) {
+  stepAll([ch2]);
+  if (ch2._soakLeave) sawLeave = true;
+}
+assert.ok(ch2.nav, "chain-skip: immediate nav to B with its green path");
+assert.ok(!sawLeave, "chain-skip: no quit walk with B queued");
+for (let t = 0; t < 3000 && variantAt(3, 1, 0) != null; t++) stepAll([ch2]);
+assert.ok(variantAt(3, 1, 0) == null, "chain-skip: B dried right after");
+console.log("PASS chain-skip-pivot-ahead");
+
+// --- a chained block behind skips the pivot too: the nav turns naturally ---
+fresh();
+floor(-20, -10, 20, 10);
+wet(0, 1, 0);
+const ch3 = makeMob(-4.5, 1, 0.5, 223);
+stepAll([ch3]);
+wet(0, 1, 4); // north of A: outside the dweller's old frontal cone
+for (let t = 0; t < 10; t++) stepAll([ch3]);
+assert.ok(ch3._soakQueue?.length === 2, "chain-behind: stacked");
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([ch3]);
+assert.ok(variantAt(0, 1, 0) == null, "chain-behind: A dried");
+assert.ok(!ch3._soakPivot, "chain-behind: no about-face with B queued, whatever the angle");
+let sawLeaveBehind = false;
+for (let t = 0; t < 10; t++) {
+  stepAll([ch3]);
+  if (ch3._soakLeave) sawLeaveBehind = true;
+}
+assert.ok(ch3.nav, "chain-behind: immediate nav to B with its green path");
+assert.ok(!sawLeaveBehind, "chain-behind: no quit walk with B queued");
+for (let t = 0; t < 3000 && variantAt(0, 1, 4) != null; t++) {
+  stepAll([ch3]);
+  if (ch3._soakLeave) assert.fail("chain-behind: no quit walk with B queued");
+}
+assert.ok(variantAt(0, 1, 4) == null, "chain-behind: B dried right after");
+console.log("PASS chain-no-pivot-behind");
+
+// --- a crowded flanking pair: the second block is reached through the
+// 1-wide gap between the two dirt columns, without wedging green ---
+// Both blocks soaked two cells apart: the first handling deactivates
+// (crowded blink), then the mob walks to the second one past the dirt
+// corners. Nose grazes may pause translation mid-turn, but the walk
+// always completes: no pivot mid-chain, bounded stall, both blocks dry.
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, -1);
+wet(0, 1, 1);
+const gap = makeMob(-3.5, 1, 0.5, 31);
+for (let t = 0; t < 10; t++) stepAll([gap]);
+assert.ok(gap._soakQueue?.length === 2, "gap: both flanking blocks stack");
+let gapTicks = 0, gapPivots = 0, gapStall = 0, gapDist = 0;
+let gpx = gap.pos.x, gpz = gap.pos.z;
+for (; gapTicks < 6000; gapTicks++) {
+  const wasPivot = gap._soakPivot === true;
+  stepAll([gap]);
+  const gstep = Math.hypot(gap.pos.x - gpx, gap.pos.z - gpz);
+  gapDist += gstep;
+  gpx = gap.pos.x; gpz = gap.pos.z;
+  if (gap._soakPivot && !wasPivot) gapPivots++;
+  if (gap.nav && !gap._soakFace && (gap._soakDwell ?? 0) <= 0 && gstep < 1e-4) gapStall++;
+  if (variantAt(0, 1, -1) == null && variantAt(0, 1, 1) == null) break;
+}
+assert.ok(variantAt(0, 1, -1) == null && variantAt(0, 1, 1) == null, "gap: both blocks dry");
+assert.ok(gapPivots <= 1, `gap: no mid-chain pivot (terminal only, got ${gapPivots})`);
+assert.ok(gapStall < 300, `gap: nose-graze stalls stay bounded (got ${gapStall} ticks)`);
+assert.ok(gapDist > 2, `gap: the mob walked to the second block (${gapDist.toFixed(2)} m)`);
+for (let t = 0; t < 600 && gap._soakQueue; t++) stepAll([gap]);
+assert.ok(!gap._soakQueue, "gap: the owner is released at the end");
+console.log(`PASS gap-flanking-pair (${gapTicks} ticks, ${gapStall} stall)`);
+
+// --- route distance beats tail distance when assigning ---
+fresh();
+floor(-40, -10, 40, 10);
+wet(0, 1, 0); // A
+const m1 = makeMob(-25.5, 1, 0.5, 224);
+stepAll([m1]);
+assert.ok(m1._soakQueue?.length === 1, "route-dist: A assigned");
+wet(20, 1, 0); // A2 far east: only m1 around, joins its chain
+for (let t = 0; t < 10; t++) stepAll([m1]);
+assert.deepEqual(m1._soakQueue.map((c) => c.x), [0, 20], "route-dist: A2 stacks");
+const m2 = makeMob(10, 1, 0.5, 225); // free rival, east side
+wet(2, 1, 0); // B: route-near (2 from A), tail-far (18 from A2), rival at 8
+for (let t = 0; t < 10; t++) stepAll([m1, m2]);
+assert.ok(m1._soakQueue?.some((c) => c.x === 2), "route-dist: B joins the chain it lies on");
+assert.ok(!m2._soakQueue, "route-dist: nearer-tail rival loses to the route");
+assert.deepEqual(m1._soakQueue.map((c) => c.x), [0, 2, 20], "route-dist: reordered shortest");
+for (let t = 0; t < 12000 && (variantAt(0, 1, 0) != null || variantAt(2, 1, 0) != null || variantAt(20, 1, 0) != null); t++) {
+  stepAll([m1, m2]);
+  if (variantAt(2, 1, 0) == null && variantAt(20, 1, 0) != null) continue;
+  if (variantAt(20, 1, 0) == null && variantAt(2, 1, 0) != null) {
+    assert.fail("route-dist: B must dry before A2");
+  }
+}
+assert.ok(variantAt(0, 1, 0) == null && variantAt(2, 1, 0) == null && variantAt(20, 1, 0) == null,
+  "route-dist: all dry in route order");
+console.log("PASS route-dist-assign");
+
+// --- pivot picks the freest escape heading when away is blocked ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+// Wall straight behind the dweller's away side (mob west of dirt).
+for (let z = -2; z <= 2; z++) for (let y = 1; y <= 2; y++) setBlock(-5, y, z, STONE);
+const esc = makeMob(-3.5, 1, 0.5, 333);
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([esc]);
+assert.ok(variantAt(0, 1, 0) == null, "escape: dried");
+for (let t = 0; t < 200 && esc._soakPivot; t++) stepAll([esc]);
+assert.ok(!esc._soakPivot, "escape: pivot ends");
+const ex = esc.pos.x - 0.5, ez = esc.pos.z - 0.5, el = Math.hypot(ex, ez) || 1;
+const escAwayDot = (Math.sin(esc.yaw) * ex + Math.cos(esc.yaw) * ez) / el;
+assert.ok(Math.abs(escAwayDot) < 0.7, `escape: did not pivot into the wall (dot ${escAwayDot.toFixed(2)})`);
+const fwdX = esc.pos.x + Math.sin(esc.yaw) * 0.6, fwdZ = esc.pos.z + Math.cos(esc.yaw) * 0.6;
+assert.ok(!aabbIntersectsSolid(fwdX, esc.pos.y, fwdZ, esc.hw, esc.h), "escape: faces open space");
+console.log("PASS pivot-escape");
+
+// --- a noRide leave stride never latches a wall ride ---
+// Seed 444 walks head-on into the wall and latches a ride at ~t=54 without
+// the marker (deterministic); with it, tryPreLane never draws, so no ride
+// can ever latch — the assert is exact in both directions.
+fresh();
+floor(-10, -10, 10, 10);
+for (let z = -3; z <= 3; z++) for (let y = 1; y <= 2; y++) setBlock(3, y, z, STONE);
+const rideNo = makeMob(0, 1, 0.5, 444);
+rideNo.yaw = Math.PI / 2;
+// target and tgt share the reference: separate objects read as a broken
+// commit and decide would re-roll the stride every tick.
+const rideTarget = { x: 6, z: 0.5 };
+rideNo.target = rideTarget;
+rideNo.roam = {
+  mode: "commit", heading: Math.PI / 2, target: rideTarget, tgt: rideTarget,
+  t: 0, span: NO_EXPIRY, noRide: true,
+};
+rideNo.wanderT = NO_EXPIRY;
+let latchedNo = false;
+for (let t = 0; t < 150; t++) {
+  tickFarmMob(rideNo, DT, stay, rideNo.rand, null, null);
+  if (rideNo.lane || rideNo.wallFollow) latchedNo = true;
+}
+assert.ok(!latchedNo, "noRide: head-on wall never latches a ride with the marker");
+console.log("PASS noRide-head-on");
+
+// --- broken base mid-nav aborts (no dwell, no drying trick) ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+const aborter = makeMob(-6.5, 1, 0.5, 99);
+stepAll([aborter]);
+assert.ok(aborter._soakQueue?.length === 1, "abort: assigned");
+for (let t = 0; t < 30; t++) stepAll([aborter]);
+assert.ok(aborter.nav || aborter._soakQueue?.length, "abort: still walking");
+setBlock(0, 1, 0, AIR);
+clearReactionAt(0, 1, 0);
+for (let t = 0; t < 10; t++) stepAll([aborter]);
+assert.ok(!aborter._soakQueue, "abort: the queue drops");
+assert.ok(!aborter.nav, "abort: no nav lingers");
+assert.equal(soakPending("over").length, 0, "abort: nothing requeues for a gone block");
+console.log("PASS abort-on-break");
+
+// --- whole chain planned in advance: legs drawn before the mob walks ---
+fresh();
+floor(-20, -10, 20, 10);
+wet(0, 1, 0);
+const adv = makeMob(-6.5, 1, 0.5, 301);
+stepAll([adv]);
+wet(4, 1, 0);
+for (let t = 0; t < 10; t++) stepAll([adv]);
+assert.ok(adv._soakQueue?.length === 2, "advance: stacked");
+assert.ok(adv._soakLegs?.length === 1, "advance: one leg planned in advance");
+assert.ok(adv._soakLegs[0].path?.length > 0, "advance: leg has a drawn path");
+assert.deepEqual(
+  [adv._soakLegs[0].to.x, adv._soakLegs[0].to.y, adv._soakLegs[0].to.z],
+  [4, 1, 0], "advance: leg leads to the second block");
+assert.ok(variantAt(0, 1, 0) !== null, "advance: nothing dried yet");
+console.log("PASS advance-plan");
+
+// --- reorder: shortest path through all blocks, not FIFO ---
+fresh();
+floor(-30, -10, 30, 10);
+wet(2, 1, 0); // A: near the mob, assigned first
+const reo = makeMob(-15.5, 1, 0.5, 302);
+stepAll([reo]);
+assert.ok(reo._soakQueue?.length === 1, "reorder: A assigned");
+wet(10, 1, 0); // B: far east
+for (let t = 0; t < 10; t++) stepAll([reo]);
+wet(-3, 1, 0); // C: west, on the way back
+for (let t = 0; t < 10; t++) stepAll([reo]);
+assert.ok(reo._soakQueue?.length === 3, "reorder: all stacked");
+// C(-3) is closer to the walking mob than A(+2): head swap, then shortest
+// from C — C->A (5) then A->B (8); FIFO A->B->C would cost 8+13.
+assert.deepEqual(
+  reo._soakQueue.map((c) => c.x), [-3, 2, 10], "reorder: closest-first, not FIFO");
+assert.equal(reo._soakLegs?.length, 2, "reorder: two legs drawn");
+assert.ok(reo._soakLegs.every((l) => l.path?.length > 0), "reorder: legs have paths");
+// Walk it end to end in the planned order.
+for (let t = 0; t < 6000 && (variantAt(2, 1, 0) != null || variantAt(-3, 1, 0) != null || variantAt(10, 1, 0) != null); t++) {
+  stepAll([reo]);
+  if (variantAt(2, 1, 0) == null && variantAt(-3, 1, 0) != null) {
+    assert.fail("reorder: C must dry before A");
+  }
+  if (variantAt(10, 1, 0) == null && variantAt(2, 1, 0) != null) {
+    assert.fail("reorder: A must dry before B");
+  }
+}
+assert.ok(variantAt(2, 1, 0) == null && variantAt(-3, 1, 0) == null && variantAt(10, 1, 0) == null,
+  "reorder: all dried in planned order");
+console.log("PASS reorder");
+
+// --- a block on the path closer than the head takes over at once ---
+fresh();
+floor(-40, -10, 40, 10);
+wet(0, 1, 0); // H far ahead
+const sw = makeMob(-25.5, 1, 0.5, 306);
+stepAll([sw]);
+assert.ok(sw._soakQueue?.length === 1, "swap: H assigned");
+// Walk toward H and stop beside B (position guard, not a tick count, so
+// the test holds whatever the walk pace is).
+for (let t = 0; t < 300 && sw.pos.x < -23.0; t++) stepAll([sw]);
+assert.ok(sw.nav && !sw._soakDwell, "swap: still navigating to H");
+wet(-21, 1, 0); // B right next to the walking mob, far from H
+for (let t = 0; t < 10; t++) stepAll([sw]);
+assert.ok(sw._soakQueue?.length === 2, "swap: B joins the chain");
+assert.equal(sw._soakQueue[0].x, -21, "swap: B takes over as head at once");
+assert.ok(sw.nav, "swap: navigating to B with no detour");
+assert.ok(!sw._soakPivot && !sw._soakFace, "swap: no pivot, no face — immediate re-nav");
+for (let t = 0; t < 9000 && (variantAt(-21, 1, 0) != null || variantAt(0, 1, 0) != null); t++) {
+  stepAll([sw]);
+  if (variantAt(0, 1, 0) == null && variantAt(-21, 1, 0) != null) {
+    assert.fail("swap: B must dry before H");
+  }
+}
+assert.ok(variantAt(-21, 1, 0) == null && variantAt(0, 1, 0) == null, "swap: both dry, B first");
+console.log("PASS head-swap");
+
+// --- a farther new block never steals the head ---
+fresh();
+floor(-40, -10, 40, 10);
+wet(0, 1, 0); // H ahead
+const ns = makeMob(-25.5, 1, 0.5, 307);
+stepAll([ns]);
+for (let t = 0; t < 100; t++) stepAll([ns]);
+assert.ok(ns.nav, "noswap: navigating to H");
+wet(15, 1, 0); // B beyond H: closer to H than to the mob
+for (let t = 0; t < 10; t++) stepAll([ns]);
+assert.ok(ns._soakQueue?.length === 2, "noswap: B joins the chain");
+assert.equal(ns._soakQueue[0].x, 0, "noswap: H stays head, no steal");
+for (let t = 0; t < 9000 && (variantAt(0, 1, 0) != null || variantAt(15, 1, 0) != null); t++) stepAll([ns]);
+assert.ok(variantAt(0, 1, 0) == null && variantAt(15, 1, 0) == null, "noswap: both dry, H first");
+console.log("PASS no-head-swap");
+
+// --- a wall mid-route flips costs: the chain reorders while walking ---
+fresh();
+floor(-30, -14, 30, 14);
+wet(-10, 1, 0); // H: near at stacking time
+const wl = makeMob(-25.5, 1, 0.5, 308);
+stepAll([wl]);
+// Walk east to the same spot whatever the pace (position guard, not a
+// tick count): H still ahead, B will land behind-west off the path.
+for (let t = 0; t < 500 && wl.pos.x < -20; t++) stepAll([wl]);
+wet(-27, 1, 11); // B: behind-west off the path, no swap at stacking
+for (let t = 0; t < 10; t++) stepAll([wl]);
+assert.ok(wl._soakQueue?.length === 2, "wallswap: stacked");
+assert.equal(wl._soakQueue[0].x, -10, "wallswap: H stays head before the wall");
+// Wall between the mob and H (open ends far north/south): H stays
+// reachable around the end, B keeps open ground behind the mob.
+for (let z = -6; z <= 6; z++) setBlock(-12, 1, z, STONE);
+let swappedAt = -1;
+for (let t = 0; t < 120 && swappedAt < 0; t++) {
+  stepAll([wl]);
+  if (wl._soakQueue?.[0]?.x === -27) swappedAt = t;
+}
+assert.ok(swappedAt >= 0, "wallswap: B takes over en route");
+assert.ok(wl.pos.x < -14, `wallswap: swapped before the wall (x=${wl.pos.x.toFixed(2)})`);
+assert.ok(wl.nav, "wallswap: navigating to B with no detour");
+// B dries first, H after (reachable around the wall end), nothing pending.
+for (let t = 0; t < 9000 && (variantAt(-27, 1, 11) != null || variantAt(-10, 1, 0) != null); t++) {
+  stepAll([wl]);
+  if (variantAt(-10, 1, 0) == null && variantAt(-27, 1, 11) != null) {
+    assert.fail("wallswap: B must dry before H");
+  }
+}
+assert.ok(variantAt(-27, 1, 11) == null && variantAt(-10, 1, 0) == null, "wallswap: both dry, B first");
+assert.equal(soakPending("over").length, 0, "wallswap: nothing left pending");
+console.log("PASS swap-on-wall");
+
+// --- a sealed head hands over early: no march to a dead end ---
+fresh();
+floor(-30, -10, 30, 10);
+wet(-10, 1, 0); // H: near at stacking time
+const sd = makeMob(-25.5, 1, 0.5, 309);
+stepAll([sd]);
+// Same walking spot whatever the pace (position guard, not a tick count).
+for (let t = 0; t < 500 && sd.pos.x < -20; t++) stepAll([sd]);
+wet(8, 1, 0); // B: far east, no swap at stacking
+for (let t = 0; t < 10; t++) stepAll([sd]);
+assert.ok(sd._soakQueue?.length === 2, "sealswap: stacked");
+assert.equal(sd._soakQueue[0].x, -10, "sealswap: H stays head before the seal");
+// Seal H on all eight neighbours after stacking: unreachable, still soaked.
+for (const [sx, sz] of [[-11, 0], [-9, 0], [-10, -1], [-10, 1],
+    [-11, -1], [-11, 1], [-9, -1], [-9, 1]]) setBlock(sx, 1, sz, STONE);
+let tookB = -1;
+for (let t = 0; t < 120 && tookB < 0; t++) {
+  stepAll([sd]);
+  if (sd._soakQueue?.[0]?.x === 8) tookB = t;
+}
+assert.ok(tookB >= 0, "sealswap: B takes over instead of marching to the seal");
+assert.ok(sd.pos.x < -14, `sealswap: handover far from H (x=${sd.pos.x.toFixed(2)})`);
+for (let t = 0; t < 9000 && variantAt(8, 1, 0) != null; t++) stepAll([sd]);
+assert.ok(variantAt(8, 1, 0) == null, "sealswap: B dries");
+assert.ok(variantAt(-10, 1, 0) != null, "sealswap: sealed H stays soaked");
+// The sealed head rides the chain as unknown and is proven at execution:
+// one execution slice past B's drying lands it back in pending.
+for (let t = 0; t < 120 && soakPending("over").length !== 1; t++) stepAll([sd]);
+assert.equal(soakPending("over").length, 1, "sealswap: H back to pending");
+console.log("PASS swap-unreachable-head");
+
+// --- a block soaked beside the walking mob diverts it at once (U-turn) ---
+fresh();
+floor(-30, -10, 30, 10);
+wet(0, 1, 0); // X1
+wet(4, 1, 0); // X2
+wet(8, 1, 0); // X3
+const ut = makeMob(-6.5, 1, 0.5, 311);
+for (let t = 0; t < 10; t++) stepAll([ut]);
+assert.deepEqual(ut._soakQueue?.map((c) => c.x), [0, 4, 8], "uturn: X chain stacked");
+// Walk X1 dry, leave for X2, soak Y beside the walking mob.
+for (let t = 0; t < 3000 && (variantAt(0, 1, 0) != null || ut._soakQueue?.[0]?.x !== 4 || !ut.nav); t++) {
+  stepAll([ut]);
+}
+assert.ok(variantAt(0, 1, 0) == null && ut._soakQueue?.[0]?.x === 4, "uturn: X1 done, walking to X2");
+for (let t = 0; t < 200 && ut.pos.x <= 0.3; t++) stepAll([ut]);
+assert.ok(ut.pos.x > 0.3, "uturn: mob beside Y's cell");
+wet(1, 1, 2); // Y off the row, next to the walking mob's feet
+for (let t = 0; t < 10; t++) stepAll([ut]);
+assert.ok(ut._soakQueue?.length === 3, "uturn: Y joins the chain");
+assert.equal(ut._soakQueue[0].x, 1, "uturn: Y takes over at once, no X2-first detour");
+assert.ok(ut.nav, "uturn: navigating to Y with no detour");
+// Dry order Y, X2, X3 — the chain resumes behind (Y diverts the walk, then
+// the row dries in walking order).
+for (let t = 0; t < 9000 && (variantAt(1, 1, 2) != null || variantAt(4, 1, 0) != null || variantAt(8, 1, 0) != null); t++) {
+  stepAll([ut]);
+  if (variantAt(4, 1, 0) == null && variantAt(1, 1, 2) != null) {
+    assert.fail("uturn: Y must dry before X2");
+  }
+  if (variantAt(8, 1, 0) == null && (variantAt(1, 1, 2) != null || variantAt(4, 1, 0) != null)) {
+    assert.fail("uturn: X3 must dry last");
+  }
+}
+assert.ok(variantAt(1, 1, 2) == null && variantAt(4, 1, 0) == null && variantAt(8, 1, 0) == null,
+  "uturn: all dry in Y, X2, X3 order");
+assert.equal(soakPending("over").length, 0, "uturn: nothing left pending");
+console.log("PASS swap-uturn");
+
+// --- within the margin the head holds: a tied block never steals it ---
+fresh();
+floor(-30, -10, 30, 10);
+wet(10, 1, 2); // H
+const mg = makeMob(-25.5, 1, 0.5, 310);
+stepAll([mg]);
+wet(10, 1, -2); // B: mirror of H across the walk line — equal nav cost
+for (let t = 0; t < 10; t++) stepAll([mg]);
+assert.ok(mg._soakQueue?.length === 2, "margin: stacked");
+assert.equal(mg._soakQueue[0].z, 2, "margin: H holds on a tie (needs a full margin to steal)");
+for (let t = 0; t < 9000 && (variantAt(10, 1, 2) != null || variantAt(10, 1, -2) != null); t++) {
+  stepAll([mg]);
+  if (variantAt(10, 1, -2) == null && variantAt(10, 1, 2) != null) {
+    assert.fail("margin: H must dry before B");
+  }
+  if (mg._soakQueue?.[0]?.z === -2 && variantAt(10, 1, 2) != null) {
+    assert.fail("margin: B must never steal the head on a tie");
+  }
+}
+assert.ok(variantAt(10, 1, 2) == null && variantAt(10, 1, -2) == null, "margin: both dry, H first");
+console.log("PASS swap-margin-holds");
+
+// --- a fought turn never dries skewed: dwell extends, then dries square ---
+fresh();
+floor(-20, -10, 20, 10);
+wet(0, 1, 0);
+const fg = makeMob(-4.5, 1, 0.5, 401);
+stepAll([fg]);
+for (let t = 0; t < 3000 && (fg._soakDwell ?? 0) <= 0; t++) stepAll([fg]);
+assert.ok((fg._soakDwell ?? 0) > 0, "fight: dwell starts");
+// Shove the yaw sideways every tick past the 1.5 s dwell: the block must not
+// dry skewed. 120 ticks cover the dwell (90) plus 0.5 s of extension,
+// still under SOAK_DWELL_EXT_MAX.
+for (let t = 0; t < 120; t++) {
+  const want = Math.atan2(0.5 - fg.pos.x, 0.5 - fg.pos.z);
+  fg.yaw = want + Math.PI / 2; // perpendicular: shoved parallel to the face
+  stepAll([fg]);
+}
+assert.ok(variantAt(0, 1, 0) != null, "fight: no skewed dry while fought");
+assert.ok((fg._soakDwellExt ?? 0) > 0, "fight: dwell extended instead of drying");
+// Release: the mob turns back on and dries square.
+let dryErr = null;
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([fg]);
+  if (variantAt(0, 1, 0) == null) {
+    const want = Math.atan2(0.5 - fg.pos.x, 0.5 - fg.pos.z);
+    dryErr = Math.abs(Math.atan2(Math.sin(fg.yaw - want), Math.cos(fg.yaw - want)));
+  }
+}
+assert.ok(variantAt(0, 1, 0) == null, "fight: dries after release");
+assert.ok(dryErr != null && dryErr <= 0.2, `fight: dry tick square (err ${dryErr?.toFixed(3)})`);
+console.log("PASS facing-fight");
+
+// --- dry tick squareness across off-axis arrivals ---
+{
+  let worst = 0, runs = 0;
+  for (let a = 0; a < 8; a++) {
+    for (const r of [6, 10]) {
+      for (const yaw0 of [0, Math.PI]) {
+        fresh();
+        floor(-20, -10, 20, 10);
+        wet(0, 1, 0);
+        const sx = Math.cos((a * Math.PI) / 4) * r, sz = Math.sin((a * Math.PI) / 4) * r;
+        const m = makeMob(sx, 1, sz, 500 + runs);
+        m.yaw = yaw0; m.yawTarget = yaw0;
+        let err = null;
+        for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
+          const done = stepAll([m]);
+          if (done.length) {
+            const want = Math.atan2(0.5 - m.pos.x, 0.5 - m.pos.z);
+            err = Math.abs(Math.atan2(Math.sin(m.yaw - want), Math.cos(m.yaw - want)));
+          }
+        }
+        assert.ok(variantAt(0, 1, 0) == null, `sweep: dries (a=${a} r=${r} yaw0=${yaw0})`);
+        assert.ok(err != null, `sweep: dry tick seen (a=${a} r=${r} yaw0=${yaw0})`);
+        worst = Math.max(worst, err);
+        runs++;
+      }
+    }
+  }
+  assert.ok(worst <= 0.2, `sweep: every dry tick square (worst ${worst.toFixed(3)} over ${runs} runs)`);
+}
+console.log("PASS facing-sweep");
+
+// --- exclusion mid-route: sealed block drops to pending, rest continues ---
+fresh();
+floor(-20, -10, 20, 10);
+wet(0, 1, 0);
+const exc = makeMob(-6.5, 1, 0.5, 303);
+stepAll([exc]);
+wet(4, 1, 0);
+for (let t = 0; t < 10; t++) stepAll([exc]);
+assert.ok(exc._soakQueue?.length === 2, "exclude: stacked");
+// Seal B before A dries: the recompute at A's drying must exclude it.
+for (const [sx, sz] of [[3, 0], [5, 0], [4, -1], [4, 1],
+    [3, -1], [3, 1], [5, -1], [5, 1]]) setBlock(sx, 1, sz, STONE);
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([exc]);
+assert.ok(variantAt(0, 1, 0) == null, "exclude: A dried");
+// Exclusion lands when the pivot ends and the head assign fails.
+for (let t = 0; t < 400 && (exc._soakPivot || exc.nav || exc._soakQueue?.length); t++) stepAll([exc]);
+assert.equal(soakPending("over").length, 1, "exclude: B back to pending");
+assert.ok(!exc._soakQueue, "exclude: queue cleared after exclusion");
+// A free mob cannot reach sealed B either: it stays pending, no hot retry.
+const before = exc._soakQueue;
+for (let t = 0; t < 120; t++) stepAll([exc]);
+assert.equal(soakPending("over").length, 1, "exclude: sealed B stays pending");
+assert.ok(!exc._soakQueue, "exclude: nobody re-takes sealed B");
+// Open B with spin room: the east face needs its flanking diagonals clear
+// to turn 360° (a lone side cell wedged between walls stays ineligible).
+setBlock(5, 1, 0, AIR);
+const near2 = makeMob(6.5, 1, 0.5, 304);
+let took = null;
+for (let t = 0; t < 300 && !took; t++) {
+  stepAll([exc, near2]);
+  if (near2._soakQueue?.length) took = "near2";
+  else if (exc._soakQueue?.length) took = "exc";
+}
+assert.equal(took, "near2", "exclude: repicked by the nearest mob after opening");
+for (let t = 0; t < 3000 && variantAt(4, 1, 0) != null; t++) stepAll([exc, near2]);
+assert.ok(variantAt(4, 1, 0) == null, "exclude: repicked block dries");
+console.log("PASS exclude-repick");
+
+// --- background refresh: legs replan when the world changes ---
+fresh();
+floor(-20, -10, 20, 10);
+wet(0, 1, 0);
+const ref = makeMob(-6.5, 1, 0.5, 305);
+stepAll([ref]);
+wet(6, 1, 0);
+for (let t = 0; t < 10; t++) stepAll([ref]);
+assert.ok(ref._soakLegs?.length === 1, "refresh: leg planned");
+const firstCost = ref._soakLegs[0].cost;
+assert.ok(firstCost > 0, "refresh: leg has a cost");
+// Wall across the straight leg: the display leg must replan longer.
+for (let z = -3; z <= 3; z++) for (let y = 1; y <= 3; y++) setBlock(3, y, z, STONE);
+let synced = false;
+for (let t = 0; t < 60 && !synced; t++) {
+  stepAll([ref]);
+  if (ref._soakLegs?.length && ref._soakLegs.every((l) => l.rev === worldRevision)) synced = true;
+}
+assert.ok(synced, "refresh: legs resync to the live revision in the background");
+assert.ok(ref._soakLegs[0].cost > firstCost, "refresh: detour costs more than the straight leg");
+console.log("PASS refresh-detour");
+
+// --- flush dirt: the mob rims the cell, never steps onto it ---
+fresh();
+floor(-10, -10, 10, 10);
+for (let x = -3; x <= 3; x++) for (let z = -3; z <= 3; z++) {
+  if (x === 0 && z === 0) continue;
+  setBlock(x, 1, z, STONE); // slab top y=2, flush with the dirt top
+}
+wet(0, 1, 0);
+const rim = makeMob(-2.5, 2, 0.5, 401);
+stepAll([rim]);
+assert.ok(rim._soakQueue?.length === 1, "rim: the flush block is assigned");
+let rimDwelled = false, rimCentered = false, rimLevel = 0;
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([rim]);
+  if (rim.pos.x > 0 && rim.pos.x < 1 && rim.pos.z > 0 && rim.pos.z < 1) rimCentered = true;
+  for (const c of rim.nav?.path ?? []) {
+    if (c.x === 0 && c.z === 0) rimCentered = true;
+  }
+  if ((rim._soakDwell ?? 0) > 0) {
+    rimDwelled = true;
+    rimLevel = rim.pos.y;
+  }
+}
+assert.ok(variantAt(0, 1, 0) == null, "rim: the flush block dries");
+assert.ok(rimDwelled, "rim: the mob dwelled");
+assert.ok(Math.abs(rimLevel - 2) <= 0.5, `rim: dwell at rim level (y ${rimLevel})`);
+assert.ok(!rimCentered, "rim: never centered on the dirt column (body or plan)");
+console.log("PASS rim-no-enter");
+
+// --- dropped on a floor block: no dwell on top, handled from the side ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+const top = makeMob(0.5, 2, 0.5, 402); // feet on the dirt top
+let topDwelled = false;
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([top]);
+  if ((top._soakDwell ?? 0) > 0 &&
+      top.pos.x > 0 && top.pos.x < 1 && top.pos.z > 0 && top.pos.z < 1) topDwelled = true;
+}
+assert.ok(variantAt(0, 1, 0) == null, "offtop: the block dries");
+assert.ok(!topDwelled, "offtop: never dwells standing on the block");
+console.log("PASS offtop-side-dwell");
+
+// --- walled goals: unvisitable, stays pending until a rim opens ---
+fresh();
+floor(-10, -10, 10, 10);
+for (let x = -10; x <= 10; x++) for (let z = -3; z <= 3; z++) {
+  if (x === 0 && z === 0) continue;
+  setBlock(x, 1, z, STONE); // slab top y=2, flush with the dirt top
+}
+for (const [sx, sz] of [[1, 0], [-1, 0], [0, 1], [0, -1],
+    [1, 1], [1, -1], [-1, 1], [-1, -1]]) setBlock(sx, 2, sz, STONE); // seal rim + corners
+wet(0, 1, 0);
+const wall = makeMob(-5.5, 2, 0.5, 403);
+for (let t = 0; t < 30; t++) stepAll([wall]);
+assert.equal(soakPending("over").length, 1, "walled: sealed block stays pending");
+assert.ok(!wall._soakQueue, "walled: nobody is sent to a rimless block");
+setBlock(1, 2, 0, AIR); // open one rim cell
+let tookRim = false;
+for (let t = 0; t < 600 && !tookRim; t++) {
+  stepAll([wall]);
+  if (wall._soakQueue?.length) tookRim = true;
+}
+assert.ok(tookRim, "walled: opening a rim gets it assigned");
+console.log("PASS walled-pending-retry");
+
+// --- crowded activation: unsoaked at face-complete, dwelled out, then the rest survives ---
+fresh();
+floor(-10, -10, 10, 10);
+const crowded = [];
+const unsubCrowded = onReaction((ev) => { if (ev.type === "crowded") crowded.push(ev); });
+wet(0, 1, 0);
+wet(1, 1, 0);
+const cr = makeMob(-4.5, 1, 0.5, 404);
+let dwelledLiveA = false, dwelledDeadA = false, firstDwellVariant = "unseen";
+for (let t = 0; t < 3000 && variantAt(1, 1, 0) != null; t++) {
+  stepAll([cr]);
+  if ((cr._soakDwell ?? 0) > 0) {
+    if (variantAt(0, 1, 0) != null) dwelledLiveA = true;
+    else dwelledDeadA = true;
+    if (firstDwellVariant === "unseen") firstDwellVariant = variantAt(0, 1, 0);
+  }
+}
+assert.ok(variantAt(0, 1, 0) == null, "crowd: the first of a pair is deactivated");
+assert.ok(variantAt(1, 1, 0) == null, "crowd: the survivor is then handled normally");
+assert.ok(!dwelledLiveA, "crowd: never dwells a live block while crowded");
+assert.ok(dwelledDeadA, "crowd: the 1.5 s stay runs on the unsoaked block");
+assert.strictEqual(firstDwellVariant, null, "crowd: unsoaked from the first dwell tick");
+assert.equal(crowded.length, 1, "crowd: one blink event");
+assert.deepEqual([crowded[0].x, crowded[0].y, crowded[0].z, crowded[0].dim], [0, 1, 0, "over"], "crowd: event names the cell");
+// A pending block two above still crowds (|dy| = 2): the handled one dies.
+wet(0, 1, 0);
+setBlock(2, 3, 0, DIRT);
+assert.ok(armReaction(2, 3, 0, WATER)?.armed, "crowd: high pour arms (no arm veto)");
+tickReactions(0.5);
+noteSoakSettled("over", 2, 3, 0);
+const cr2 = makeMob(-4.5, 1, 0.5, 405);
+let dwellTicks2 = 0, dug = false, done2b = false;
+for (let t = 0; t < 600 && !done2b; t++) {
+  stepAll([cr2]);
+  if ((cr2._soakDwell ?? 0) > 0 && !dug) {
+    setBlock(0, 1, 0, AIR); // dig the base out from under the dwell
+    dug = true;
+  }
+  if ((cr2._soakDwell ?? 0) > 0) dwellTicks2++;
+  if (dug && !cr2._soakQueue) done2b = true;
+}
+assert.ok(dug, "crowd: dug out mid-dwell");
+assert.ok(dwellTicks2 < 30, `crowd: dug-out base aborts the dwell (dwelt ${dwellTicks2} ticks)`);
+assert.ok(variantAt(0, 1, 0) == null, "crowd: |dy| = 2 still deactivates");
+assert.equal(soakPending("over").length, 1, "crowd: the unplaceable high block stays pending");
+assert.equal(crowded.length, 2, "crowd: second blink event");
+unsubCrowded();
+// Distance 3: neighbours, no crowd — both handled.
+fresh();
+floor(-10, -10, 10, 10);
+let farCrowd = 0;
+const unsubFar = onReaction((ev) => { if (ev.type === "crowded") farCrowd++; });
+wet(0, 1, 0);
+wet(3, 1, 0);
+const fr = makeMob(-4.5, 1, 0.5, 406);
+for (let t = 0; t < 6000 && (variantAt(0, 1, 0) != null || variantAt(3, 1, 0) != null); t++) {
+  stepAll([fr]);
+}
+assert.ok(variantAt(0, 1, 0) == null && variantAt(3, 1, 0) == null, "crowd: distance-3 pair both handled");
+assert.equal(farCrowd, 0, "crowd: no blink at distance 3");
+unsubFar();
+console.log("PASS crowd-deactivate");
+// Concurrent adjacent handling: a dead queue entry never crowds.
+// Whichever mob faces first deactivates its block; the other must then
+// handle its own block cleanly (order-agnostic: exact first/second does
+// not matter, exactly one must dwell live).
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+wet(1, 1, 0);
+const conc = [];
+const unsubConc = onReaction((ev) => { if (ev.type === "crowded") conc.push(ev); });
+const cA = makeMob(-0.5, 1, 0.5, 407);
+cA.yaw = cA.yawTarget = Math.PI / 2; // already square with A
+const cB = makeMob(2.5, 1, 0.5, 408);
+cB.yaw = cB.yawTarget = -Math.PI / 2; // already square with B
+stepAll([cA, cB]); // A and B owned at once, one per mob (burst drain)
+assert.equal(cA._soakQueue?.length, 1, "conc: cA owns exactly one");
+assert.equal(cB._soakQueue?.length, 1, "conc: cB owns exactly one");
+assert.ok(cA._soakQueue[0].x !== cB._soakQueue[0].x, "conc: split across mobs, not stacked");
+let liveA = false, liveB = false;
+for (let t = 0; t < 3000 && (variantAt(0, 1, 0) != null || variantAt(1, 1, 0) != null); t++) {
+  stepAll([cA, cB]);
+  if ((cA._soakDwell ?? 0) > 0 && variantAt(0, 1, 0) != null) liveA = true;
+  if ((cB._soakDwell ?? 0) > 0 && variantAt(1, 1, 0) != null) liveB = true;
+}
+assert.ok(variantAt(0, 1, 0) == null && variantAt(1, 1, 0) == null, "conc: both blocks resolved");
+assert.ok(liveA !== liveB, "conc: exactly one block dwelled live");
+assert.equal(conc.length, 1, "conc: single blink");
+assert.ok((conc[0].x === 0) !== liveA, "conc: the blink names the deactivated block");
+unsubConc();
+console.log("PASS crowd-concurrent");
+
+// --- vertical column: same x,z within |dy| <= 2 never crowds, one dwell
+// dries the whole stack (mates silent, no blink, only the anchor may pine).
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+wet(0, 2, 0);
+wet(0, 3, 0);
+const col = [];
+const unsubCol = onReaction((ev) => { if (ev.type === "crowded") col.push(ev); });
+const colMob = makeMob(-4.5, 1, 0.5, 409);
+for (let t = 0; t < 5000 && (variantAt(0, 1, 0) != null || variantAt(0, 2, 0) != null || variantAt(0, 3, 0) != null); t++) {
+  stepAll([colMob]);
+}
+assert.ok(variantAt(0, 1, 0) == null && variantAt(0, 2, 0) == null && variantAt(0, 3, 0) == null, "col: the whole stack dried");
+assert.equal(col.length, 0, "col: no blink inside a column");
+assert.equal(soakPending("over").length, 0, "col: no leftover pending");
+unsubCol();
+console.log("PASS crowd-column");
+
+// --- faces walled, corners open: the mob unsoaks from a corner ---
+// All four side stances are solid (the old sides-only dispatch would leave
+// this block pending forever); the four diagonal corners stand. The mob
+// must assign, dwell diagonally and dry.
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+for (const [sx, sz] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+  setBlock(sx, 1, sz, STONE); setBlock(sx, 2, sz, STONE); // 2-high: faces walled on both levels
+}
+const cornerMob = makeMob(-4.5, 1, 0.5, 601);
+const cornerBest = soakRankSlots({ x: 0, y: 1, z: 0 }, cornerMob)[0];
+assert.ok(cornerBest?.corner === true, `corner: the best slot is a corner (got ${JSON.stringify(cornerBest)})`);
+for (let t = 0; t < 10; t++) stepAll([cornerMob]);
+assert.ok(cornerMob._soakQueue?.length === 1, "corner: the block assigns around the walled faces");
+let cornerDwelled = false, cornerSideDwell = false;
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([cornerMob]);
+  if ((cornerMob._soakDwell ?? 0) > 0) {
+    cornerDwelled = true;
+    const fx = Math.floor(cornerMob.pos.x), fz = Math.floor(cornerMob.pos.z);
+    // A corner stance is diagonal to the block (both offsets non-zero).
+    if (Math.abs(fx - 0) !== 1 || Math.abs(fz - 0) !== 1) cornerSideDwell = true;
+  }
+}
+assert.ok(variantAt(0, 1, 0) == null, "corner: the block dries");
+assert.ok(cornerDwelled, "corner: the mob dwelled");
+assert.ok(!cornerSideDwell, "corner: dwelled on a corner stance, never a side");
+for (let t = 0; t < 400 && cornerMob._soakQueue; t++) stepAll([cornerMob]);
+assert.ok(!cornerMob._soakQueue, "corner: the mob is released");
+console.log("PASS corner-unsoak");
+
+// --- the mob walks to the most turnable spot, not the nearest stance ---
+// East stance stands but wedges into a 1-wide gap (wall a case away); west
+// spins free. The mob starts east, next to the trapped stance, and must
+// still dwell west.
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+setBlock(2, 1, 0, STONE);
+const picky = makeMob(4.5, 1, 0.5, 602);
+const pickyBest = soakRankSlots({ x: 0, y: 1, z: 0 }, picky);
+assert.ok(pickyBest[0]?.full === true && !(pickyBest[0]?.x === 1 && pickyBest[0]?.z === 0),
+  `best: a free full-spin slot ranks first (got ${JSON.stringify(pickyBest[0])})`);
+stepAll([picky]);
+assert.ok(picky._soakQueue?.length === 1, "best: the block assigns");
+// Full-spin slots (the tier-1 group the planner prefers): any of them is a
+// most-turnable dwell; the wedged east side must never serve.
+const fullKeys = new Set(
+  soakRankSlots({ x: 0, y: 1, z: 0 }, picky).filter((f) => f.full).map((f) => `${f.x},${f.z}`));
+assert.ok(fullKeys.size > 0 && !fullKeys.has("1,0"), "best: east side is out of the top-spin group");
+let dwelledBest = false, dwelledEast = false;
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([picky]);
+  if ((picky._soakDwell ?? 0) > 0) {
+    if (fullKeys.has(`${Math.floor(picky.pos.x)},${Math.floor(picky.pos.z)}`)) dwelledBest = true;
+    if (Math.floor(picky.pos.x) === 1 && Math.floor(picky.pos.z) === 0) dwelledEast = true;
+  }
+}
+assert.ok(variantAt(0, 1, 0) == null, "best: the block dries");
+assert.ok(dwelledBest, "best: dwelled on a top-spin stance");
+assert.ok(!dwelledEast, "best: never dwelled the wedged east stance");
+for (let t = 0; t < 400 && picky._soakQueue; t++) stepAll([picky]);
+assert.ok(!picky._soakQueue, "best: the mob is released");
+console.log("PASS best-slot-preference");
+
+// --- 1-wide corridor, block mid-corridor on the ground: walk in, dwell
+// in the lane, dry, walk back out (the lane servo no longer steals the
+// frozen turn, so face aligns and the dwell completes).
+fresh();
+floor(-10, -4, 10, 4);
+for (let x = -7; x <= 7; x++) for (const z of [-1, 1]) setBlock(x, 1, z, STONE); // 1-high flanks
+wet(0, 1, 0);
+const lane = makeMob(-4.5, 1, 0.5, 701);
+stepAll([lane]);
+assert.ok(lane._soakQueue?.length === 1, "lane: the corridor block assigns");
+let laneDwelled = false, laneDryTick = -1;
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([lane]);
+  if ((lane._soakDwell ?? 0) > 0) {
+    laneDwelled = true;
+    assert.ok(Math.abs(lane.pos.z - 0.5) < 1.0, "lane: dwells inside the corridor");
+  }
+  if (variantAt(0, 1, 0) == null && laneDryTick < 0) laneDryTick = t;
+}
+assert.ok(variantAt(0, 1, 0) == null, "lane: the block dries");
+assert.ok(laneDwelled, "lane: the mob dwelled facing the block");
+for (let t = 0; t < 600 && lane._soakQueue; t++) stepAll([lane]);
+assert.ok(!lane._soakQueue, "lane: the mob is released");
+console.log("PASS lane-corridor-ground");
+
+// --- 1-wide trench, block flush with the deck: dwell from the trench ---
+fresh();
+floor(-10, -4, 10, 4);
+for (let x = -7; x <= 7; x++) for (const z of [-2, 2]) setBlock(x, 1, z, STONE); // deck
+wet(0, 1, 0); // block top flush with the deck, mob works from the trench
+const trench = makeMob(-4.5, 1, 0.5, 702);
+stepAll([trench]);
+assert.ok(trench._soakQueue?.length === 1, "trench: the flush block assigns");
+let trenchDwelled = false;
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([trench]);
+  if ((trench._soakDwell ?? 0) > 0) {
+    trenchDwelled = true;
+    assert.ok(Math.abs(trench.pos.y - 1) <= 0.5, "trench: dwells at trench level");
+  }
+}
+assert.ok(variantAt(0, 1, 0) == null, "trench: the block dries");
+assert.ok(trenchDwelled, "trench: the mob dwelled");
+for (let t = 0; t < 600 && trench._soakQueue; t++) stepAll([trench]);
+assert.ok(!trench._soakQueue, "trench: the mob is released");
+console.log("PASS lane-corridor-flush");
+
+// --- pressed arrival: 0.1 past the square, no nav, still faces + dries ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+const press = makeMob(-1.04, 1, 0.5, 703);
+press._soakQueue = [{ x: 0, y: 1, z: 0 }]; // holding the head, nav already gone
+for (let t = 0; t < 300 && variantAt(0, 1, 0) != null && !press._soakFace; t++) stepAll([press]);
+assert.ok(press._soakFace === true, "pressed: face starts outside the square, inside reach");
+let pressDwelled = false;
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([press]);
+  if ((press._soakDwell ?? 0) > 0) pressDwelled = true;
+}
+assert.ok(variantAt(0, 1, 0) == null, "pressed: the block dries from pressed contact");
+assert.ok(pressDwelled, "pressed: the mob dwelled");
+console.log("PASS pressed-arrival");
+
+// --- pressed fallback: planner refused (low slab roof over the stance),
+// the pressed mob is assigned directly with no nav, faces and dries ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+for (const [sx, sz] of [[1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+  setBlock(sx, 1, sz, STONE); // every stance but west sealed
+}
+setBlock(-1, 2, 0, STONE); // slab roof over the west stance: no headroom, no plan
+const roof = makeMob(-1.04, 1, 0.5, 704); // pressed against the west stance
+stepAll([roof]);
+assert.ok(roof._soakQueue?.length === 1, "fallback: the pressed mob is assigned without a path");
+assert.ok(!roof.nav, "fallback: no nav latched (nothing to walk)");
+assert.ok(roof._soakFace === true, "fallback: face starts at once");
+let roofSawNav = false, roofDwelled = false;
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([roof]);
+  if (roof.nav) roofSawNav = true;
+  if ((roof._soakDwell ?? 0) > 0) roofDwelled = true;
+}
+assert.ok(!roofSawNav, "fallback: never planned");
+assert.ok(variantAt(0, 1, 0) == null, "fallback: the block dries");
+assert.ok(roofDwelled, "fallback: the mob dwelled");
+console.log("PASS pressed-fallback");
+
+// --- fair queue: a sealed head never stalls the blocks behind it ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+for (const [sx, sz] of [[-1, 0], [1, 0], [0, -1], [0, 1],
+    [-1, -1], [-1, 1], [1, -1], [1, 1]]) setBlock(sx, 1, sz, STONE); // A sealed
+wet(5, 1, 0); // B open, queued behind A
+const fairM = makeMob(-4.5, 1, 0.5, 801);
+let fairTook = -1;
+for (let t = 0; t < 30; t++) {
+  stepAll([fairM]);
+  if (fairM._soakQueue?.some((c) => c.x === 5)) { fairTook = t; break; }
+}
+assert.ok(fairTook >= 0 && fairTook <= 2, `fair: B assigns at once, past sealed A (took ${fairTook} ticks)`);
+assert.equal(soakPending("over").length, 1, "fair: sealed A stays pending");
+console.log("PASS fair-queue");
+
+// --- range: a connected block 80 m out assigns within a few ticks ---
+// (in-bounds: stances past the level walls are not offered, so the block
+// must sit inside the world to be serviceable).
+fresh();
+floor(-100, -3, 100, 3);
+wet(80, 1, 0);
+const farM = makeMob(-4.5, 1, 0.5, 802);
+let farTook = -1;
+for (let t = 0; t < 10; t++) {
+  stepAll([farM]);
+  if (farM._soakQueue?.length) { farTook = t; break; }
+}
+assert.ok(farTook >= 0, `range: the 80 m block assigns (took ${farTook} ticks)`);
+assert.ok(farM.nav, "range: navigating toward it");
+console.log("PASS long-range-assign");
+
+// --- burst: ten blocks settling at once drain in a few ticks, no stall ---
+fresh();
+floor(-60, -10, 60, 10);
+for (let i = 0; i < 10; i++) wet(i * 5, 1, 0);
+const burstM = makeMob(-8.5, 1, 0.5, 803);
+for (let t = 0; t < 60 && (burstM._soakQueue?.length ?? 0) < 10; t++) stepAll([burstM]);
+assert.equal(burstM._soakQueue?.length, 10, "burst: all ten stack fast");
+assert.equal(soakPending("over").length, 0, "burst: nothing left pending");
+console.log("PASS burst-drain");
+
+// --- cheat-B/spawn wake-up: a mob teleported next to a backed-off block,
+// with no voxel change, gets it assigned at once (euclid gate) ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
+  if (Math.max(Math.abs(x), Math.abs(z)) !== 2) continue;
+  setBlock(x, 1, z, STONE); // sealed ring, stances only inside
+}
+const tp = makeMob(10.5, 1, 0.5, 804);
+for (let t = 0; t < 10; t++) stepAll([tp]);
+assert.ok(!tp._soakQueue, "teleport: no assign through the sealed ring");
+assert.equal(soakPending("over").length, 1, "teleport: still pending");
+tp.pos.x = 1.5; tp.pos.z = 0.5; tp.lastX = 1.5; tp.lastZ = 0.5; // inside: no voxel change, no new mob
+let tpTook = -1;
+for (let t = 0; t < 10; t++) {
+  stepAll([tp]);
+  if (tp._soakQueue?.length) { tpTook = t; break; }
+}
+assert.ok(tpTook >= 0 && tpTook <= 3, `teleport: nearer mob reopens the block at once (took ${tpTook})`);
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([tp]);
+assert.ok(variantAt(0, 1, 0) == null, "teleport: the block dries after the wake-up");
+console.log("PASS spawn-wakeup");
+
+// --- falling mob: no backoff while airborne, assigns right after landing ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+const fall = makeMob(2.5, 5, 0.5, 805);
+let landedAt = -1, fallTook = -1;
+for (let t = 0; t < 200; t++) {
+  stepAll([fall]);
+  if (landedAt < 0 && fall.pos.y <= 1.01) landedAt = t;
+  if (landedAt >= 0 && fall._soakQueue?.length && fallTook < 0) fallTook = t - landedAt;
+  if (fallTook >= 0) break;
+}
+assert.ok(landedAt >= 0, "landing: the mob lands");
+assert.ok(!fall._soakQueue?.length || fallTook <= 0, "landing: nothing assigns mid-air");
+assert.ok(fallTook >= 0 && fallTook <= 5, `landing: assigns right after touchdown (took ${fallTook} ticks)`);
+console.log("PASS landing-assign");
+
+// --- cluttered range: two staggered wall bands force a long detour ---
+fresh();
+floor(-100, -25, 100, 25);
+for (let z = -25; z <= 25; z++) {
+  if (z < 12 || z > 18) setBlock(20, 1, z, STONE);
+  if (z < -18 || z > -12) setBlock(40, 1, z, STONE);
+}
+wet(60, 1, 0);
+const maze = makeMob(-4.5, 1, 0.5, 806);
+let mazeTook = -1;
+for (let t = 0; t < 40; t++) {
+  stepAll([maze]);
+  if (maze._soakQueue?.length) { mazeTook = t; break; }
+}
+assert.ok(mazeTook >= 0, `maze: the detoured block assigns (took ${mazeTook} ticks)`);
+assert.ok(maze.nav, "maze: navigating the detour");
+console.log("PASS maze-range");
+
+// --- grab + re-drop (same mob count): the teleport scan reopens the block ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
+  if (Math.max(Math.abs(x), Math.abs(z)) !== 2) continue;
+  setBlock(x, 1, z, STONE); // sealed ring, stances only inside
+}
+const gd = makeMob(10.5, 1, 0.5, 807);
+for (let t = 0; t < 10; t++) stepAll([gd]);
+assert.ok(!gd._soakQueue, "grabdrop: no assign through the sealed ring");
+assert.ok((soakPending("over")[0]?.fails ?? 0) >= 1, "grabdrop: backing off");
+gd._carried = true; // grab: same mob, same count — the length gate stays blind
+for (let t = 0; t < 2; t++) stepAll([gd]);
+assert.ok(!gd._soakQueue && !gd.nav, "grabdrop: nothing latched while held");
+gd.pos.x = 1.5; gd.pos.z = 0.5; gd.lastX = 1.5; gd.lastZ = 0.5;
+gd._carried = false; // re-drop inside: no voxel change, no new mob
+let gdTook = -1;
+for (let t = 0; t < 10; t++) {
+  stepAll([gd]);
+  if (gd._soakQueue?.length) { gdTook = t; break; }
+}
+assert.ok(gdTook >= 0 && gdTook <= 3, `grabdrop: re-drop reopens the block at once (took ${gdTook})`);
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([gd]);
+assert.ok(variantAt(0, 1, 0) == null, "grabdrop: the block dries after the re-drop");
+console.log("PASS grabdrop-wakeup");
+
+// --- grab mid-nav cuts the handling: nav, queue, phases, tint gone ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+const gc = makeMob(2.5, 1, 0.5, 808);
+let gcAssign = -1;
+for (let t = 0; t < 20; t++) {
+  stepAll([gc]);
+  if (gc._soakQueue?.length && gc.nav) { gcAssign = t; break; }
+}
+assert.ok(gcAssign >= 0, "grabcut: the mob takes the block");
+assert.ok(soakOwners([gc]).includes(gc), "grabcut: green while handling");
+gc._carried = true;
+for (let t = 0; t < 3; t++) stepAll([gc]);
+assert.ok(!gc._soakQueue, "grabcut: queue cut on grab");
+assert.ok(!gc.nav || gc.nav.target?.key !== "soak-side", "grabcut: soak nav cut on grab");
+assert.ok(!gc._soakFace && !gc._soakPivot && (gc._soakDwell ?? 0) <= 0 && !gc._soakLeave,
+  "grabcut: face/pivot/dwell/leave cleared");
+assert.ok(!soakOwners([gc]).includes(gc), "grabcut: tint gone while held");
+assert.equal(soakPending("over").length, 1, "grabcut: the head is back to pending");
+gc._carried = false; // drop in place: no jump, the clean state simply resumes
+let gcBack = -1;
+for (let t = 0; t < 10; t++) {
+  stepAll([gc]);
+  if (gc._soakQueue?.length) { gcBack = t; break; }
+}
+assert.ok(gcBack >= 0 && gcBack <= 3, `grabcut: clean mob resumes at once (took ${gcBack})`);
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([gc]);
+assert.ok(variantAt(0, 1, 0) == null, "grabcut: the block dries after resume");
+console.log("PASS grab-cut");
+
+// --- sealed block, idle mob: the proof pays slices, repeats are free ---
+// (the rim search resumes across ticks now — suspension is not failure —
+// so the first backoff lands a few ticks later than the old single-shot
+// timeout, but no tick hitches and repeats still cost nothing).
+fresh();
+floor(-60, -60, 60, 60);
+wet(0, 1, 0);
+for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
+  if (Math.max(Math.abs(x), Math.abs(z)) !== 2) continue;
+  setBlock(x, 1, z, STONE);
+}
+const rp = makeMob(10.5, 1, 0.5, 809);
+let rpFailsAt = -1;
+for (let t = 0; t < 30; t++) {
+  stepAll([rp]);
+  if ((soakPending("over")[0]?.fails ?? 0) >= 1) { rpFailsAt = t; break; }
+}
+assert.ok(!rp._soakQueue, "repeat: sealed, nothing assigns");
+assert.ok(rpFailsAt >= 0, "repeat: backing off once proven");
+assert.ok((rp._soakRefused?.size ?? 0) >= 1, "repeat: the failure is remembered");
+for (let t = 0; t < 150; t++) stepAll([rp]); // past the 2 s backoff: a retry happens
+assert.ok(!rp._soakQueue && soakPending("over").length === 1, "repeat: still pending, still nothing");
+const rt0 = performance.now();
+for (let t = 0; t < 5; t++) stepAll([rp]);
+const repeatMs = performance.now() - rt0;
+assert.ok(repeatMs < 150, `repeat: retries cost nothing (${repeatMs.toFixed(1)} ms for 5 ticks)`);
+console.log("PASS repeat-cheap");
+
+// --- border stance: a block whose only face slot sits past the level
+// walls never assigns (the executor could never centre there) — honest
+// pending, no wedged nav, retries cost nothing. The wall is the outer
+// face of the edge columns, so the honest case is a slot one column
+// further out; a slot ON the edge columns assigns (see border-face).
+fresh();
+floor(80, -8, 97, 8);
+wet(96, 1, 0);
+setBlock(95, 1, 0, STONE);
+setBlock(96, 1, 1, STONE);
+setBlock(96, 1, -1, STONE);
+setBlock(95, 1, 1, STONE);
+setBlock(95, 1, -1, STONE);
+setBlock(97, 1, 1, STONE);
+setBlock(97, 1, -1, STONE);
+const bw = makeMob(85.5, 1, 0.5, 810);
+for (let t = 0; t < 150; t++) stepAll([bw]);
+assert.ok(!bw._soakQueue, "border: never assigned");
+assert.ok(!bw.nav, "border: no nav to wedge on");
+assert.equal(soakPending("over").length, 1, "border: stays honestly pending");
+assert.ok(variantAt(96, 1, 0) != null, "border: block stays soaked");
+assert.ok((soakPending("over")[0]?.fails ?? 0) >= 1, "border: backed off, not spinning");
+console.log("PASS border-honest");
+
+// --- border face slot: the stance past the old wall line is serviceable ---
+// (the wall is the outer face of the edge columns, so the body never
+// leaves generated voxels). Pre-wall-fix this assigned then wedged at the
+// invisible wall forever.
+fresh();
+floor(80, -8, 97, 8);
+wet(95, 1, 0);
+setBlock(94, 1, 0, STONE);
+setBlock(95, 1, 1, STONE);
+setBlock(95, 1, -1, STONE);
+setBlock(94, 1, 1, STONE);
+setBlock(94, 1, -1, STONE);
+const bw2 = makeMob(85.5, 1, 0.5, 813);
+let bwDry = -1;
+for (let t = 0; t < 1500 && variantAt(95, 1, 0) != null; t++) {
+  stepAll([bw2]);
+  if (variantAt(95, 1, 0) == null) { bwDry = t; break; }
+}
+assert.ok(bwDry >= 0, `border: the face slot past the old wall still dries (took ${bwDry} ticks)`);
+console.log("PASS border-face");
+
+// --- rim-only stances (no step-up): honestly pending, never wedged ---
+fresh();
+floor(80, -8, 97, 8);
+wet(95, 1, 0);
+setBlock(94, 1, 0, STONE);
+setBlock(96, 1, 0, STONE);
+setBlock(95, 1, 1, STONE);
+setBlock(95, 1, -1, STONE);
+setBlock(94, 1, 1, STONE);
+setBlock(94, 1, -1, STONE);
+setBlock(96, 1, 1, STONE);
+setBlock(96, 1, -1, STONE);
+const rm = makeMob(85.5, 1, 0.5, 812);
+for (let t = 0; t < 150; t++) stepAll([rm]);
+assert.ok(!rm._soakQueue, "rim: never assigned without step-up");
+assert.ok(!rm.nav, "rim: no nav to wedge on");
+assert.equal(soakPending("over").length, 1, "rim: stays honestly pending");
+assert.ok(variantAt(95, 1, 0) != null, "rim: block stays soaked");
+assert.ok((soakPending("over")[0]?.fails ?? 0) >= 1, "rim: backing off, not spinning");
+console.log("PASS rim-honest");
+
+// --- concave corner mid-map: the mob rounds it and the block dries ---
+fresh();
+floor(-8, -8, 8, 8);
+wet(0, 1, 0);
+setBlock(-1, 1, 1, STONE); // diagonal solid on the approach
+const cn = makeMob(0.5, 1, 5.5, 811);
+let cnDry = -1;
+for (let t = 0; t < 600 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([cn]);
+  if (variantAt(0, 1, 0) == null) { cnDry = t; break; }
+}
+assert.ok(cnDry >= 0, `corner: the block dries around the corner (took ${cnDry} ticks)`);
+console.log("PASS corner-round");
+
+// --- long range resumes: a serpentine maze assigns across ticks, never
+// failing, never hitching — the search spans slices instead of timing out
+// every attempt from scratch (the far-block shape: connected, but no
+// single slice can finish it).
+fresh();
+floor(-2, -10, 72, 10);
+for (let z = -10; z <= 8; z++) { setBlock(18, 1, z, STONE); setBlock(18, 2, z, STONE); } // gap at z=9,10
+for (let z = -9; z <= 10; z++) { setBlock(34, 1, z, STONE); setBlock(34, 2, z, STONE); } // gap at z=-10
+for (let z = -10; z <= 8; z++) { setBlock(50, 1, z, STONE); setBlock(50, 2, z, STONE); } // gap at z=9,10
+wet(66, 1, 0);
+const serpM = makeMob(4.5, 1, 0.5, 4242);
+let serpTook = -1, serpTickMs = 0, serpFails = 0;
+for (let t = 0; t < 200; t++) {
+  const t0 = performance.now();
+  stepAll([serpM]);
+  serpTickMs = Math.max(serpTickMs, performance.now() - t0);
+  const p = soakPending("over")[0];
+  if (p) serpFails = Math.max(serpFails, p.fails ?? 0);
+  if (serpM._soakQueue?.length) { serpTook = t; break; }
+}
+assert.ok(serpTook >= 0, `resume: the maze block assigns (took ${serpTook} ticks)`);
+assert.ok(serpM.nav, "resume: navigating toward it");
+assert.equal(serpFails, 0, "resume: no failed round while slicing (suspension is not failure)");
+const refused = serpM._soakRefused ? [...serpM._soakRefused.values()] : [];
+assert.ok(refused.every((e) => !e.deep && !e.du), "resume: no deep failure recorded while slicing");
+assert.ok(serpTickMs < 150, `resume: no tick hitches (${serpTickMs.toFixed(1)} ms worst)`);
+console.log("PASS long-range-resume");
+
+// --- 1-wide corridor chain: one mob, five soaked blocks set in the side
+// walls — the chain stacks onto the lone owner and walks through to the
+// last dry tick with no quit-walk + release between blocks. The fails>0
+// below stand in for framed slice-starvation residue (hand-tuned budgets
+// cannot reproduce a partial auction deterministically). Stale cells
+// rejoin the auction like fresh ones — owners always bid their route —
+// so the lone owner stacks all five at once instead of walking each one
+// behind a quit-walk, a release and open roam.
+fresh();
+floor(-2, -1, 26, 1);
+for (let x = -2; x <= 26; x++) {
+  for (let y = 1; y <= 2; y++) { setBlock(x, y, -1, STONE); setBlock(x, y, 1, STONE); }
+}
+const chainCells = [[4, 1], [8, 1], [12, -1], [16, 1], [20, -1]];
+for (const [bx, bz] of chainCells) wet(bx, 1, bz);
+const cm = makeMob(0.5, 1, 0.5, 777);
+// One fully starved framed tick: nothing may plan on a spent slice, and
+// nothing may take a backoff for work that never ran.
+tickFarmMob(cm, DT, stay, cm.rand, null, null);
+tickSoak(DT, [cm], 0);
+let chainPend = soakPending("over");
+assert.equal(chainPend.length, 5, "chain: a fully starved tick assigns nothing");
+assert.ok(chainPend.every((c) => (c.fails ?? 0) === 0), "chain: a cut auction defers, never backoffs");
+// Starvation residue as framed play leaves it, then normal timeless ticks.
+for (const c of chainPend) { c.fails = 3; c.nextTry = 0; }
+tickFarmMob(cm, DT, stay, cm.rand, null, null);
+tickSoak(DT, [cm]);
+assert.equal(cm._soakQueue?.length, 5, "chain: the lone owner stacks every stale cell at once");
+let chainOwned = true, chainReleased = false;
+for (let t = 0; t < 9000; t++) {
+  stepAll([cm]);
+  if (soakPending("over").length + (cm._soakQueue?.length ?? 0) === 0) break;
+  if (cm._soakQueue?.length) chainOwned = true;
+  else if (chainOwned && soakPending("over").length) { chainReleased = true; break; }
+}
+assert.ok(chainOwned, "chain: the mob owned the chain");
+assert.ok(!chainReleased, "chain: no quit-walk + release between blocks");
+for (const [bx, bz] of chainCells) assert.equal(variantAt(bx, 1, bz), null, `chain: wall block (${bx},${bz}) dried`);
+console.log("PASS corridor-chain");
+
+// --- stale block stacks onto the nearby route, not the nearer free feet ---
+// st1 owns A at x=0; st2 stands east, feet-closer to B than st1's feet but
+// route-farther than A's block. B is marked stale after a starved sync tick
+// (so the revision gate cannot wipe the marker): the owner must still win.
+fresh();
+floor(-40, -10, 40, 10);
+const st1 = makeMob(-25.5, 1, 0.5, 901);
+st1.speed = 0;
+stepAll([st1]); // sync the mob-count gate before anything pends
+wet(0, 1, 0); // A
+for (let t = 0; t < 10 && !st1._soakQueue?.length; t++) stepAll([st1]);
+assert.equal(st1._soakQueue?.length, 1, "stale-route: A assigned");
+const st2 = makeMob(14, 1, 0.5, 902); // free rival: feet-closer to B than st1
+st2.speed = 0;
+stepAll([st1, st2]); // re-sync count + revision (A is owned, not pending)
+assert.ok(!st2._soakQueue, "stale-route: rival stays out of A");
+wet(4, 1, 0); // B: route-near (4 from A), rival feet at ~10, owner feet at ~29
+for (const m of [st1, st2]) tickFarmMob(m, DT, stay, m.rand, null, null);
+tickSoak(DT, [st1, st2], 0); // starved tick: syncs revision, assigns nothing
+for (const c of soakPending("over")) {
+  if (c.x === 4) { c.fails = 3; c.nextTry = 0; }
+}
+for (let t = 0; t < 10; t++) stepAll([st1, st2]);
+assert.ok(st1._soakQueue?.some((c) => c.x === 4), "stale-route: B joins the owner route");
+assert.ok(!st2._soakQueue, "stale-route: the feet-nearer rival stays out");
+console.log("PASS stale-route-joins-owner");
+
+// --- sleeping block wakes when an owner route moves next to it ---
+// B sleeps in backoff with the feet distance just recorded (feet alone
+// must not reopen it: the mob is frozen); once the fresh block A beside it
+// assigns to the same mob with no voxel/mob change in between, the unified
+// gate (route, not feet) reopens B at once.
+fresh();
+floor(-40, -10, 40, 10);
+const wk = makeMob(-25.5, 1, 0.5, 903);
+wk.speed = 0; // frozen feet: no wander walk-up may reopen B; only the route may
+wet(2, 1, 0); // B
+wet(0, 1, 0); // A, fresh beside B
+tickFarmMob(wk, DT, stay, wk.rand, null, null);
+tickSoak(DT, [wk], 0); // starved tick: syncs revision + mob count, assigns nothing
+for (const c of soakPending("over")) {
+  if (c.x === 2) {
+    c.fails = 2;
+    c.nextTry = 1e9;
+    c.lastNearD = (wk.pos.x - 2.5) * (wk.pos.x - 2.5) + (wk.pos.z - 0.5) * (wk.pos.z - 0.5);
+    c.triN = 1;
+  }
+}
+stepAll([wk]); // A assigns; B must still sleep (feet unchanged)
+assert.ok(wk._soakQueue?.some((c) => c.x === 0), "wakeup: A assigned");
+for (let t = 0; t < 20 && !wk._soakQueue?.some((c) => c.x === 2); t++) stepAll([wk]);
+assert.ok(wk._soakQueue?.some((c) => c.x === 2), "wakeup: sleeping B woke via the route and stacked");
+console.log("PASS backoff-wakes-on-route");
+
+// --- soaked dirt at the surface of a 1-deep pool: the floating mob
+// assigns, floats over, dwells and dries ---
+fresh();
+floor(-10, -10, 10, 10);
+pool(-10, -10, 10, 10);
+wet(0, 1, 0);
+const sfw = makeMob(-4.5, 1, 0.5, 301);
+for (let t = 0; t < 10 && !sfw._soakQueue?.length; t++) stepAll([sfw]);
+assert.ok(sfw._soakQueue?.length === 1, "surface: the floating mob is assigned");
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) stepAll([sfw]);
+assert.ok(variantAt(0, 1, 0) == null, "surface: the block dries after float + dwell");
+assert.equal(getBlock(0, 1, 0), DIRT, "surface: the dirt base stays");
+for (let t = 0; t < 600 && sfw._soakQueue; t++) stepAll([sfw]);
+assert.ok(!sfw._soakQueue, "surface: the mob is released");
+console.log("PASS soak-surface-assign");
+
+// --- dirt sitting on the water: dry feet over buoyant water assign too ---
+fresh();
+floor(-10, -10, 10, 10);
+pool(-10, -10, 10, 10);
+wet(0, 2, 0);
+const onw = makeMob(-4.5, 1, 0.5, 302);
+for (let t = 0; t < 10 && !onw._soakQueue?.length; t++) stepAll([onw]);
+assert.ok(onw._soakQueue?.length === 1, "onwater: the floating mob is assigned");
+for (let t = 0; t < 4000 && variantAt(0, 2, 0) != null; t++) stepAll([onw]);
+assert.ok(variantAt(0, 2, 0) == null, "onwater: the block dries after float + dwell");
+assert.equal(getBlock(0, 2, 0), DIRT, "onwater: the dirt base stays");
+for (let t = 0; t < 600 && onw._soakQueue; t++) stepAll([onw]);
+assert.ok(!onw._soakQueue, "onwater: the mob is released");
+console.log("PASS soak-on-water");
+
+// --- deep-submerged block stays pending: the surface floats too high ---
+fresh();
+floor(-10, -10, 10, 10);
+pool(-10, -10, 10, 10, 1);
+pool(-10, -10, 10, 10, 2);
+pool(-10, -10, 10, 10, 3);
+wet(0, 1, 0);
+const dpw = makeMob(-4.5, 3, 0.5, 303);
+for (let t = 0; t < 300; t++) stepAll([dpw]);
+assert.ok(!dpw._soakQueue, "deep: nobody is assigned");
+assert.ok(!dpw.nav, "deep: no nav latches");
+assert.equal(soakPending("over").length, 1, "deep: the block stays pending");
+assert.equal(variantAt(0, 1, 0), "wet_water", "deep: still soaked-marked");
+console.log("PASS soak-deep-stays-pending");
+
+// --- walker without float: an all-wet block proves impossible fast ---
+fresh();
+floor(-10, -10, 10, 10);
+pool(-6, -6, 6, 6);
+wet(0, 1, 0);
+const wlf = makeMob(8.5, 1, 0.5, 304);
+wlf.capabilities = { walk: true };
+for (let t = 0; t < 300; t++) stepAll([wlf]);
+assert.ok(!wlf._soakQueue, "nofloat: the walker is never assigned");
+assert.ok(!wlf.nav, "nofloat: no nav latches");
+assert.equal(soakPending("over").length, 1, "nofloat: the block stays pending");
+assert.equal(variantAt(0, 1, 0), "wet_water", "nofloat: still soaked-marked");
+console.log("PASS soak-walker-skips-wet");
+
+// --- hurry: twice the feet while navigating to a soaked block ---
+// On open floor the mob cannot cover more than its base stride at 1x
+// (turns only eat into it); hurried, it must beat that physical maximum,
+// with the base speed restored after every tick.
+fresh();
+floor(-40, -10, 40, 10);
+wet(0, 1, 0);
+const hu = makeMob(-25.5, 1, 0.5, 401);
+stepAll([hu]);
+assert.ok(hu._soakQueue?.length === 1, "hurry: assigned");
+const hx0 = hu.pos.x;
+for (let t = 0; t < 120; t++) stepAll([hu]);
+assert.ok(hu.nav, "hurry: still navigating (far head, no arrival)");
+assert.equal(hu.speed, FARM_WALK, "hurry: base speed restored after the tick");
+const covered = hu.pos.x - hx0;
+assert.ok(covered > FARM_WALK * 120 * DT,
+  `hurry: beats the 1x maximum (${covered.toFixed(2)} m > ${(FARM_WALK * 120 * DT).toFixed(2)} m)`);
+console.log("PASS soak-hurry");
+
+// --- surface exactly one above the top face: still ineligible, the mob
+// would float a block above instead of stopping in front ---
+fresh();
+floor(-10, -10, 10, 10);
+pool(-10, -10, 10, 10, 1);
+pool(-10, -10, 10, 10, 2);
+wet(0, 1, 0);
+const s1 = makeMob(-4.5, 2, 0.5, 305);
+for (let t = 0; t < 300; t++) stepAll([s1]);
+assert.ok(!s1._soakQueue, "plusone: nobody is assigned");
+assert.ok(!s1.nav, "plusone: no nav latches");
+assert.equal(soakPending("over").length, 1, "plusone: the block stays pending");
+assert.equal(variantAt(0, 1, 0), "wet_water", "plusone: still soaked-marked");
+console.log("PASS soak-surface-plus-one-pending");
+
+// --- ultimate: a single water ring around the block — the mob floats in
+// from dry land, stops in front and dries, never climbing on top ---
+fresh();
+floor(-10, -10, 10, 10);
+for (let x = -1; x <= 1; x++) for (let z = -1; z <= 1; z++) {
+  if (x === 0 && z === 0) continue;
+  setBlock(x, 1, z, WATER);
+}
+wet(0, 1, 0);
+const rg = makeMob(5.5, 1, 0.5, 306);
+let mounted = false;
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([rg]);
+  if (Math.abs(rg.pos.x - 0.5) < 0.5 && Math.abs(rg.pos.z - 0.5) < 0.5) mounted = true;
+}
+assert.ok(!mounted, "ring: the mob never enters the block column");
+assert.ok(variantAt(0, 1, 0) == null, "ring: the block dries");
+assert.equal(getBlock(0, 1, 0), DIRT, "ring: the dirt base stays");
+for (let t = 0; t < 600 && rg._soakQueue; t++) {
+  stepAll([rg]);
+  if (Math.abs(rg.pos.x - 0.5) < 0.5 && Math.abs(rg.pos.z - 0.5) < 0.5) mounted = true;
+}
+assert.ok(!mounted, "ring: still never mounted through release");
+assert.ok(!rg._soakQueue, "ring: the mob is released");
+console.log("PASS soak-one-ring-front");
+
+console.log("PASS soak dispatch");
