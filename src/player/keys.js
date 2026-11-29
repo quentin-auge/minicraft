@@ -21,5 +21,14 @@ export function isWorldCycleCode(code) { return code === "KeyZ"; }
 export function isSpeedCycleCode(code) { return code === "KeyV"; }
 export function isHotbarPrevCode(code) { return code === "KeyK"; }
 export function isHotbarNextCode(code) { return code === "KeyL"; }
+// Hotbar wheel step (-1 prev, +1 next, 0 no-op): reads the dominant scroll
+// axis, because Shift+wheel (and horizontal trackpads) report direction on
+// deltaX with deltaY near zero — reading deltaY alone would always step the
+// same way. Ties keep the vertical (legacy plain-wheel) read. Positive
+// dominant scroll (down/right) steps prev, like KeyK; negative steps next.
+export function wheelStep(deltaX, deltaY) {
+  const d = Math.abs(deltaX) > Math.abs(deltaY) ? deltaX : deltaY;
+  return d > 0 ? -1 : d < 0 ? 1 : 0;
+}
 export function isDebugCode(code) { return code === "Equal"; }
 export function isEscapeCode(code) { return code === "Escape"; }

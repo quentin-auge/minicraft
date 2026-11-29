@@ -8,6 +8,7 @@ import {
   FLOWER, TNT, MEGA_TNT, ULTRA_TNT, PORTAL, OBSIDIAN,
 } from "../core/blocks.js";
 import { materialsFor } from "../core/textures.js";
+import { wheelStep } from "../player/keys.js";
 
 export const BASE_ITEMS = [
   GRASS, DIRT, STONE, SAND, LOG, PLANKS, GLASS, LEAVES,
@@ -117,6 +118,7 @@ export function initHotbarInput(isLoading) {
     const now = performance.now();
     if (now - lastWheelT < 50) return;
     lastWheelT = now;
-    select(selected + (e.deltaY > 0 ? -1 : 1));
+    const step = wheelStep(e.deltaX, e.deltaY);
+    if (step !== 0) select(selected + step);
   }, { passive: true });
 }

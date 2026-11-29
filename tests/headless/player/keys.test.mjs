@@ -4,7 +4,7 @@ import {
   isJumpCode, isMenuUpCode, isMenuDownCode, isConfirmCode, isResumeCode,
   isFlyCode, isGrappleCode, isGrappleButton, isHelpCode, isSpawnPickerCode,
   isTargetDebugCode, isWorldCycleCode, isSpeedCycleCode, isHotbarPrevCode,
-  isHotbarNextCode, isDebugCode, isEscapeCode,
+  isHotbarNextCode, isDebugCode, isEscapeCode, wheelStep,
 } from "../../../src/player/keys.js";
 
 const k = (...codes) => Object.fromEntries(codes.map((c) => [c, true]));
@@ -58,5 +58,21 @@ assert.equal(isHotbarPrevCode("KeyK"), true);
 assert.equal(isHotbarNextCode("KeyL"), true);
 assert.equal(isDebugCode("Equal"), true);
 assert.equal(isEscapeCode("Escape"), true);
+
+// plain wheel: down steps prev, up steps next
+assert.equal(wheelStep(0, 120), -1);
+assert.equal(wheelStep(0, -120), 1);
+// Shift+wheel reports on deltaX (deltaY near zero): both directions work
+assert.equal(wheelStep(120, 0), -1);
+assert.equal(wheelStep(-120, 0), 1);
+assert.equal(wheelStep(120, 3), -1);
+assert.equal(wheelStep(-120, -3), 1);
+// mixed axes: the dominant one wins, ties keep the vertical (legacy) read
+assert.equal(wheelStep(40, 120), -1);
+assert.equal(wheelStep(-120, 40), 1);
+assert.equal(wheelStep(120, 120), -1);
+assert.equal(wheelStep(-120, -120), 1);
+// no scroll: no step (never advance on zero-delta noise)
+assert.equal(wheelStep(0, 0), 0);
 
 console.log("keys.test.mjs OK");
