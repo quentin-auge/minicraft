@@ -21,9 +21,14 @@ export function mobLevelHalf(dimName = dim()) {
 
 // The wall limit for a mob at altitude y, or null = no walls (TNT sky
 // anywhere; the overworld deep-space band above PLANET_MIN_Y).
+// The limit is the OUTER face of the edge columns (half + 1): a body may
+// centre anywhere over generated voxels, and the wall only starts past
+// the last column. An inner-face limit (half - hw) would silently retire
+// the whole outer ring of stance cells — fully legitimate ground the mob
+// could stand on, one block inside the visible edge.
 export function mobXZLimit(dimName = dim(), y = 0) {
   const half = mobLevelHalf(dimName);
   if (half == null) return null;
   if (dimName === "over" && y >= PLANET_MIN_Y) return null;
-  return half;
+  return half + 1;
 }

@@ -444,23 +444,25 @@ function flyUntilLanded(m, maxTicks = 480) {
   console.log('moon: plain falls share the low-g');
 }
 
-// Level walls: mobs wall at their dim's level edge — the overworld below
-// the band mid-plane (deep space past it walks free), the Nether island and
-// the End platform square at any altitude.
+// Level walls: mobs wall at their dim's level edge — the outer face of the
+// edge columns (a body may centre anywhere over generated voxels, never
+// past them) — the overworld below the band mid-plane (deep space past it
+// walks free), the Nether island and the End platform square at any altitude.
 {
   resetWorld('over'); setDimension('over'); clearEntryClaims();
   buildFloor(92, 100, -4, 4);
   const edge = makeCow(95.5, 0.5);
   edge.target = { x: 99.5, z: 0.5 };
   for (let t = 0; t < 180; t++) tickFarmMob(edge, DT, () => edge.target, edge.rand);
-  assert.ok(edge.pos.x <= 96 - edge.hw + 1e-6, `ground mob stopped at invisible wall (x=${edge.pos.x})`);
+  assert.ok(edge.pos.x <= 97 - edge.hw + 1e-6, `ground mob stopped at invisible wall (x=${edge.pos.x})`);
+  assert.ok(edge.pos.x > 96 - edge.hw, `rim columns walkable past the old line (x=${edge.pos.x})`);
   // High platform inside the level, still below the band mid-plane: walled.
   for (let x = 60; x <= 110; x++) for (let z = -4; z <= 4; z++) setBlock(x, 900, z, STONE);
   const low = makeCow(80.5, 0.5);
   low.pos.y = 901; low.fallFrom = 901;
   low.target = { x: 105.5, z: 0.5 };
   for (let t = 0; t < 180; t++) tickFarmMob(low, DT, () => low.target, low.rand);
-  assert.ok(low.pos.x <= 96 - low.hw + 1e-6, `sub-mid-plane sky mob walled (x=${low.pos.x})`);
+  assert.ok(low.pos.x <= 97 - low.hw + 1e-6, `sub-mid-plane sky mob walled (x=${low.pos.x})`);
   // Deep-space platform above the band mid-plane: no walls at all.
   for (let x = 192; x <= 204; x++) for (let z = -4; z <= 4; z++) setBlock(x, PLANET_MIN_Y + 40, z, STONE);
   const sky = makeCow(195.5, 0.5);
