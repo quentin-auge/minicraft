@@ -6,8 +6,8 @@ import { AIR, DIRT, STONE, WATER, LAVA, MOON_WATER, PLANET_WATERS } from "../../
 import { setDimension, resetWorld, setBlock, getBlock } from "../../../src/core/store.js";
 import {
   REACTION_TYPES, VARIANT_LOOKS, reactionFor, armReaction, tickReactions,
-  variantAt, activeRuns, clearReactionAt, clearReactionsDim,
-  resetReactionMemory, onReaction,
+  variantAt, activeRuns, hasActiveRuns, hasSettledVariants, clearReactionAt,
+  clearReactionsDim, resetReactionMemory, onReaction,
 } from "../../../src/world/reactions.js";
 
 function fresh() {
@@ -182,5 +182,24 @@ try {
   REACTION_TYPES.pop();
 }
 console.log("PASS onComplete hook");
+
+// --- settled-variant presence: false empty, true after a settle, false
+// again once the mark is cleared (break path) or the dim is wiped ---
+fresh();
+assert.equal(hasSettledVariants(), false);
+setBlock(0, 5, 0, DIRT);
+armReaction(0, 5, 0, WATER);
+assert.equal(hasSettledVariants(), false); // running is not settled
+tickReactions(0.5);
+assert.equal(hasSettledVariants(), true);
+clearReactionAt(0, 5, 0);
+assert.equal(hasSettledVariants(), false);
+setBlock(0, 5, 0, DIRT);
+armReaction(0, 5, 0, WATER);
+tickReactions(0.5);
+assert.equal(hasSettledVariants(), true);
+clearReactionsDim("over");
+assert.equal(hasSettledVariants(), false);
+console.log("PASS settled presence");
 
 console.log("reactions: all PASS");

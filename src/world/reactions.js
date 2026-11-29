@@ -134,6 +134,12 @@ const runs = fromKeys(() => new Map());      // cell key -> run
 export function hasActiveRuns() {
   return runs[dim].size > 0;
 }
+// Whether any settled variant exists in the current dimension (the render
+// layer keeps breathing its shells while one does, so the look never
+// freezes between runs and jumps back on the next soak).
+export function hasSettledVariants() {
+  return variants[dim].size > 0;
+}
 const variants = fromKeys(() => new Map());  // cell key -> variant key
 
 // Event listeners: the world layer stays three-free, the render/FX layer
