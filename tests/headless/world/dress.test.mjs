@@ -14,6 +14,7 @@ import {
 import {
   registerDress, dressEntries, dressNoteBreak, garlandPathFor, trimDress,
   countUpperVisible, tickDress, takeDressDirty, resetDress, setDressSeed,
+  refreshDressStars, hasMoonStar,
   starRidePin, starRevolve, noteStarPlatforms, STAR_SPIN,
 } from "../../../src/world/dress.js";
 
@@ -65,6 +66,10 @@ assert.equal([...dressEntries("over")].length, 1, "one dressed pine");
 tickDress(2, "over");
 assert.ok(entry.reveal === 0 && entry.starT === 0, "countdowns elapse on sim time");
 assert.equal(takeDressDirty("over"), true, "reveal marks dirty");
+// 3b. Star presence cache: the moon pine shows a star in Moon Voronoi.
+refreshDressStars("over");
+assert.equal(entry.star, true, "star cached once countdowns elapse");
+assert.equal(hasMoonStar("over"), true, "moon star gates the snow");
 
 // 4. Paths: four runs, strict anchors, born complete (trim clean).
 const pts = garlandPathFor(entry);
@@ -91,6 +96,9 @@ assert.ok(hide && hide.size > 0, `chunk dropped (${hide?.size ?? 0} bulbs)`);
 assert.ok(hide.size < pts.length / 2, "chunk stays local");
 const upper = countUpperVisible(entry, pts, hide);
 assert.ok(upper.some((n) => n > 0), `star survives a helix chunk (${upper})`);
+refreshDressStars("over");
+assert.equal(entry.star, true, "star cache holds on a helix chunk");
+assert.equal(hasMoonStar("over"), true, "snow holds on a helix chunk");
 
 // 6. Untouched break (trunk): no garland effect at all.
 setBlock(entry.x, entry.y + 1, entry.z, AIR);
@@ -109,6 +117,10 @@ for (const cc of pineCellsFor(entry.x, entry.y, entry.z, entry.m, entry.e)) {
 }
 const hideAll = trimDress(entry, pts);
 assert.deepEqual(countUpperVisible(entry, pts, hideAll), [0, 0, 0, 0], "star drops with the spires");
+// 7b. No spires, no star, no snow.
+refreshDressStars("over");
+assert.equal(entry.star, false, "star cache clears with the spires");
+assert.equal(hasMoonStar("over"), false, "snow gate closes with the last star");
 
 // 8. Soil loss unregisters the whole dressing.
 setBlock(entry.x, entry.y, entry.z, AIR);

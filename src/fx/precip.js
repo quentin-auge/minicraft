@@ -1,31 +1,31 @@
-// Falling-precipitation backend: camera-following Points fields integrated
-// every step (60 Hz snow — motion stays smooth under a moving camera).
-// Drops fill the column above the camera, wrap around it in XZ so flight
-// never leaves them behind, and vanish on landing before respawning
-// at the top. Sway reads a precomputed sine table and landing heights are
-// cached per drop (one typed-array read, refreshed staggered plus on wrap)
-// with a single getBlock confirm only near the ground, instead of trig plus
-// a Map lookup per drop per frame. Visibility is 100% flake world-position
-// in the shader (radial + height fades, zero CPU cost) times a temporal
-// field level (fast uniform fade-out on leave, progressive fade-in on
-// return); past the off bounds the engine skips integration and the draw
-// call entirely.
+// Falling-precipitation backend: one camera-following Points field per
+// starred body, integrated every step (60 Hz snow — motion stays smooth
+// under a moving camera). Drops fill the column above the camera, wrap
+// around it in XZ so flight never leaves them behind, and vanish on landing
+// before respawning at the top. Sway reads a precomputed sine table and
+// landing heights are cached per drop (one typed-array read, refreshed
+// staggered plus on wrap) with a single getBlock confirm only near the
+// ground, instead of trig plus a Map lookup per drop per frame. Visibility
+// is 100% flake world-position in the shader (radial + height fades, zero
+// CPU cost) times a temporal field level (symmetric 2 s fades); past the
+// off bounds the engine skips integration and the draw call entirely.
 //
-// Extension shape: PRECIP_TYPES is the registry; the engine below never
-// branches on kind names. Snow registers first with master's numbers;
-// rain later is one entry (faster fall, no sway, own active/groundY).
+// Extension shape: bodySnowSpec builds one spec per body off the shared
+// template below — the engine never branches on body names. Snow registers
+// per starred body with its own center, fades, ground rule and tint;
+// rain later is one more spec row (faster fall, no sway, own active/groundY).
 import * as THREE from "three";
 import { AIR } from "../core/blocks.js";
 import { getBlock, topAt, dim } from "../core/store.js";
 import { dimHasMoon } from "../world/dimensions.js";
-import { MOON_SURFACE_Y, isMoonGone } from "../world/moon.js";
-import { MOON_SPEC } from "../world/planets.js";
+import { moonSpec, bodyByKey, activeBodySeed, isBodyGone, snowRgbFor, BODY_SNOW_TOP_H } from "../world/planets.js";
+import { starBodies } from "../world/dress.js";
 import {
   SNOW_COUNT, SNOW_RANGE, SNOW_SIZE, SNOW_OPACITY, SNOW_FADE_R0, SNOW_FADE_RW,
-  SNOW_SLAB_BELOW, SNOW_TOP_LO, SNOW_TOP_HI, SNOW_FULL_HI, SNOW_FADE_TOP,
-  SNOW_OFF_Y, SNOW_OFF_R, SNOW_FLOOR_BELOW,
-  snowAltitudeFade, snowFieldTarget, smoothShown,
-  moonGroundY, spawnSnowDrop, stepSnowDrops,
+  SNOW_SLAB_BELOW, SNOW_TOP_LO, SNOW_TOP_HI, SNOW_FULL_ABOVE, SNOW_FLOOR_BELOW,
+  SNOW_OFF_R,
+  snowAltitudeFadeBody, snowGatedTargetBody, snowFieldNeeded, snowFreshShown, smoothShown,
+  bodyGroundY, bodyOffY, spawnSnowDrop, stepSnowDrops,
 } from "./snowfade.js";
 
 const PRECIP_DEFAULTS = {
@@ -33,7 +33,7 @@ const PRECIP_DEFAULTS = {
   range: 36,
   size: 0.18,
   step: 1 / 30,
-  color: 0xffffff,
+  color: [1, 1, 1],
   opacity: 0.9,
   fallMin: 2.5,
   fallMax: 5.5,
@@ -41,9 +41,16 @@ const PRECIP_DEFAULTS = {
   sway: 0.5,
 };
 
-export const PRECIP_TYPES = [
-  {
-    key: "snow",
+// One snow spec per body: same counts and fades everywhere (all bodies
+// share R), heights relative to the body's own cap, ground and landing
+// off its top, tint from the body's palette (white Moon, lightened planet
+// water). Snow falls above a body's cap, in moon dimensions holding a
+// surviving body: once no rock/water of its kind remains the field retires
+// instead of snowing over an empty sky.
+function bodySnowSpec(b) {
+  const top = b.top;
+  return {
+    key: "snow:" + b.key,
     ...PRECIP_DEFAULTS,
     count: SNOW_COUNT,
     range: SNOW_RANGE,
@@ -53,30 +60,46 @@ export const PRECIP_TYPES = [
     slabBelow: SNOW_SLAB_BELOW,
     topMin: SNOW_TOP_LO,
     topMax: SNOW_TOP_HI,
-    // Snow falls anywhere above moon-surface altitude, in moon dimensions
-    // holding a surviving moon: once no MOON/MOON_WATER block remains the
-    // field retires instead of snowing over an empty sky.
-    active: (e) => dimHasMoon(dim) && !isMoonGone() && e.y >= MOON_SURFACE_Y - 8,
-    // Drops land on the highest surface or the moon band, whichever is up —
+    cx: b.cx, cz: b.cz, bodyTop: top, bodyKey: b.key,
+    color: snowRgbFor(b),
+    fullHi: top + SNOW_FULL_ABOVE,
+    fadeTop: top + BODY_SNOW_TOP_H,
+    active: (e) => dimHasMoon(dim) && !isBodyGone(b.key) && e.y >= top - 8,
+    // Drops land on the highest surface or the body band, whichever is up —
     // and sink through open shafts down to 50 below the surface, never
-    // into rock (moonGroundY resolves rock tops first).
-    groundY: (bx, bz) => moonGroundY(topAt(dim, bx, bz)),
-    // Initial fill spans the moon band down through the open floor up to
+    // into rock (bodyGroundY resolves rock tops first).
+    groundY: (bx, bz) => bodyGroundY(top, topAt(dim, bx, bz)),
+    // Initial fill spans the body band down through the open floor up to
     // the spawn top, so the first frame already shows the full column.
-    seedY: (top) => Math.min(top, (MOON_SURFACE_Y - SNOW_FLOOR_BELOW) + Math.random() * Math.max(1, top - (MOON_SURFACE_Y - SNOW_FLOOR_BELOW))),
-    // Below the moon band a drop only lands on a real block.
+    seedY: (t) => Math.min(t, (top - SNOW_FLOOR_BELOW) + Math.random() * Math.max(1, t - (top - SNOW_FLOOR_BELOW))),
+    // Below the body band a drop only lands on a real block.
     landed: (x, y, z, landY) => y <= landY + 2 &&
-      (y <= MOON_SURFACE_Y || getBlock(Math.floor(x), Math.floor(y), Math.floor(z)) !== AIR),
+      (y <= top || getBlock(Math.floor(x), Math.floor(y), Math.floor(z)) !== AIR),
     // Surface weather, dense low and thinning with height: the shader
     // fades every drop by its own world position (full below +50 and
     // inside rim + 25, gone past +100 / rim + 50), so the whole field
-    // thins as the camera leaves the layer — moon-to-planet corridor and
-    // planets keep a clean sky with zero CPU fade work.
-  },
-];
+    // thins as the camera leaves the layer — planet corridors keep a clean
+    // sky with zero CPU fade work.
+  };
+}
 
-const specByKey = new Map(PRECIP_TYPES.map((s) => [s.key, s]));
+// Per-body spec cache (seed-bound: positions are seed-dependent). Bounded —
+// one world at a time plus stragglers across a New World.
+const snowSpecs = new Map();
+function snowSpecFor(bodyKey) {
+  const seed = activeBodySeed();
+  const ck = seed + ":" + bodyKey;
+  let s = snowSpecs.get(ck);
+  if (s) return s;
+  const b = bodyKey === "moon" ? moonSpec() : bodyByKey(bodyKey);
+  if (!b) return null;
+  s = bodySnowSpec(b);
+  if (snowSpecs.size > 32) snowSpecs.clear();
+  snowSpecs.set(ck, s);
+  return s;
+}
 const states = new Map();
+const lastFed = new Map(); // spec key -> field fed (target > 0) on the previous tick
 let sceneRef = null;
 let rendererRef = null;
 
@@ -140,18 +163,18 @@ function ensureState(spec) {
   geo.setDrawRange(0, spec.count);
   const mat = new THREE.ShaderMaterial({
     uniforms: {
-      uColor: { value: new THREE.Color(spec.color) },
+      uColor: { value: new THREE.Color().setRGB(spec.color[0], spec.color[1], spec.color[2]) },
       uOpacity: { value: spec.opacity },
       uSize: { value: spec.size },
       uHeightPx: { value: 800 },
       // Fixed pixel floor: distant drops stay a readable grain instead of
       // winking out sub-pixel over the whole disc.
       uMinPx: { value: 1.2 },
-      uCenter: { value: new THREE.Vector2(MOON_SPEC.cx, MOON_SPEC.cz) },
+      uCenter: { value: new THREE.Vector2(spec.cx, spec.cz) },
       uRadius: { value: SNOW_FADE_R0 },
       uFadeWidth: { value: SNOW_FADE_RW },
-      uFullHi: { value: SNOW_FULL_HI },
-      uFadeTop: { value: SNOW_FADE_TOP },
+      uFullHi: { value: spec.fullHi },
+      uFadeTop: { value: spec.fadeTop },
     },
     vertexShader: SNOW_VERT,
     fragmentShader: SNOW_FRAG,
@@ -183,23 +206,39 @@ function removeState(spec) {
   states.delete(spec.key);
 }
 
-export function tickPrecip(key, dt, time, camera) {
-  const spec = specByKey.get(key);
-  if (!spec) return;
-  if (!spec.active(camera.position)) { removeState(spec); return; }
-  const st = ensureState(spec);
+function tickField(spec, starCount, dt, time, camera) {
+  if (!spec.active(camera.position)) { removeState(spec); lastFed.set(spec.key, false); return; }
   const e = camera.position;
-  const camR = Math.hypot(e.x - MOON_SPEC.cx, e.z - MOON_SPEC.cz);
+  const camR = Math.hypot(e.x - spec.cx, e.z - spec.cz);
   // Entry ramp off the gate (no pop-in), then the temporal field level
-  // follows the camera inside the fade volume: fast out when leaving (one
-  // uniform fade), progressive in when returning (no pop). Per-flake
-  // spatial fades in the shader handle the rest. Past the off bounds no
-  // flake in the camera slab can stay visible: skip the draw call AND the
-  // integration entirely (distant planet visits cost nothing).
-  const entry = snowAltitudeFade(e.y);
-  const target = snowFieldTarget(e.y, camR);
+  // follows the camera inside the fade volume over the symmetric 2 s
+  // fades. Per-flake spatial fades in the shader handle the rest. Past
+  // the off bounds no flake in the camera slab can stay visible: skip the
+  // draw call AND the integration entirely (distant body visits cost
+  // nothing).
+  const entry = snowAltitudeFadeBody(e.y, spec.bodyTop);
+  // Unified snow rule: the field only falls while at least one dressed-pine
+  // star shows on this body (>= 1 star <=> snow). The binary gate rides the
+  // symmetric 2 s level fade, so the snow arrives after its star and leaves
+  // when the last one drops.
+  const target = snowGatedTargetBody(spec.bodyTop, e.y, camR, starCount);
+  const fed = target > 0;
+  let st = states.get(spec.key);
+  // Never materialize a starless field: behind the menu (dt 0) a fresh
+  // state renders one full-opacity frame before the level can decay it —
+  // create/render/remove alternating every frame reads as a snowstorm.
+  // The faded-out state sleeps instead of retiring, so a returning star
+  // ramps from shown 0 instead of popping. A field born on the star edge
+  // itself starts at 0 for the same ramp; any other creation keeps the
+  // legacy full column (masked by the altitude ramp).
+  if (!st) {
+    if (!snowFieldNeeded(false, target)) { lastFed.set(spec.key, fed); return; }
+    st = ensureState(spec);
+    st.shown = snowFreshShown(lastFed.get(spec.key) === true, fed);
+  }
+  lastFed.set(spec.key, fed);
   st.shown = smoothShown(st.shown, target, dt);
-  const off = e.y > SNOW_OFF_Y || camR > SNOW_OFF_R;
+  const off = e.y > bodyOffY(spec.bodyTop) || camR > SNOW_OFF_R;
   const uniforms = st.pts.material.uniforms;
   uniforms.uOpacity.value = spec.opacity * entry * st.shown;
   if (rendererRef) uniforms.uHeightPx.value = rendererRef.domElement.height || 800;
@@ -226,5 +265,11 @@ export function tickPrecip(key, dt, time, camera) {
 }
 
 export function tickSnow(dt, time, camera) {
-  tickPrecip("snow", dt, time, camera);
+  const stars = starBodies(dim);
+  tickField(snowSpecFor("moon"), stars.get("moon") ?? 0, dt, time, camera);
+  for (const key of stars.keys()) {
+    if (key === "moon") continue;
+    const spec = snowSpecFor(key);
+    if (spec) tickField(spec, stars.get(key) ?? 0, dt, time, camera);
+  }
 }

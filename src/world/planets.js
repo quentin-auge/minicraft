@@ -319,6 +319,33 @@ export function bodyByKey(key) {
   return null;
 }
 
+// Snow/dress zone: the shared weather cylinder behind garlands and snow on
+// every body — cap surface plus the air above and around it, never below
+// the cap. The footprint mirrors the snow fade volume (full flakes to
+// R + pad, gone past the fade top), so one pair of constants rules the
+// Moon and all planets alike.
+export const BODY_SNOW_R_PAD = 25;
+export const BODY_SNOW_TOP_H = 100;
+export function snowZoneContains(b, x, y, z) {
+  if (y < b.top || y > b.top + BODY_SNOW_TOP_H) return false;
+  const dx = x - b.cx, dz = z - b.cz, rr = b.r + BODY_SNOW_R_PAD;
+  return dx * dx + dz * dz <= rr * rr;
+}
+// Body whose snow zone owns a cell (null outside every zone). Bodies keep
+// a 50-diameter separation, so zones never overlap.
+export function snowZoneBodyAt(x, y, z, seed = activeSeed) {
+  for (const b of bodySpecs(seed)) {
+    if (snowZoneContains(b, x, y, z)) return b;
+  }
+  return null;
+}
+// Snow tint per body: pure white on the Moon, the body's own water
+// lightened ~45% toward white on planets (reads against the palette).
+export function snowRgbFor(spec) {
+  if (spec.key === "moon") return [1, 1, 1];
+  const k = 0.45, w = spec.waterRgb;
+  return w.map((c) => (c + (255 - c) * k) / 255);
+}
 // Padded cylinder test: the shared body-volume rule behind placement,
 // render regions, ultra bands and the body-disc enumeration.
 export function bodyPadContains(b, x, y, z, pad = 0) {

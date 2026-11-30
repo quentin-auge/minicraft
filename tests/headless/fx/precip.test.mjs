@@ -5,10 +5,24 @@ import {
   SNOW_COUNT, SNOW_RANGE, SNOW_SIZE,
   SNOW_OFF_Y, SNOW_OFF_R, SNOW_FLOOR_BELOW,
   snowAltitudeFade, snowHeightFade, snowRadialFade,
-  snowFieldTarget, smoothShown, moonGroundY,
+  snowFieldTarget, snowGatedTarget, snowFieldNeeded, snowFreshShown, smoothShown, moonGroundY,
   spawnSnowDrop, stepSnowDrops,
 } from "../../../src/fx/snowfade.js";
 import { MOON_SURFACE_Y, MOON_R } from "../../../src/world/moon.js";
+import { DIRT } from "../../../src/core/blocks.js";
+import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
+import { setPlanetSeed } from "../../../src/world/planets.js";
+import { generateMoon, findMoonSpawn } from "../../../src/world/moon.js";
+import { registerDress, resetDress } from "../../../src/world/dress.js";
+
+setDimension("over");
+setPlanetSeed(7);
+resetWorld("over");
+resetDress();
+generateMoon(7, setBlock);
+const _spawn = findMoonSpawn();
+const GX = _spawn.x, GY = MOON_SURFACE_Y + 1, GZ = _spawn.z;
+setBlock(GX, GY, GZ, DIRT);
 
 const S = MOON_SURFACE_Y;
 const approx = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps;
@@ -86,19 +100,19 @@ assert.ok(
   "target monotone in radius"
 );
 
-// --- temporal smoothing: fast uniform fade-out, progressive fade-in.
+// --- temporal smoothing: symmetric 2 s fades both ways, never a pop.
 assert.ok(
-  approx(smoothShown(0, 1, 0.4), 0.5),
-  `fade-in advances (${smoothShown(0, 1, 0.4)})`
+  approx(smoothShown(0, 1, 1.0), 0.5),
+  `fade-in advances (${smoothShown(0, 1, 1.0)})`
 );
 assert.ok(
-  approx(smoothShown(1, 0, 0.1), 0.6),
-  `fade-out advances (${smoothShown(1, 0, 0.1)})`
+  approx(smoothShown(1, 0, 1.0), 0.5),
+  `fade-out advances (${smoothShown(1, 0, 1.0)})`
 );
 {
-  const out = 0.5 - smoothShown(0.5, 0, 0.1);
-  const inn = smoothShown(0.5, 1, 0.1) - 0.5;
-  assert.ok(out > inn * 2, `fade-out faster than fade-in (${out.toFixed(3)} vs ${inn.toFixed(3)})`);
+  const out = 0.5 - smoothShown(0.5, 0, 1.0);
+  const inn = smoothShown(0.5, 1, 1.0) - 0.5;
+  assert.ok(approx(out, inn), `fade-out mirrors fade-in (${out.toFixed(3)} vs ${inn.toFixed(3)})`);
 }
 assert.equal(smoothShown(0.9, 1, 10), 1, "no overshoot up");
 assert.equal(smoothShown(0.1, 0, 10), 0, "no overshoot down");
@@ -135,6 +149,41 @@ assert.ok(SNOW_RANGE > MOON_R, `box covers the diameter (${SNOW_RANGE} > ${MOON_
 assert.equal(SNOW_SIZE, 0.144, "flake size -20%");
 
 console.log("PASS snow fade math + field tuning");
+
+// --- star gate: >= 1 shown moon star <=> snow (three-free target math).
+{
+  const entry = registerDress("over", GX, GY, GZ, 3, 2);
+  assert.ok(entry, "moon pine dresses");
+  entry.starT = 0;
+  entry.star = false;
+  assert.equal(snowGatedTarget(S, 0, "over"), 0, "dressed but starless: no snow");
+  entry.star = true;
+  assert.equal(snowGatedTarget(S, 0, "over"), snowFieldTarget(S, 0), "shown star opens the gate");
+  assert.equal(snowGatedTarget(S + 200, 0, "over"), 0, "gate still thins with height");
+  resetDress();
+  assert.equal(snowGatedTarget(S, 0, "over"), 0, "no dressed pine: no snow");
+  console.log("PASS snow star gate");
+}
+
+// --- field lifecycle: a missing field only materializes onto an open
+// gate (no starless frame behind the menu); a live one sleeps through
+// starless periods so a returning star ramps instead of popping.
+{
+  assert.equal(snowFieldNeeded(false, 0), false, "starless menu creates nothing");
+  assert.equal(snowFieldNeeded(false, 1), true, "open gate materializes");
+  assert.equal(snowFieldNeeded(true, 0), true, "live field sleeps through starless");
+  assert.equal(snowFieldNeeded(true, 1), true, "live field on open gate integrates");
+  console.log("PASS snow field lifecycle");
+}
+
+// --- fresh-field level: born on a feed edge it ramps from 0 (no pop on
+// star appearance); any other creation keeps the legacy full column.
+{
+  assert.equal(snowFreshShown(false, true), 0, "star edge ramps in");
+  assert.equal(snowFreshShown(true, true), 1, "fed field recreates full");
+  assert.equal(snowFreshShown(false, false), 1, "unfed creation keeps legacy level");
+  console.log("PASS snow fresh level");
+}
 
 // --- simulation: slab uniformity under a fast ascent, wrap on a jump.
 {

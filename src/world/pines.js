@@ -22,7 +22,7 @@
 import { AIR, DIRT, LOG, LEAVES } from "../core/blocks.js";
 import { DIMENSION_KEYS, dim, getBlock, setBlock, key, isCellProtected } from "../core/store.js";
 import { clearCellState } from "./clearcell.js";
-import { MOON_SURFACE_Y, planetBodyAtPlaced } from "./planets.js";
+import { snowZoneBodyAt } from "./planets.js";
 
 // Trunk cells per second; each foliage phase lasts this long.
 export const PINE_RATE = 40;
@@ -49,12 +49,13 @@ const planted = fromKeys(() => new Map());
 // dress registry — keeps this module cycle-free).
 const completed = fromKeys(() => []);
 
-// Dress gate: one predicate for size, planting, and garlands — a soil on
-// the Moon or a planet (overworld altitude above the lunar surface, inside
-// a body volume). Planting itself stays DIRT-only like on the ground
-// (player-placed dirt included); the gate only dresses what grows up there.
+// Dress gate: one predicate for size, planting, and garlands — a soil in a
+// body's snow zone (cap surface plus the air above/around it, never below
+// the cap; same cylinder on the Moon and every planet). Planting itself
+// stays DIRT-only on the ground (player-placed dirt included); the gate
+// only dresses what grows up there.
 export function pineBodyGate(x, y, z) {
-  return y > MOON_SURFACE_Y && planetBodyAtPlaced(x, y, z) !== null;
+  return snowZoneBodyAt(x, y, z) !== null;
 }
 
 export function pineSoilKey(dimName, x, y, z) {

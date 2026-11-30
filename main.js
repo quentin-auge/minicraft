@@ -40,7 +40,7 @@ import { resetGlowstoneMemory, clearGlowstoneDim, setGlowSeed } from "./src/worl
 import { resetFlowerMemory, clearFlowerDim, setFlowerSeed } from "./src/world/flowers.js";
 import { tickReactions, resetReactionMemory, clearReactionsDim } from "./src/world/reactions.js";
 import { tickPineGrowths, clearPinesDim, resetPines, takeCompletedPines } from "./src/world/pines.js";
-import { registerDress, tickDress, takeDressDirty, clearDressDim, resetDress, setDressSeed } from "./src/world/dress.js";
+import { registerDress, tickDress, takeDressDirty, clearDressDim, resetDress, setDressSeed, refreshDressStars } from "./src/world/dress.js";
 import { initDress, rebuildDressMeshes, tickDressStars, clearDressMeshes } from "./src/render/dress.js";
 import { initReactionFx, tickReactionFx, clearReactionFx } from "./src/render/reactions.js";
 import { initPoolLights, tickPoolLights, resetPoolLightMemory, notePoolEdit } from "./src/render/poollights.js";
@@ -1880,6 +1880,7 @@ function loop(now) {
     tickDress(sdt, dim);
     if (takeDressDirty(dim)) {
       notePoolEdit();
+      refreshDressStars(dim);
       rebuildDressMeshes(dim);
     }
     tickDressStars(sdt, true, dim);

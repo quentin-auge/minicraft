@@ -2,10 +2,10 @@
 // Three-free state (plain maps) like world/flowers.js; geometry and meshes
 // live in render/dress.js. Master parity, unified on rewrite geometry:
 //
-//   - One registry per dimension: soilKey -> {x,y,z,m,e,summit,seed,
+//   - One registry per dimension: soilKey -> {x,y,z,body,m,e,summit,seed,
 //     reveal, starT} plus a per-soil broken-cell set, filled at growth
-//     completion (tickPineGrowths) only when pineBodyGate holds — ground
-//     pines grow bare, exactly like master.
+//     completion (tickPineGrowths) only for soils in a body's snow zone —
+//     ground pines grow bare, exactly like master.
 //   - Garland paths derive from pure pine geometry (pineCellsFor widths,
 //     pineSummit, the rewrite checkerboard parity), never live voxels, so
 //     broken stays broken; touch tests read live LEAVES.
@@ -20,7 +20,8 @@
 import { AIR, LOG, LEAVES } from "../core/blocks.js";
 import { DIMENSION_KEYS, getBlock, key } from "../core/store.js";
 import { hash2 } from "../core/noise.js";
-import { pineBodyGate, pineCellsFor, pineLayerWidths, pineSoilKey, pineSummit } from "./pines.js";
+import { pineCellsFor, pineLayerWidths, pineSoilKey, pineSummit } from "./pines.js";
+import { snowZoneBodyAt } from "./planets.js";
 
 export const GARLAND_STEP = 0.22;
 export const GARLAND_PER_PINE = 15000;
@@ -70,15 +71,18 @@ export function dressEntries(dimName) {
 // Register a finished pine for dressing. No-op off-body (ground pines stay
 // bare). Called once at growth completion, like master's registerPlantedPine.
 export function registerDress(dimName, x, y, z, m, e) {
-  if (!pineBodyGate(x, y, z)) return null;
+  const zone = snowZoneBodyAt(x, y, z);
+  if (!zone) return null;
   const soil = pineSoilKey(dimName, x, y, z);
   if (dressed[dimName].has(soil)) return dressed[dimName].get(soil);
   const entry = {
     dim: dimName, x, y, z, m, e,
+    body: zone.key,
     summit: pineSummit(y, m, e),
     seed: Math.floor(hash2(x, z, dressSeed + 4242) * 255),
     reveal: GARLAND_REVEAL_T,
     starT: STAR_DELAY_T,
+    star: false,
   };
   dressed[dimName].set(soil, entry);
   dressBroken[dimName].set(soil, new Set());
@@ -449,6 +453,34 @@ export function countUpperVisible(entry, pts, hide) {
     if (pts[i].y > entry.summit + 0.2) n[pts[i].run] = (n[pts[i].run] || 0) + 1;
   }
   return n;
+}
+
+// Star presence cache: same gate as the render (countdown elapsed + at
+// least one top spire chunk still visible). Recomputed only on dress
+// dirty — never per frame — and read by the moon-snow gate.
+export function refreshDressStars(dimName) {
+  for (const entry of dressed[dimName]?.values() ?? []) {
+    if (entry.starT > 0) { entry.star = false; continue; }
+    const pts = garlandPathFor(entry);
+    entry.star = countUpperVisible(entry, pts, trimDress(entry, pts)).some((n) => n > 0);
+  }
+}
+
+// Star presence per body: entries with a shown star, grouped by the body
+// recorded at registration — the unified snow gate (>= 1 shown star on a
+// body <=> snow on that body), Moon and planets through one rule.
+export function starBodies(dimName) {
+  const out = new Map();
+  for (const entry of dressed[dimName]?.values() ?? []) {
+    if (!entry.star) continue;
+    out.set(entry.body, (out.get(entry.body) ?? 0) + 1);
+  }
+  return out;
+}
+
+// Moon snow rule: at least one shown star on a Moon-soil pine.
+export function hasMoonStar(dimName) {
+  return (starBodies(dimName).get("moon") ?? 0) > 0;
 }
 
 // Drop a dimension's dress state (regenerate travel, world reset).
