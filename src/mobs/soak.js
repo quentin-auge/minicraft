@@ -660,6 +660,14 @@ function soakColumnMates(dimName, c, mobs) {
 // mate cannot grow a second pine, and report them as done (mesh refresh).
 // Queue entries are left in place — now dead, they abort without a blink
 // on their next tick via the !soakLive guard.
+function stripQueuePineDims(dimName, x, y, z, mobs) {
+  for (const m of mobs) {
+    if ((m.dim ?? "over") !== dimName || m.alive === false) continue;
+    for (const o of m._soakQueue ?? []) {
+      if (o.x === x && o.y === y && o.z === z) delete o._pineDims;
+    }
+  }
+}
 function deactivateColumn(dimName, anchor, mobs, done) {
   const mates = soakColumnMates(dimName, anchor, mobs);
   if (!mates.length) return mates;
@@ -667,15 +675,48 @@ function deactivateColumn(dimName, anchor, mobs, done) {
   for (const mt of mates) {
     clearReactionAt(mt.x, mt.y, mt.z);
     st.pending.delete(cellKey(mt.x, mt.y, mt.z));
-    for (const m of mobs) {
-      if ((m.dim ?? "over") !== dimName || m.alive === false) continue;
-      for (const o of m._soakQueue ?? []) {
-        if (o.x === mt.x && o.y === mt.y && o.z === mt.z) delete o._pineDims;
-      }
-    }
+    stripQueuePineDims(dimName, mt.x, mt.y, mt.z, mobs);
     done.push(mt);
   }
   return mates;
+}
+
+// DEBUG-ONLY (throwaway): unsoak the aimed block exactly as a mob handling
+// would — crowded check (column-exempt) first, then the overworld pine
+// attempt, drying otherwise. Column mates dry silently with it (no blink,
+// only the anchor may grow a pine). Returns {ok, outcome, touched} for the
+// caller to refresh + toast. Not covered by the headless suite.
+export function debugUnsoakBlock(dimName, x, y, z, mobs = allMobs()) {
+  const anchor = { x, y, z };
+  if (!soakLive(anchor)) return { ok: false, reason: "not-soaked", touched: [] };
+  const done = [{ x, y, z }];
+  const st = stateFor(dimName);
+  const dropAnchor = () => {
+    clearReactionAt(x, y, z);
+    st.pending.delete(cellKey(x, y, z));
+    stripQueuePineDims(dimName, x, y, z, mobs);
+  };
+  if (soakCrowded(dimName, anchor, mobs)) {
+    noteSoakCrowded(dimName, x, y, z);
+    dropAnchor();
+    deactivateColumn(dimName, anchor, mobs, done);
+    return { ok: true, outcome: "crowded", touched: done };
+  }
+  if (dimName === "over") {
+    const elig = pineEligible(dimName, x, y, z);
+    if (!elig.ok || !pineStartGrowth(dimName, x, y, z, elig.dims)) {
+      notePineRefused(dimName, x, y, z);
+      dropAnchor();
+      deactivateColumn(dimName, anchor, mobs, done);
+      return { ok: true, outcome: "pine-refused", touched: done };
+    }
+    dropAnchor();
+    deactivateColumn(dimName, anchor, mobs, done);
+    return { ok: true, outcome: "pine-started", touched: done };
+  }
+  dropAnchor();
+  deactivateColumn(dimName, anchor, mobs, done);
+  return { ok: true, outcome: "dried", touched: done };
 }
 
 // Pin the dwell: same frozen hold, already facing from the face phase.

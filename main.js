@@ -106,7 +106,7 @@ import { anyModalOpen, anyMenuOpen, anyPanelOpen, routeMenuKey, routeMenuKeyUp }
 import {
   initTargetDebug, targetDebugKeyDown, targetDebugKeyUp, tickTargetDebug, resetTargetDebug,
 } from "./src/mobs/targets-debug.js";
-import { noteSoakSettled, tickSoak, clearSoakDim, resetSoak, SOAK_FRAME_MS } from "./src/mobs/soak.js";
+import { noteSoakSettled, tickSoak, clearSoakDim, resetSoak, SOAK_FRAME_MS, debugUnsoakBlock } from "./src/mobs/soak.js";
 import { setCellClearTntHook } from "./src/world/clearcell.js";
 import { initSoakDebug, tickSoakDebug, resetSoakDebug } from "./src/mobs/soak-debug.js";
 import { heldMob, tickHeld, severCarry, isCarried, mobReleaseSpot, releasePeerFree, settleReleased } from "./src/mobs/carry.js";
@@ -1411,6 +1411,38 @@ document.addEventListener("keydown", (e) => {
   // again on a mob sends it there. C while a mob walks cancels the target.
   if (isTargetDebugCode(e.code) && !e.repeat && started && !anyModalOpen() && isLocked() && !building && isCheat()) {
     targetDebugKeyDown(camera);
+    e.preventDefault();
+    return;
+  }
+  // DEBUG-ONLY (throwaway, requires ?cheat=1): E unsoaks the aimed block
+  // exactly as a mob handling would (crowded/pine-refused blink or pine
+  // growth, column mates drying silently with it). Delete with this commit.
+  if (e.code === "KeyE" && !e.repeat && started && !anyModalOpen() && isLocked() && !building && isCheat()) {
+    camera.getWorldDirection(_hookDir);
+    const hit = pickBlock(camera.position, _hookDir, true);
+    if (!hit) {
+      toast("No soaked block");
+    } else {
+      const r = debugUnsoakBlock(dim, hit.x, hit.y, hit.z);
+      if (!r.ok) {
+        toast("No soaked block");
+      } else {
+        if (r.outcome === "crowded") toast("Crowded — unsoaked");
+        else if (r.outcome === "pine-refused") toast("Refused — unsoaked");
+        else if (r.outcome === "pine-started") toast("Pine started");
+        else toast("Unsoaked");
+        const touched = r.touched.map((c) => [c.x, c.y, c.z]);
+        // A debug stump writes LOG like a dwell-end one: shove first.
+        shoveBodiesOutOfCells(touched, shoveBodies());
+        if (bandActive()) {
+          notePortalFramesOnly(touched);
+          queueBlastRefresh(touched);
+        } else {
+          notePortalEdits(touched);
+          refreshBlocks(touched);
+        }
+      }
+    }
     e.preventDefault();
     return;
   }
