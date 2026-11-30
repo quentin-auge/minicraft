@@ -35,6 +35,7 @@ import { flyOn } from "../player/fly.js";
 import { spawnBurst, spawnBurstBatch, spawnFlash, spawnFlashBatch, spawnFireballBatch, sharedFlashGeo, initBandShell, updateBandShell, hideBandShell, spawnDense, denseCount, noteDenseSpawn, resetDenseFx, flushDense } from "./particles.js";
 import { PALETTES } from "./palettes.js";
 import { clearCellState } from "../world/clearcell.js";
+import { dressNoteBreak } from "../world/dress.js";
 import { MOON_MIN_Y, moonDimHas, noteMoonDirty, deferMoonDirty, resetMoonDirty, beginMoonGoneScan, pumpMoonGoneScan, moonGoneScanActive } from "../world/moon.js";
 import { notePoolEdit } from "../render/poollights.js";
 import * as THREE from "three";
@@ -2137,6 +2138,9 @@ export function clearTntCell(x, y, z, oldId) {
 function clearCell(x, y, z, touched) {
   if (isCellProtected(x, y, z)) return false;
   const id = getBlock(x, y, z);
+  // A carved pine cell trims its garlands (overlay-only: no remesh needed,
+  // the dress pass rebuilds from the dirty flag).
+  dressNoteBreak(dim, x, y, z, id);
   clearCellState(x, y, z, id, clearTntCell);
   setBlock(x, y, z, AIR);
   if (y >= MOON_MIN_Y) noteMoonDirty(); // deferred across band wipes (see explodeBand)
@@ -2677,6 +2681,7 @@ function carvePoolCellContents(x, y, z, kind, touched, pool) {
   // went, so a protected glowstone keeps its color variant instead of
   // reverting to the default green.
   if (setBlock(x, y, z, AIR)) {
+    dressNoteBreak(dim, x, y, z, bid);
     clearCellState(x, y, z, bid, clearTntCell);
     touched.push([x, y, z]);
   }

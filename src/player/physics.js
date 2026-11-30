@@ -10,6 +10,7 @@ import { getBlock, isSolid, colLiqTop, colTopIdx, dim } from "../core/store.js";
 import { dimSpec, dimHasMoon } from "../world/dimensions.js";
 import { MOON_MIN_Y } from "../world/moon.js";
 import { anyBodyAlive } from "../world/planets.js";
+import { STAR_PLATFORM_R, starRidePin, starRevolve } from "../world/dress.js";
 
 export const PLAYER_HW = 0.3;
 export const PLAYER_H = 1.8;
@@ -589,6 +590,13 @@ export function updatePlayer(dt) {
     }
     if (jumpBuffer > 0 && onGround) {
       jumpBuffer = 0;
+      // Star jump: leaving a tree-top platform keeps the spin as tangential
+      // velocity (master parity: one impulse, offset x spin rate).
+      if (starRideRef) {
+        const ox = pos.x - starRideRef.x, oz = pos.z - starRideRef.z;
+        vel.x += oz * STAR_SPIN;
+        vel.z += -ox * STAR_SPIN;
+      }
       vel.y = JUMP_MIN; onGround = false; stepDown = false; stepUp = false;
       jumpOriginY = pos.y; jumpPeakY = pos.y; jumpHoldContinuous = true; lastSpaceDownY = pos.y; airT = 0;
     }
@@ -596,4 +604,20 @@ export function updatePlayer(dt) {
   }
   wasOnGround = onGround;
   collide(dt);
+  starPinPlayer(dt);
+}
+
+// Tree-top star platform (world/dress.js): falling bodies in the sticky
+// window land on the star and ride its spin until they walk or jump off.
+let starRideRef = null;
+function starPinPlayer(dt) {
+  if (dim !== "over" || headInWater()) { starRideRef = null; return; }
+  const p = starRidePin(dim, pos.x, pos.y, pos.z, vel.y, starRideRef !== null);
+  if (!p) { starRideRef = null; return; }
+  starRideRef = p;
+  const [nx, nz] = starRevolve(pos.x, pos.z, p.x, p.z, dt);
+  pos.x = nx; pos.z = nz;
+  pos.y = p.top;
+  vel.y = 0;
+  onGround = true;
 }

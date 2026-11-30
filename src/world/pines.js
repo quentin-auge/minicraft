@@ -7,8 +7,9 @@
 //     stays assigned, walked, dwelled, then grows or blinks dry.
 //   - At treatment: crowded (existing soak rule) first, then pine-eligible:
 //     no other pine growth/planting within 1 block, plus a fitting crown
-//     (dims draw m 1..6, trunk squat/lift). Failure blinks red and unsoaks
-//     like a crowded block; success reserves the footprint and grows.
+//     (dims draw m 3..max — 6 on the ground, 8 on celestial bodies —
+//     trunk squat/lift). Failure blinks red and unsoaks like a crowded
+//     block; success reserves the footprint and grows.
 //   - Growth is progressive (trunk fast, one crown phase per 0.5 s) over
 //     live voxels, overworld only. Every write goes through one helper:
 //     protected cells persist (the growth skips them and continues above),
@@ -21,12 +22,16 @@
 import { AIR, DIRT, LOG, LEAVES } from "../core/blocks.js";
 import { DIMENSION_KEYS, dim, getBlock, setBlock, key, isCellProtected } from "../core/store.js";
 import { clearCellState } from "./clearcell.js";
+import { MOON_SURFACE_Y, planetBodyAtPlaced } from "./planets.js";
 
 // Trunk cells per second; each foliage phase lasts this long.
 export const PINE_RATE = 40;
 export const PINE_PHASE_TIME = 0.5;
 export const PINE_MIN_M = 1;
 export const PINE_MAX_M = 6;
+// Crown levels on celestial bodies (Moon + planets): taller pines, master
+// parity — the dress gate below decides, never the dimension.
+export const PINE_BODY_MAX_M = 8;
 // Max trunk lift above its natural height to clear a crown.
 export const PINE_LIFT_MAX = 24;
 // No other pine growth/planting within this Chebyshev distance.
@@ -40,6 +45,17 @@ const growths = fromKeys(() => []);
 // Soils that completed a pine, per dimension (trunk-trunk spacing memory:
 // live LOG scans can't tell planted trunks from builds).
 const planted = fromKeys(() => new Map());
+// Finished crowns awaiting dressing (drained by the caller, which owns the
+// dress registry — keeps this module cycle-free).
+const completed = fromKeys(() => []);
+
+// Dress gate: one predicate for size, planting, and garlands — a soil on
+// the Moon or a planet (overworld altitude above the lunar surface, inside
+// a body volume). Planting itself stays DIRT-only like on the ground
+// (player-placed dirt included); the gate only dresses what grows up there.
+export function pineBodyGate(x, y, z) {
+  return y > MOON_SURFACE_Y && planetBodyAtPlaced(x, y, z) !== null;
+}
 
 export function pineSoilKey(dimName, x, y, z) {
   return dimName + "|" + key(x, y, z);
@@ -194,11 +210,13 @@ function fitTrunkRange(x, y, z, m, eFrom, eMax, owner, dimName) {
 }
 
 // Crown draw: random m in 3..max at natural trunk, then squat, then lift;
-// cramped fallback m = 2, last resort m = 1 with a tall trunk. rand is
-// injectable for headless determinism.
+// cramped fallback m = 2, last resort m = 1 with a tall trunk. max is 8 on
+// celestial bodies (pineBodyGate), 6 on the ground. rand is injectable for
+// headless determinism.
 export function pickPineDims(x, y, z, owner, dimName = dim, rand = Math.random) {
+  const maxM = pineBodyGate(x, y, z) ? PINE_BODY_MAX_M : PINE_MAX_M;
   const draw = [];
-  for (let m = PINE_MIN_M + 2; m <= PINE_MAX_M; m++) draw.push(m);
+  for (let m = PINE_MIN_M + 2; m <= maxM; m++) draw.push(m);
   for (let i = draw.length - 1; i > 0; i--) {
     const j = Math.floor(rand() * (i + 1));
     const t = draw[i]; draw[i] = draw[j]; draw[j] = t;
@@ -228,7 +246,7 @@ export function pickPineDims(x, y, z, owner, dimName = dim, rand = Math.random) 
     const fit = fitTrunkRange(x, y, z, m, e0 + 1, e0 + PINE_LIFT_MAX, owner, dimName);
     if (fit) return fit;
   }
-  for (let m = PINE_MIN_M; m <= PINE_MAX_M; m++) {
+  for (let m = PINE_MIN_M; m <= maxM; m++) {
     const e0 = pineTrunkE0(m);
     if (m === PINE_MIN_M) {
       if (pineFits(x, y, z, m, e0, owner, dimName)) return { m, e: e0 };
@@ -344,6 +362,7 @@ export function tickPineGrowths(dt, dimName = dim) {
     if (g.idx >= g.cells.length) {
       releaseOwner(dimName, g.owner);
       planted[dimName].set(g.owner, { x: g.sx, y: g.sy, z: g.sz });
+      completed[dimName].push({ x: g.sx, y: g.sy, z: g.sz, m: g.dims.m, e: g.dims.e });
       list.splice(gi, 1);
     }
   }
@@ -354,11 +373,20 @@ export function pineGrowthsPending(dimName = dim) {
   return growths[dimName]?.length ?? 0;
 }
 
+// Drain finished crowns (x, y, z, m, e) for dressing. The caller registers
+// them; growths stay pairable with the dress registry without a cycle.
+export function takeCompletedPines(dimName = dim) {
+  const list = completed[dimName];
+  if (!list?.length) return [];
+  return list.splice(0);
+}
+
 // Drop a dimension's pine state (regenerate travel, world reset).
 export function clearPinesDim(name) {
   reserved[name]?.clear();
   if (growths[name]) growths[name].length = 0;
   planted[name]?.clear();
+  if (completed[name]) completed[name].length = 0;
 }
 
 export function resetPines() {

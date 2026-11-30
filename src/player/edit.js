@@ -16,6 +16,7 @@ import { noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt } from "../
 import { noteFlowerPlace } from "../world/flowers.js";
 import { armReaction } from "../world/reactions.js";
 import { clearCellState } from "../world/clearcell.js";
+import { dressNoteBreak } from "../world/dress.js";
 import { notePoolEdit } from "../render/poollights.js";
 import { MOON_MIN_Y, MOON_R, markMoonDirty, generateBodySurfaceRows, generateBodyUnderRows, requestBodyFill, keepBodyCell } from "../world/moon.js";
 import { notePortalEdit, notePortalEdits, notePortalFramesOnly, toast } from "../world/portals.js";
@@ -239,7 +240,10 @@ export function breakBlockAt(x, y, z, opts) {
     return [];
   }
   // Associated state clears with the block (glowstone variant/index, flower
-  // look, soak mark, placed-TNT index + live fuse), via the shared clearer.
+  // look, soak mark, placed-TNT index + live fuse, via the shared clearer).
+  // A broken pine cell trims its garlands (overlay-only: the dress pass
+  // rebuilds from the dirty flag, no remesh needed here).
+  dressNoteBreak(dim, x, y, z, bid);
   clearCellState(x, y, z, bid);
   setBlock(x, y, z, AIR);
   if (y >= MOON_MIN_Y) markMoonDirty();

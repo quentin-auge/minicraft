@@ -39,7 +39,9 @@ import { AIR, WATER, FLOWER, GLOWSTONE, MOON_WATER, PLANET_WATERS, LAVA, TNT, BL
 import { resetGlowstoneMemory, clearGlowstoneDim, setGlowSeed } from "./src/world/glowstone.js";
 import { resetFlowerMemory, clearFlowerDim, setFlowerSeed } from "./src/world/flowers.js";
 import { tickReactions, resetReactionMemory, clearReactionsDim } from "./src/world/reactions.js";
-import { tickPineGrowths, clearPinesDim, resetPines } from "./src/world/pines.js";
+import { tickPineGrowths, clearPinesDim, resetPines, takeCompletedPines } from "./src/world/pines.js";
+import { registerDress, tickDress, takeDressDirty, clearDressDim, resetDress, setDressSeed } from "./src/world/dress.js";
+import { initDress, rebuildDressMeshes, tickDressStars, clearDressMeshes } from "./src/render/dress.js";
 import { initReactionFx, tickReactionFx, clearReactionFx } from "./src/render/reactions.js";
 import { initPoolLights, tickPoolLights, resetPoolLightMemory, notePoolEdit } from "./src/render/poollights.js";
 import { initRenderer, rebuildAll, maybeStream, streamChunks, drainChunkQueue, drainCelestial, isChunkMeshed, beginDispose, disposeSome, refreshBlocks, queueRefreshBlocks, queueRefreshKeys, queueCelestialChunks, refreshBuiltQueueCelestial, queueBuiltRefresh, takeSuspendedBuilt, setRegionFade, setRegionLiquidFog, setSkyFree, nearestMissingDist, tickChunkFades, pinChunks, isChunkBuilt, chunkVersion, UNLOAD_MARGIN, FADE_CHUNKS, FADE_CHUNKS_FAST, celestialPendingSize, hasPendingChunks, CELESTIAL_DRAIN_MAX } from "./src/render/mesher.js";
@@ -178,6 +180,7 @@ initTNTFx(scene);
 setCellClearTntHook(clearTntCell);
 initHomingTnt(scene);
 initPoolLights(scene);
+initDress(scene);
 initAmbient(scene);
 initRope(scene);
 initPortals(scene);
@@ -554,6 +557,8 @@ async function buildWorld() {
   resetReactionMemory();
   resetSoak();
   resetPines();
+  resetDress();
+  clearDressMeshes();
   resetSoakDebug();
   clearReactionFx();
   resetPoolLightMemory();
@@ -574,6 +579,7 @@ async function buildWorld() {
     const seed = rollSeed();
     setGlowSeed(seed);
     setFlowerSeed(seed);
+    setDressSeed(seed);
     setMobSeed(seed);
     setFarmSeed(seed);
     exitAmbient();
@@ -817,6 +823,7 @@ async function runTravel(dest, msg) {
   beginDispose();
   resetLod(); // proxy meshes die with the chunk meshes; the new dim re-syncs them
   proxyClear(); // versions reset with the mesher; drop the overlay with them
+  clearDressMeshes(); // garland/star meshes die with the chunks; the new dim re-syncs them
   clearReactionFx(); // run cubes die with the chunks; the new dim re-syncs them
   // Travel ends any chain stroke: drop its pending tint pass and its
   // deferred liquid-purge union (coordinates are meaningless across dims).
@@ -854,6 +861,8 @@ async function runTravel(dest, msg) {
       clearReactionsDim(dest);
       clearSoakDim(dest);
       clearPinesDim(dest);
+      clearDressDim(dest);
+      rebuildDressMeshes(dest);
       clearRegularTntDim(dest);
       // Regenerate dims rebuild: drop that dim's placed Endermen too.
       if (dest !== "end") clearEndermenDim(dest);
@@ -864,6 +873,7 @@ async function runTravel(dest, msg) {
       const seed = rollSeed();
       setGlowSeed(seed);
       setFlowerSeed(seed);
+      setDressSeed(seed);
       const ok = await spec.generateAsync(seed, () => !alive());
       if (!ok || !alive()) return;
       spawnPlayer();
@@ -884,6 +894,7 @@ async function runTravel(dest, msg) {
         const seed = rollSeed();
         setGlowSeed(seed);
         setFlowerSeed(seed);
+        setDressSeed(seed);
         setMobSeed(seed);
         const ok = await spec.generateAsync(seed, () => !alive());
         if (!ok || !alive()) return;
@@ -899,6 +910,7 @@ async function runTravel(dest, msg) {
         const seed = rollSeed();
         setGlowSeed(seed);
         setFlowerSeed(seed);
+        setDressSeed(seed);
         const ok = await dimSpec('over').generateAsync(seed, () => !alive());
         if (!ok || !alive()) return;
         resetFrameSet(dimSpec('over').frameKeys?.() ?? []);
@@ -1860,6 +1872,17 @@ function loop(now) {
         refreshBlocks(pineTouched);
       }
     }
+    // Dressed pines (world/dress.js + render/dress.js): finished crowns
+    // above the lunar surface register their garlands here, then the
+    // sim-time reveal ticks and dirty meshes rebuild — same split refresh
+    // discipline as the pine pass above. Stars spin every sim tick.
+    for (const c of takeCompletedPines(dim)) registerDress(dim, c.x, c.y, c.z, c.m, c.e);
+    tickDress(sdt, dim);
+    if (takeDressDirty(dim)) {
+      notePoolEdit();
+      rebuildDressMeshes(dim);
+    }
+    tickDressStars(sdt, true, dim);
     // GPU relief while a wipe, dense mega, or sliced carve runs (master's
     // quality-tier dip): full resolution restores the frame the queues
     // empty. fxDip latches early (imminent fuse) or in onExplode so the

@@ -23,6 +23,7 @@ import { transitionTick, armTransitionVeto, tickTransitionTimers, exitVetoed } f
 import { mobCanFloat } from "./registry.js";
 import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
+import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
 import { navTick, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND } from "./nav.js";
 import { maybeStepCommit, isStepCommit } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
@@ -3998,6 +3999,21 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   mob.stepping = isStepCommit(mob);
   // Vertical plane (support state computed above, pre-move).
   stepVertical(mob, dt, surface, floating, supported);
+  // Tree-top star ride (world/dress.js): dry, non-blast bodies falling
+  // onto a dressed pine's star land on it and co-rotate until they walk
+  // off — master parity, every state included.
+  if ((mob.dim ?? "over") === "over" && !mob._blast && !floating) {
+    const p = starRidePin(mob.dim ?? "over", mob.pos.x, mob.pos.y, mob.pos.z, mob.vel?.y ?? 0, mob._starRide != null);
+    if (p) {
+      const [nx, nz] = starRevolve(mob.pos.x, mob.pos.z, p.x, p.z, dt);
+      mob.pos.x = nx; mob.pos.z = nz;
+      mob.pos.y = p.top;
+      if (mob.vel) mob.vel.y = 0;
+      mob.yaw = (mob.yaw ?? 0) + STAR_SPIN * dt;
+      mob._starRide = p;
+      mob.stuckT = 0;
+    } else mob._starRide = null;
+  } else mob._starRide = null;
   // Cosmetic: alternating leg swing + tail sway while walking (scene only).
   // Frozen mobs keep their restored phase: no moonwalking in place.
   if (!frozen) mob.legPhase += dt * mob.speed * 4;
