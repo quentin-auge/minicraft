@@ -12,9 +12,10 @@ import { PLAYER_HW, PLAYER_H, pos } from "./physics.js";
 import { igniteTNT, isLitTNT, detonateNow, noteTntPlaced, kindOfBlock, trackMegaPlaced, trackRegularTntPlaced, trackBodyTnt } from "../fx/tnt.js";
 import { planetBodyAtPlaced, activeBodySeed, rayBodyHit, bodyReady, bodySurfaceCell, noteBodyInteract } from "../world/planets.js";
 import { refreshBlocks, isChunkBuilt, queueCelestialChunks } from "../render/mesher.js";
-import { noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt, clearGlowstoneAt } from "../world/glowstone.js";
-import { noteFlowerPlace, clearFlowerAt } from "../world/flowers.js";
-import { armReaction, clearReactionAt } from "../world/reactions.js";
+import { noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt } from "../world/glowstone.js";
+import { noteFlowerPlace } from "../world/flowers.js";
+import { armReaction } from "../world/reactions.js";
+import { clearCellState } from "../world/clearcell.js";
 import { notePoolEdit } from "../render/poollights.js";
 import { MOON_MIN_Y, MOON_R, markMoonDirty, generateBodySurfaceRows, generateBodyUnderRows, requestBodyFill, keepBodyCell } from "../world/moon.js";
 import { notePortalEdit, notePortalEdits, notePortalFramesOnly, toast } from "../world/portals.js";
@@ -237,11 +238,9 @@ export function breakBlockAt(x, y, z, opts) {
     igniteTNT(x, y, z);
     return [];
   }
-  if (bid === GLOWSTONE) clearGlowstoneAt(x, y, z);
-  if (bid === FLOWER) clearFlowerAt(x, y, z);
-  // Reaction state is id-agnostic by design (any future base clears through
-  // the same call), so unlike the looks above it is dropped unconditionally.
-  clearReactionAt(x, y, z);
+  // Associated state clears with the block (glowstone variant/index, flower
+  // look, soak mark, placed-TNT index + live fuse), via the shared clearer.
+  clearCellState(x, y, z, bid);
   setBlock(x, y, z, AIR);
   if (y >= MOON_MIN_Y) markMoonDirty();
   // Breaking a body cell counts as interacting with it (same LOD keep rule

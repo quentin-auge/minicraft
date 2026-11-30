@@ -17,14 +17,14 @@ function hookPin() {
 }
 import {
   pos, vel, keys, setYaw, setPitch,
-  spawnPlayer, updatePlayer, tickKnockback,
+  spawnPlayer, updatePlayer, tickKnockback, PLAYER_HW, PLAYER_H,
 } from "./src/player/physics.js";
 import * as player from "./src/player/physics.js";
 import { flyOn, setFly, setFlyMul, updateFly } from "./src/player/fly.js";
 import { updateTarget, breakTarget, placeAtSelection, breakBlockAt, pickBlock, pickCelestialBody, tryPlace, currentBlock, flushChainBatch, purgeFloatingLiquidsAround, takeLiquidCells, endChainStroke, clearChainStroke } from "./src/player/edit.js";
 import { fireHookTarget, fireSkyHook, grapplePick, mobGrabTarget, mobReleaseTarget, cancelHook, severHook, updateHook, hookActive, hookFillActive, hookHeldSwim, hookAnchor, tickHookFx, setMobAlpha, setMobAlphaFaded, HELD_ALPHA } from "./src/player/hook.js";
 import { initRope } from "./src/player/rope.js";
-import { tickTNT, initTNTFx, resetTNTMemory, clearRegularTntDim, onExplode, onMegaPool, onCrater, onLiquidPurge, shakeSpecFor, bandActive, drainBlastRemesh, queueBlastRefresh, megaImminent, megaCarveActive, megaFxActive, MEGA_BLAST_T, MEGA_BLAST_TIME_SCALE, ultraFxSpec, useBodyTnt } from "./src/fx/tnt.js";
+import { tickTNT, initTNTFx, resetTNTMemory, clearRegularTntDim, clearTntCell, onExplode, onMegaPool, onCrater, onLiquidPurge, shakeSpecFor, bandActive, drainBlastRemesh, queueBlastRefresh, megaImminent, megaCarveActive, megaFxActive, MEGA_BLAST_T, MEGA_BLAST_TIME_SCALE, ultraFxSpec, useBodyTnt } from "./src/fx/tnt.js";
 import { initFx, tickFx, tickDenseFx, denseFxActive, prewarmDenseFx, prewarmBursts, spawnDense, flushDense, noteDenseSpawn } from "./src/fx/particles.js";
 import { initPrecip, tickSnow } from "./src/fx/precip.js";
 import { MOON_MIN_Y, MOON_SURFACE_Y, MOON_R, generateMoon, generateMoonUnderRows, restoreBodyLakeWells, joinMoonLakeWater, markMoonBuilt, moonReady, moonChunkCenters, generateBody, generateBodySurface, generateBodySurfaceRows, generateBodyUnderRows, joinBodyLakeWaterStart, joinBodyLakeWaterSlice, bodyChunkCenters, bodyChunkKeys, findMoonSpawn, takeBodyFill, purgeUnsupportedKeeps, skyConverged } from "./src/world/moon.js";
@@ -39,6 +39,7 @@ import { AIR, WATER, FLOWER, GLOWSTONE, MOON_WATER, PLANET_WATERS, LAVA, TNT, BL
 import { resetGlowstoneMemory, clearGlowstoneDim, setGlowSeed } from "./src/world/glowstone.js";
 import { resetFlowerMemory, clearFlowerDim, setFlowerSeed } from "./src/world/flowers.js";
 import { tickReactions, resetReactionMemory, clearReactionsDim } from "./src/world/reactions.js";
+import { tickPineGrowths, clearPinesDim, resetPines } from "./src/world/pines.js";
 import { initReactionFx, tickReactionFx, clearReactionFx } from "./src/render/reactions.js";
 import { initPoolLights, tickPoolLights, resetPoolLightMemory, notePoolEdit } from "./src/render/poollights.js";
 import { initRenderer, rebuildAll, maybeStream, streamChunks, drainChunkQueue, drainCelestial, isChunkMeshed, beginDispose, disposeSome, refreshBlocks, queueRefreshBlocks, queueRefreshKeys, queueCelestialChunks, refreshBuiltQueueCelestial, queueBuiltRefresh, takeSuspendedBuilt, setRegionFade, setRegionLiquidFog, setSkyFree, nearestMissingDist, tickChunkFades, pinChunks, isChunkBuilt, chunkVersion, UNLOAD_MARGIN, FADE_CHUNKS, FADE_CHUNKS_FAST, celestialPendingSize, hasPendingChunks, CELESTIAL_DRAIN_MAX } from "./src/render/mesher.js";
@@ -88,7 +89,7 @@ import {
   isHelpCode, isSpawnPickerCode, isTargetDebugCode, isWorldCycleCode, isSpeedCycleCode,
   isHotbarPrevCode, isHotbarNextCode, isDebugCode,
 } from "./src/player/keys.js";
-import { setMobExtraSolid } from "./src/mobs/step.js";
+import { setMobExtraSolid, shoveBodiesOutOfCells } from "./src/mobs/step.js";
 import {
   initRocket, resetRocket, tickRocket, rocketTakesOver, mobFadeOp,
   rocketEditingBlocked, rocketSolidAt, rocketFlying, rocketSpeed, rocketThrustF, rocketBrakeF, carryRiders,
@@ -106,11 +107,27 @@ import {
   initTargetDebug, targetDebugKeyDown, targetDebugKeyUp, tickTargetDebug, resetTargetDebug,
 } from "./src/mobs/targets-debug.js";
 import { noteSoakSettled, tickSoak, clearSoakDim, resetSoak, SOAK_FRAME_MS } from "./src/mobs/soak.js";
+import { setCellClearTntHook } from "./src/world/clearcell.js";
 import { initSoakDebug, tickSoakDebug, resetSoakDebug } from "./src/mobs/soak-debug.js";
 import { heldMob, tickHeld, severCarry, isCarried, mobReleaseSpot, releasePeerFree, settleReleased } from "./src/mobs/carry.js";
 import { endPortalFrameKeys, resetEndDimension, setEndCleared } from "./src/world/end.js";
 import { resetTntUnlocks } from "./src/world/tntunlock.js";
 import { isCheat } from "./src/core/cheat.js";
+
+// Bodies for the post-growth shove (pine writes only): every live mob of
+// the active dimension (no state skipped — carried, blasted, ridden,
+// hooked and rocket bodies reconverge from the shoved spot on their next
+// tick) plus the player. Callers run it after the movers, so the shove
+// wins the frame.
+function shoveBodies() {
+  const out = [];
+  for (const m of allMobs()) {
+    if ((m.dim ?? "over") !== dim || m.alive === false) continue;
+    out.push(m);
+  }
+  out.push({ pos, hw: PLAYER_HW, h: PLAYER_H });
+  return out;
+}
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x87ceeb);
@@ -158,6 +175,7 @@ initFx(scene);
 initReactionFx(scene);
 initPrecip(scene);
 initTNTFx(scene);
+setCellClearTntHook(clearTntCell);
 initHomingTnt(scene);
 initPoolLights(scene);
 initAmbient(scene);
@@ -535,6 +553,7 @@ async function buildWorld() {
   resetFlowerMemory();
   resetReactionMemory();
   resetSoak();
+  resetPines();
   resetSoakDebug();
   clearReactionFx();
   resetPoolLightMemory();
@@ -834,6 +853,7 @@ async function runTravel(dest, msg) {
       clearFlowerDim(dest);
       clearReactionsDim(dest);
       clearSoakDim(dest);
+      clearPinesDim(dest);
       clearRegularTntDim(dest);
       // Regenerate dims rebuild: drop that dim's placed Endermen too.
       if (dest !== "end") clearEndermenDim(dest);
@@ -1771,19 +1791,41 @@ function loop(now) {
       if (touched.length) notifyEndermanVoxelChange(touched, camera, dim);
     }
     // Soak dispatch (mobs/soak.js): owners walk, dwell 1.5 s, handled blocks
-    // dry back to plain dirt. Dried cells refresh for their plain look.
+    // dry back to plain dirt — or start a pine growth (world/pines.js) when
+    // the crown fits. Dried cells refresh for their plain look.
     // The planning slice scales with the display refresh (120 Hz+ screens
     // hold their rate): rank probes, deep slices and leg refreshes share
     // this one deadline and defer past it instead of hitching.
     const soakDone = tickSoak(sdt, undefined, SOAK_FRAME_MS * frameBudgetScale());
     if (soakDone.length) {
       const touched = soakDone.map((c) => [c.x, c.y, c.z]);
+      // Stump writes land here (pineStartGrowth inside the dwell): bodies a
+      // fresh trunk embedded get lifted before the refresh below.
+      shoveBodiesOutOfCells(touched, shoveBodies());
       if (bandActive()) {
         notePortalFramesOnly(touched);
         queueBlastRefresh(touched);
       } else {
         notePortalEdits(touched);
         refreshBlocks(touched);
+      }
+    }
+    // Pine growths (world/pines.js): progressive stump-to-crown builds on
+    // sim time, same split refresh as the soak path above. Overwritten
+    // glowstones regroup the dynamic pool lamps (their index cleared with
+    // the block — see world/clearcell.js).
+    const pineTouched = tickPineGrowths(sdt);
+    if (pineTouched.length) {
+      notePoolEdit();
+      // Trunk lifts bodies up with the growth, foliage shoves them out to
+      // fall — nobody stays embedded in a fresh crown.
+      shoveBodiesOutOfCells(pineTouched, shoveBodies());
+      if (bandActive()) {
+        notePortalFramesOnly(pineTouched);
+        queueBlastRefresh(pineTouched);
+      } else {
+        notePortalEdits(pineTouched);
+        refreshBlocks(pineTouched);
       }
     }
     // GPU relief while a wipe, dense mega, or sliced carve runs (master's

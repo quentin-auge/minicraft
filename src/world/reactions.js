@@ -159,6 +159,14 @@ export function noteSoakCrowded(dimName, x, y, z) {
   emit({ type: "crowded", x, y, z, dim: dimName });
 }
 
+// A soaked block refused at treatment time: no fitting pine crown
+// (spacing memory or a colliding crown). Same red blink as crowded, but
+// a distinct rule — tests and debugs can tell them apart. The dispatch
+// already cleared the block, which dwells out like a crowded one.
+export function notePineRefused(dimName, x, y, z) {
+  emit({ type: "pine-refused", x, y, z, dim: dimName });
+}
+
 // The reaction accepting this trigger on this base block, or null.
 export function reactionFor(baseId, triggerId) {
   for (const spec of REACTION_TYPES) {

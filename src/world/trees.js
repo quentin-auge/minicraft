@@ -1,10 +1,13 @@
 // Tree types as data: shared properties live in TREE_DEFAULTS, entries
 // override only what differs — a new type (pines, ...) is one registry
 // entry, never a fork. overworld.js only computes the forest mask and calls
-// tryGrowTree per column.
-import { AIR, GRASS, LOG, LEAVES } from "../core/blocks.js";
+// tryGrowTree per column. Entries with worldgen:false never plant at
+// worldgen (they grow through their own path — pines via soaked dirt in
+// world/pines.js) but still register their ground/grow shape here.
+import { AIR, DIRT, GRASS, LOG, LEAVES } from "../core/blocks.js";
 import { hash2 } from "../core/noise.js";
 import { WATER_LEVEL } from "../core/store.js";
+import { pineCellsFor } from "./pines.js";
 
 const TREE_DEFAULTS = {
   trunkMin: 4,
@@ -38,6 +41,15 @@ function growOak(ctx, x, y, z, trunkH) {
   ctx.setBlock(x, topY + 1, z, LEAVES);
 }
 
+function growPine(ctx, x, y, z, dims) {
+  for (const c of pineCellsFor(x, y, z, dims.m, dims.e)) {
+    if (c.id === LOG) {
+      if (ctx.getBlock(c.x, c.y, c.z) === LEAVES) continue;
+    } else if (ctx.getBlock(c.x, c.y, c.z) !== AIR) continue;
+    ctx.setBlock(c.x, c.y, c.z, c.id);
+  }
+}
+
 export const TREE_TYPES = [
   {
     key: "oak",
@@ -45,6 +57,15 @@ export const TREE_TYPES = [
     ...TREE_DEFAULTS,
     ground: (id) => id === GRASS,
     grow: growOak,
+  },
+  {
+    key: "pine",
+    salt: 556,
+    ...TREE_DEFAULTS,
+    // Soaked-dirt growth only (world/pines.js) — never rolled at worldgen.
+    worldgen: false,
+    ground: (id) => id === DIRT,
+    grow: growPine,
   },
 ];
 
@@ -59,10 +80,12 @@ function groundOk(ctx, x, h, z, type) {
 }
 
 // ctx: { seed, forest, getBlock, setBlock, heightAt, riverClearance }.
-// Rolls each type's density, enforces its ground guards, grows the first
-// match. Returns the grown type key, or null.
+// Rolls each worldgen type's density, enforces its ground guards, grows the
+// first match. worldgen:false entries (pine) are skipped — they grow
+// through their own soaked-dirt path. Returns the grown type key, or null.
 export function tryGrowTree(ctx, x, h, z) {
   for (const type of TREE_TYPES) {
+    if (type.worldgen === false) continue;
     const density = ctx.forest ? type.densityForest : type.densityOpen;
     if (hash2(x, z, ctx.seed + type.salt) >= density) continue;
     const trunkH = type.trunkMin + Math.floor(hash2(x, z, ctx.seed + 999) * (type.trunkMax - type.trunkMin + 1));

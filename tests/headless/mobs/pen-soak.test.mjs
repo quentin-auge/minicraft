@@ -20,6 +20,7 @@ import {
 import {
   noteSoakSettled, tickSoak, soakPending, resetSoak,
 } from "../../../src/mobs/soak.js";
+import { resetPines } from "../../../src/world/pines.js";
 
 const DT = 1 / 60;
 const VY = 10; // pen floor level, like a leveled village height
@@ -59,6 +60,7 @@ function buildPen() {
   setDimension("over");
   resetReactionMemory();
   resetSoak();
+  resetPines();
   for (let x = -5; x <= 5; x++) for (let z = -5; z <= 5; z++) {
     setBlock(x, VY, z, GRASS);
     setBlock(x, VY + 1, z, AIR);
@@ -99,8 +101,8 @@ for (let t = 0; t < 3000; t++) {
   tickSoak(DT, [pig]);
   if (variantAt(0, VY + 1, 0) == null) { done = true; break; }
 }
-assert.ok(done, "pen: the block dries after walk + dwell");
-assert.equal(getBlock(0, VY + 1, 0), DIRT, "pen: dirt base stays");
+assert.ok(done, "pen: the block unsoaks after walk + dwell");
+assert.equal(getBlock(0, VY + 1, 0), LOG, "pen: the dirt becomes the pine stump");
 for (let t = 0; t < 120 && pig._soakQueue; t++) {
   tickFarmMob(pig, DT, stay, pig.rand, null, null);
   tickSoak(DT, [pig]);

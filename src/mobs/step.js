@@ -8,7 +8,7 @@
 // commits, the roam commit, and the wander fallback, the vertical plane
 // (stepVertical), and the shared lane teardown (dropLane). Three-free;
 // positions are plain {x, y, z}.
-import { BLOCK_INFO, isLiquid } from "../core/blocks.js";
+import { BLOCK_INFO, LOG, isLiquid, isSolidId } from "../core/blocks.js";
 import { getBlock, dimInfinite } from "../core/store.js";
 import { dropAllowed, floatTargetY } from "./livestock.js";
 import { mobCanFloat } from "./registry.js";
@@ -1293,4 +1293,81 @@ export function stepVertical(mob, dt, surface, floating, supported) {
       }
     }
   }
+}
+
+// Embedding exit for a body a forced write grew into (pine stump/trunk/
+// foliage — the only writer that overwrites occupied cells; placements
+// refuse on overlap, blasts only remove). Trunk (LOG) lifts the body up
+// with the growth, foliage shoves it out sideways so gravity drops it back
+// to the ground. Pure over live voxels: returns {x, y, z} or null (free
+// bodies read null — never called on them by the pass below). Passes
+// mirror unwedgeLiquidBody/landUnwedged: fixed 8 winds, exact AABB plus
+// center-column headroom on every candidate, supported spots preferred so
+// the body keeps its footing instead of trading embedding for a fall.
+const SHOVE_WINDS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+const SHOVE_LATERAL_D = [0.6, 1.0];
+const SHOVE_UP_D = [1, 2, 3];
+function shoveSpotFree(px, py, pz, hw, h, wantSupport) {
+  if (aabbIntersectsSolid(px, py, pz, hw, h)) return false;
+  if (!centerHeadroom(px, py, pz, h)) return false;
+  if (wantSupport && !hasSupport(px, py, pz, hw)) return false;
+  return true;
+}
+export function embeddingExitFor(px, py, pz, hw, h, preferUp) {
+  if (!aabbIntersectsSolid(px, py, pz, hw, h)) return null;
+  const lateral = (support) => {
+    for (const d of SHOVE_LATERAL_D) {
+      for (const [wx, wz] of SHOVE_WINDS) {
+        const cx = px + wx * d, cz = pz + wz * d;
+        if (shoveSpotFree(cx, py, cz, hw, h, support)) return { x: cx, y: py, z: cz };
+      }
+    }
+    return null;
+  };
+  const up = () => {
+    for (const d of SHOVE_UP_D) {
+      if (shoveSpotFree(px, py + d, pz, hw, h, false)) return { x: px, y: py + d, z: pz };
+    }
+    return null;
+  };
+  if (preferUp) return up() ?? lateral(true) ?? lateral(false);
+  return lateral(true) ?? lateral(false) ?? up();
+}
+
+function cellOverlapsBody(cx, cy, cz, px, py, pz, hw, h) {
+  return cx + 1 > px - hw && cx < px + hw &&
+    cz + 1 > pz - hw && cz < pz + hw &&
+    cy + 1 > py && cy < py + h;
+}
+
+// Post-growth shove pass: bodies a forced write embedded get pushed out —
+// trunk lifts up, foliage shoves out sideways to fall. cells are [x, y, z]
+// fresh-write triples (only still-solid ones can embed); bodies carry
+// {pos, hw, h} (mobs directly, the player with PLAYER_HW/H). No state is
+// skipped: owner-driven bodies (carried, blast-flying, ridden, hook, rocket)
+// reconverge from the shoved spot on their next tick, so the pass never
+// fights them past one frame. Resets stuckT when present (a shove is real
+// movement). Returns the moved count.
+export function shoveBodiesOutOfCells(cells, bodies) {
+  if (!cells.length || !bodies.length) return 0;
+  let moved = 0;
+  for (const b of bodies) {
+    if (!b || !b.pos || b.alive === false) continue;
+    if (!Number.isFinite(b.hw) || !Number.isFinite(b.h)) continue;
+    let preferUp = false, embedded = false;
+    for (const c of cells) {
+      const id = getBlock(c[0], c[1], c[2]);
+      if (!isSolidId(id)) continue;
+      if (!cellOverlapsBody(c[0], c[1], c[2], b.pos.x, b.pos.y, b.pos.z, b.hw, b.h)) continue;
+      embedded = true;
+      if (id === LOG) { preferUp = true; break; }
+    }
+    if (!embedded) continue;
+    const exit = embeddingExitFor(b.pos.x, b.pos.y, b.pos.z, b.hw, b.h, preferUp);
+    if (!exit) continue;
+    b.pos.x = exit.x; b.pos.y = exit.y; b.pos.z = exit.z;
+    if (b.stuckT !== undefined) b.stuckT = 0;
+    moved++;
+  }
+  return moved;
 }

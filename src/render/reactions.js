@@ -163,7 +163,7 @@ export function initReactionFx(scene) {
   onReaction((ev) => {
     if (ev.type === "armed") drips(ev.x + 0.5, ev.y + 1.5, ev.z + 0.5, ev.mark);
     else if (ev.type === "settled") drips(ev.x + 0.5, ev.y + 1.2, ev.z + 0.5, ev.mark);
-    else if (ev.type === "crowded") startFailBlink(ev.x, ev.y, ev.z, ev.dim);
+    else if (ev.type === "crowded" || ev.type === "pine-refused") startFailBlink(ev.x, ev.y, ev.z, ev.dim);
   });
 }
 

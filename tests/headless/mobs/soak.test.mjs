@@ -1,9 +1,10 @@
 // Soaked-dirt dispatch (mobs/soak.js) on real voxels: settle -> pending,
-// nearest-by-nav mob assigned, walk, 1.5 s dwell, block dries (non-soaked).
+// nearest-by-nav mob assigned, walk, 1.5 s dwell, block grows a pine
+// (overworld, fitting crown) or dries (non-soaked).
 // Give-up stays pending and retries when the world opens; n >= 2 blocks
 // chain onto the cheapest owner tail; a broken base aborts.
 import assert from "node:assert/strict";
-import { AIR, DIRT, STONE, WATER } from "../../../src/core/blocks.js";
+import { AIR, DIRT, STONE, WATER, LOG, LEAVES } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock, worldRevision } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob, aabbIntersectsSolid } from "../../../src/mobs/mover.js";
@@ -16,6 +17,7 @@ import {
   noteSoakSettled, tickSoak, soakPending, resetSoak, SOAK_DWELL_T,
   soakRankSlots, soakOwners, SOAK_DEEP_SLICE,
 } from "../../../src/mobs/soak.js";
+import { tickPineGrowths, pineGrowthsPending, resetPines } from "../../../src/world/pines.js";
 
 const DT = 1 / 60;
 
@@ -33,6 +35,7 @@ function fresh() {
   setDimension("over");
   resetReactionMemory();
   resetSoak();
+  resetPines();
 }
 
 function makeMob(x, y, z, seed = 1) {
@@ -81,7 +84,7 @@ function stepAll(mobs, dt = DT) {
   return tickSoak(dt, mobs);
 }
 
-// --- nearest-by-nav mob wins, walks, dwells ~1.5 s, block dries ---
+// --- nearest-by-nav mob wins, walks, dwells ~1.5 s, pine grows ---
 fresh();
 floor(-10, -10, 10, 10);
 wet(0, 1, 0);
@@ -97,16 +100,20 @@ for (; ticks < 3000; ticks++) {
   if ((near._soakDwell ?? 0) > 0) dwelled = true;
   if (variantAt(0, 1, 0) == null) break;
 }
-assert.ok(variantAt(0, 1, 0) == null, "handled: the block dries back to dirt");
+assert.ok(variantAt(0, 1, 0) == null, "handled: the block unsoaks");
 assert.ok(dwelled, "handled: the mob dwelled beside the block first");
-assert.equal(getBlock(0, 1, 0), DIRT, "handled: the dirt base stays");
+assert.equal(getBlock(0, 1, 0), LOG, "handled: the dirt becomes the pine stump");
 assert.ok(Math.hypot(near.pos.x - 0.5, near.pos.z - 0.5) < 2.5, "handled: the mob stood by the block");
-assert.ok(near._soakPivot === true, "handled: pivot runs after drying");
+assert.ok(near._soakPivot === true, "handled: pivot runs after the dry tick");
+// The growth files out behind the handling: drive it to the crown.
+for (let t = 0; t < 400 && pineGrowthsPending("over"); t++) tickPineGrowths(0.5, "over");
+assert.equal(pineGrowthsPending("over"), 0, "handled: the growth completes");
+assert.ok(getBlock(0, 2, 0) === LOG || getBlock(0, 3, 0) === LEAVES, "handled: trunk and crown stand");
 // The release lands once pivot + quit walk end.
 for (let t = 0; t < 400 && near._soakQueue; t++) stepAll([near, far]);
 assert.ok(!near._soakQueue, "handled: the mob is released");
 assert.ok(near._soakDwell === 0, "handled: no dwell residue");
-console.log(`PASS nearest-walk-dwell-dry (${ticks} ticks)`);
+console.log(`PASS nearest-walk-dwell-grow (${ticks} ticks)`);
 
 // --- dwell lasts ~1.5 s before drying ---
 fresh();
@@ -170,7 +177,7 @@ for (let t = 0; t < 4000; t++) {
   if (variantAt(0, 1, 0) == null && variantAt(3, 1, 0) == null) { done2 = t; break; }
 }
 assert.ok(variantAt(0, 1, 0) == null && variantAt(3, 1, 0) == null, "chain: both blocks dry");
-for (let t = 0; t < 120 && chaser._soakQueue; t++) stepAll([chaser, rival]);
+for (let t = 0; t < 400 && chaser._soakQueue; t++) stepAll([chaser, rival]);
 assert.ok(!chaser._soakQueue, "chain: the owner is released at the end");
 console.log(`PASS chain-two-blocks (${done2} ticks)`);
 
@@ -1488,8 +1495,8 @@ const sfw = makeMob(-4.5, 1, 0.5, 301);
 for (let t = 0; t < 10 && !sfw._soakQueue?.length; t++) stepAll([sfw]);
 assert.ok(sfw._soakQueue?.length === 1, "surface: the floating mob is assigned");
 for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) stepAll([sfw]);
-assert.ok(variantAt(0, 1, 0) == null, "surface: the block dries after float + dwell");
-assert.equal(getBlock(0, 1, 0), DIRT, "surface: the dirt base stays");
+assert.ok(variantAt(0, 1, 0) == null, "surface: the block unsoaks after float + dwell");
+assert.equal(getBlock(0, 1, 0), LOG, "surface: a floater plants the pine stump too");
 for (let t = 0; t < 600 && sfw._soakQueue; t++) stepAll([sfw]);
 assert.ok(!sfw._soakQueue, "surface: the mob is released");
 console.log("PASS soak-surface-assign");
@@ -1503,8 +1510,8 @@ const onw = makeMob(-4.5, 1, 0.5, 302);
 for (let t = 0; t < 10 && !onw._soakQueue?.length; t++) stepAll([onw]);
 assert.ok(onw._soakQueue?.length === 1, "onwater: the floating mob is assigned");
 for (let t = 0; t < 4000 && variantAt(0, 2, 0) != null; t++) stepAll([onw]);
-assert.ok(variantAt(0, 2, 0) == null, "onwater: the block dries after float + dwell");
-assert.equal(getBlock(0, 2, 0), DIRT, "onwater: the dirt base stays");
+assert.ok(variantAt(0, 2, 0) == null, "onwater: the block unsoaks after float + dwell");
+assert.equal(getBlock(0, 2, 0), LOG, "onwater: dry feet over water plant too");
 for (let t = 0; t < 600 && onw._soakQueue; t++) stepAll([onw]);
 assert.ok(!onw._soakQueue, "onwater: the mob is released");
 console.log("PASS soak-on-water");
@@ -1588,8 +1595,8 @@ for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
   if (Math.abs(rg.pos.x - 0.5) < 0.5 && Math.abs(rg.pos.z - 0.5) < 0.5) mounted = true;
 }
 assert.ok(!mounted, "ring: the mob never enters the block column");
-assert.ok(variantAt(0, 1, 0) == null, "ring: the block dries");
-assert.equal(getBlock(0, 1, 0), DIRT, "ring: the dirt base stays");
+assert.ok(variantAt(0, 1, 0) == null, "ring: the block unsoaks");
+assert.equal(getBlock(0, 1, 0), LOG, "ring: the stump stands, never mounted");
 for (let t = 0; t < 600 && rg._soakQueue; t++) {
   stepAll([rg]);
   if (Math.abs(rg.pos.x - 0.5) < 0.5 && Math.abs(rg.pos.z - 0.5) < 0.5) mounted = true;

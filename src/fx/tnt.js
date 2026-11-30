@@ -34,10 +34,8 @@ import { computeMegaLaunch, megaFlyShove } from "../core/launch.js";
 import { flyOn } from "../player/fly.js";
 import { spawnBurst, spawnBurstBatch, spawnFlash, spawnFlashBatch, spawnFireballBatch, sharedFlashGeo, initBandShell, updateBandShell, hideBandShell, spawnDense, denseCount, noteDenseSpawn, resetDenseFx, flushDense } from "./particles.js";
 import { PALETTES } from "./palettes.js";
-import { clearGlowstoneAt } from "../world/glowstone.js";
+import { clearCellState } from "../world/clearcell.js";
 import { MOON_MIN_Y, moonDimHas, noteMoonDirty, deferMoonDirty, resetMoonDirty, beginMoonGoneScan, pumpMoonGoneScan, moonGoneScanActive } from "../world/moon.js";
-import { clearFlowerAt } from "../world/flowers.js";
-import { clearReactionAt } from "../world/reactions.js";
 import { notePoolEdit } from "../render/poollights.js";
 import * as THREE from "three";
 
@@ -2122,19 +2120,24 @@ function untrackMega(x, y, z) {
   megaIndex.delete(x + "," + y + "," + z);
   if (!clusterDirtyBatch) markClusterDirty();
 }
+// Shared overwrite cleanup for TNT-likes, injected into the unified cell
+// clearer (world/clearcell.js): drops the placed index and snuffs any live
+// fuse, chained blast or sprite — an overwritten TNT never detonates, lit
+// or not. Lit/chain maps key off the cell, so the plain deletes below are
+// safe no-ops when nothing is armed.
+export function clearTntCell(x, y, z, oldId) {
+  if (oldId === TNT) untrackRegularTnt(x, y, z);
+  else if (kindOfBlock(oldId).pool) untrackMega(x, y, z);
+  else return;
+  cancelTNT(x, y, z);
+}
 // Single choke point for blast deletions: keeps the indexes in sync.
 // Glowstone variants clear cheaply here (map deletes only); the halo tint
 // follows from the carve remeshes, which read the live index.
 function clearCell(x, y, z, touched) {
   if (isCellProtected(x, y, z)) return false;
   const id = getBlock(x, y, z);
-  if (id === GLOWSTONE) {
-    clearGlowstoneAt(x, y, z);
-  }
-  if (id === FLOWER) clearFlowerAt(x, y, z);
-  if (id === TNT) untrackRegularTnt(x, y, z);
-  if (kindOfBlock(id).pool) untrackMega(x, y, z);
-  clearReactionAt(x, y, z);
+  clearCellState(x, y, z, id, clearTntCell);
   setBlock(x, y, z, AIR);
   if (y >= MOON_MIN_Y) noteMoonDirty(); // deferred across band wipes (see explodeBand)
   if (touched) touched.push([x, y, z]);
@@ -2674,11 +2677,7 @@ function carvePoolCellContents(x, y, z, kind, touched, pool) {
   // went, so a protected glowstone keeps its color variant instead of
   // reverting to the default green.
   if (setBlock(x, y, z, AIR)) {
-    if (bid === GLOWSTONE) clearGlowstoneAt(x, y, z);
-    else if (bid === FLOWER) clearFlowerAt(x, y, z);
-    else if (bid === TNT) untrackRegularTnt(x, y, z);
-    else if (victimKind) untrackMega(x, y, z);
-    clearReactionAt(x, y, z);
+    clearCellState(x, y, z, bid, clearTntCell);
     touched.push([x, y, z]);
   }
 }

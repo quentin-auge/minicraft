@@ -1,7 +1,8 @@
 // Soaked-dirt dispatch: when a soak_dirt reaction settles (any liquid
 // trigger — water, lava, moon or planet water), the closest walk-capable
 // mob navigates to the soaked block, stops dead facing it for SOAK_DWELL_T,
-// then the block dries back to plain dirt (non-soaked) and the mob
+// then the block either grows a pine (overworld, fitting crown —
+// world/pines.js) or dries back to plain dirt (non-soaked), and the mob
 // about-faces — before the next queued block, or back to free roam.
 //
 // Rules:
@@ -44,7 +45,8 @@
 // voxels with explicit mob lists.
 import { DIRT, isSolidId, isLiquid } from "../core/blocks.js";
 import { dim, getBlock, worldRevision } from "../core/store.js";
-import { variantAt, clearReactionAt, activeRunsIn, noteSoakCrowded } from "../world/reactions.js";
+import { variantAt, clearReactionAt, activeRunsIn, noteSoakCrowded, notePineRefused } from "../world/reactions.js";
+import { pineEligible, pineStartGrowth } from "../world/pines.js";
 import { mobXZLimit } from "../world/level.js";
 import { allMobs, mobType } from "./registry.js";
 import { isCarried } from "./carry.js";
@@ -654,7 +656,8 @@ function soakColumnMates(dimName, c, mobs) {
 }
 
 // Deactivate a handled anchor's column mates: clear their variant, drop
-// them from pending, and report them as done (mesh refresh).
+// them from pending, strip any stored pine dims so a concurrently handled
+// mate cannot grow a second pine, and report them as done (mesh refresh).
 // Queue entries are left in place — now dead, they abort without a blink
 // on their next tick via the !soakLive guard.
 function deactivateColumn(dimName, anchor, mobs, done) {
@@ -664,6 +667,12 @@ function deactivateColumn(dimName, anchor, mobs, done) {
   for (const mt of mates) {
     clearReactionAt(mt.x, mt.y, mt.z);
     st.pending.delete(cellKey(mt.x, mt.y, mt.z));
+    for (const m of mobs) {
+      if ((m.dim ?? "over") !== dimName || m.alive === false) continue;
+      for (const o of m._soakQueue ?? []) {
+        if (o.x === mt.x && o.y === mt.y && o.z === mt.z) delete o._pineDims;
+      }
+    }
     done.push(mt);
   }
   return mates;
@@ -1640,6 +1649,23 @@ export function tickSoak(dt, mobs = allMobs(), budgetMs = null) {
           done.push({ x: q[0].x, y: q[0].y, z: q[0].z });
           deactivateColumn(dimName, q[0], mobs, done);
           mob._soakGone = cellKey(q[0].x, q[0].y, q[0].z);
+          delete q[0]._pineDims;
+        } else if (dimName === "over") {
+          // Pine eligibility (overworld only): a fitting crown with
+          // spacing memory. Refusal unsoaks exactly like a crowded
+          // block (same blink, dwell, leave) under its own event.
+          // Column mates dry with it either way (no blink for them).
+          const elig = pineEligible(dimName, q[0].x, q[0].y, q[0].z);
+          if (!elig.ok) {
+            notePineRefused(dimName, q[0].x, q[0].y, q[0].z);
+            clearReactionAt(q[0].x, q[0].y, q[0].z);
+            done.push({ x: q[0].x, y: q[0].y, z: q[0].z });
+            deactivateColumn(dimName, q[0], mobs, done);
+            mob._soakGone = cellKey(q[0].x, q[0].y, q[0].z);
+            delete q[0]._pineDims;
+          } else {
+            q[0]._pineDims = elig.dims;
+          }
         }
         mob._soakFace = false;
         mob._soakFaceT = 0;
@@ -1713,12 +1739,21 @@ export function tickSoak(dt, mobs = allMobs(), budgetMs = null) {
           }
           continue;
         }
-        // Handled: the block dries back to plain dirt (non-soaked).
+        // Handled: pine growth or plain drying.
         // Crowded after all (a neighbour settled mid-dwell): blink red
         // on top of drying — but only if still soaked, so a block
         // deactivated at face-complete never reports twice.
-        if (variantAt(head.x, head.y, head.z) != null && soakCrowded(dimName, head, mobs)) {
+        const crowdedNow = variantAt(head.x, head.y, head.z) != null && soakCrowded(dimName, head, mobs);
+        if (crowdedNow) {
           noteSoakCrowded(dimName, head.x, head.y, head.z);
+        }
+        if (head._pineDims && !crowdedNow && variantAt(head.x, head.y, head.z) != null) {
+          // Re-check: the world may have filled the crown during the
+          // dwell. Refusal blinks and dries with no growth.
+          const re = pineEligible(dimName, head.x, head.y, head.z);
+          if (!re.ok || !pineStartGrowth(dimName, head.x, head.y, head.z, re.dims)) {
+            notePineRefused(dimName, head.x, head.y, head.z);
+          }
         }
         // Reset the dwell at once: a leftover negative value is truthy and
         // would read as "still dwelling" to the phase guards below.
