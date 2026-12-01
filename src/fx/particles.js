@@ -2,7 +2,7 @@
 // spheres, integrated and auto-disposed by tickFx. TNT countdown and
 // explosion is the first specialization; future effects reuse these spawners.
 import * as THREE from "three";
-import { BLOCK_DEBRIS_UNLIT } from "../core/blocks.js";
+import { debrisIsUnlit, DEBRIS_TINT } from "../core/blocks.js";
 
 let sceneRef = null;
 const bursts = [];
@@ -672,23 +672,53 @@ export function flushDense() {
 // volume-scaled bursts), so each blast shows its own cubes.
 const DEBRIS_POOL_SIZE = 6;
 const DEBRIS_BOXES = 384;
-// Two debris pools by source family (one material per InstancedMesh): the
-// lit pool shades with the scene like ordinary voxels, the unlit pool reads
-// like the self-lit sources (moon/planet rock emissive, glowstone) with no
-// fog fade, exactly as they do. Cubes route per block id at spawn.
+// Two debris pools by source family (one material each, shared across the
+// bursts of a pool). The lit pool shades with the scene like ordinary voxels
+// but carries a directional per-instance emissive floor: the downward faces
+// the hemisphere's dark ground colour leaves in shadow still show their tint,
+// while the sunlit tops keep their relief (a full unlit material flattened the
+// cubes into cartoons, and a uniform emissive brightened the whole cloud). The
+// unlit pool reads like the self-lit sources (moon/planet rock emissive,
+// glowstone) with no fog fade, exactly as they do. Cubes route per block id
+// at spawn.
 let debrisLitPool = []; // [{ mesh, vel, spin, rot, birth, life, n, active, count, follow }]
 let debrisUnlitPool = [];
 const allDebrisPools = () => [...debrisLitPool, ...debrisUnlitPool];
 
+// Shared by every lit burst (one program); the floor is read once from the
+// baked debris tint rules.
+const debrisEmissiveUniform = { value: DEBRIS_TINT.emissive };
+let debrisLitMat = null;
+let debrisUnlitMat = null;
+function debrisMaterials() {
+  if (!debrisLitMat) {
+    debrisLitMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    debrisLitMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uDebrisEmissive = debrisEmissiveUniform;
+      shader.fragmentShader = shader.fragmentShader.replace(
+        "#include <common>",
+        "#include <common>\nuniform float uDebrisEmissive;",
+      );
+      // Lift only the faces pointing away from the sky (world -Y): the sunlit
+      // tops keep their relief, while the underside the hemisphere's dark
+      // ground colour leaves in shadow still shows its tint instead of going
+      // near-black. The instance tint is already in diffuseColor here.
+      shader.fragmentShader = shader.fragmentShader.replace(
+        "#include <normal_fragment_begin>",
+        "#include <normal_fragment_begin>\n\tvec3 wn = (vec4(normal, 0.0) * viewMatrix).xyz;\n\ttotalEmissiveRadiance += diffuseColor.rgb * uDebrisEmissive * max(0.0, -wn.y);",
+      );
+    };
+    debrisLitMat.customProgramCacheKey = () => "debris-lit-emissive-v1";
+    debrisUnlitMat = new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false });
+  }
+  return [debrisLitMat, debrisUnlitMat];
+}
+
 function makeDebrisBurst(unlit) {
   const n = DEBRIS_BOXES;
   const geo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
-  // Shaded white sculpts ordinary cubes; unlit white reads the self-lit
-  // families true under any light, with no fog fade like their sources.
-  const mat = unlit
-    ? new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false })
-    : new THREE.MeshLambertMaterial({ color: 0xffffff });
-  const mesh = new THREE.InstancedMesh(geo, mat, n);
+  const [litMat, unlitMat] = debrisMaterials();
+  const mesh = new THREE.InstancedMesh(geo, unlit ? unlitMat : litMat, n);
   mesh.frustumCulled = false;
   mesh.visible = false;
   const dummy = new THREE.Object3D();
@@ -730,7 +760,7 @@ export function spawnDebris(o) {
       ? (ids?.length ? ids[ci % ids.length] : null)
       : (ids?.length ? ids[i % ids.length] : null);
     let debris, idx;
-    if (id != null && BLOCK_DEBRIS_UNLIT.has(id)) {
+    if (id != null && debrisIsUnlit(id)) {
       if (!unlit) unlit = takeBurst(debrisUnlitPool);
       debris = unlit; idx = ui++;
     } else {
@@ -768,17 +798,32 @@ export function spawnDebris(o) {
       ? (colors?.length ? colors[ci % colors.length] : null)
       : (colors?.length ? colors[i % colors.length] : null);
     if (tint) {
-      const j = () => (Math.random() - 0.5) * 0.08;
+      // One luminance delta for all three channels: cubes still vary in
+      // brightness but never in hue, so a grey moon wall stays grey instead
+      // of reading as a per-cube rainbow.
+      const j = (Math.random() - 0.5) * 0.06;
       debris.mesh.setColorAt(idx, c.setRGB(
-        Math.min(1, Math.max(0, tint[0] + j())),
-        Math.min(1, Math.max(0, tint[1] + j())),
-        Math.min(1, Math.max(0, tint[2] + j())),
+        Math.min(1, Math.max(0, tint[0] + j)),
+        Math.min(1, Math.max(0, tint[1] + j)),
+        Math.min(1, Math.max(0, tint[2] + j)),
       ));
     } else {
       const g = 0.25 + Math.random() * 0.3;
       debris.mesh.setColorAt(idx, c.setRGB(g + 0.25, g * 0.8, g * 0.6));
     }
   }
+  // A reused burst keeps the tail instances of a larger previous burst at
+  // their old matrices (and colors): park them off-world so no stale cube
+  // lingers beside the fresh cloud.
+  const hideTail = (debris, used) => {
+    if (!debris || used >= debris.n) return;
+    dummy.position.set(0, -9999, 0);
+    dummy.rotation.set(0, 0, 0);
+    dummy.updateMatrix();
+    for (let i = used; i < debris.n; i++) debris.mesh.setMatrixAt(i, dummy.matrix);
+  };
+  hideTail(lit, li);
+  hideTail(unlit, ui);
   for (const debris of [lit, unlit]) {
     if (!debris) continue;
     debris.mesh.instanceMatrix.needsUpdate = true;

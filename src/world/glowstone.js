@@ -51,6 +51,13 @@ export function isPadGhostVariant(v) {
 export function padGhostBaseVariant(v) {
   return v === PAD_GHOST_YELLOW ? 3 : 1;
 }
+// The debris tint of a stone's own color: its bright triple normalized to
+// 0..1, so a carved green/red/blue stone throws its own hue instead of the
+// yellow icon. Ghosts reuse their base variant's look.
+export function glowVariantColor(v) {
+  const spec = GLOW_VARIANTS[isPadGhostVariant(v) ? padGhostBaseVariant(v) : (v ?? 0)] ?? GLOW_VARIANTS[0];
+  return [spec.bright[0] / 255, spec.bright[1] / 255, spec.bright[2] / 255];
+}
 // Distance-driven opacity fade (three-free): full strength up close, gone by
 // fogFar so ghosts read as glowstones near the pad and vanish with distance.
 export const PAD_GHOST_FADE_NEAR = 24;

@@ -206,9 +206,9 @@ export const ROCKET_FX_EFFECTS = {
   // and a shock ring lying in the plane of the dominant contact normal, so
   // a wall hit throws its ring across the wall. The fire leads, the debris
   // follows through it, all at the true face positions (bbox–obstacle
-// intersections). Each layer carries a variant tag (`tag`); the selectable
-// `CARVE_IMPACT_VARIANTS` (fire+cubes+ring shipping, cubes-only spare)
-// pick which tags play.
+// intersections). Each layer carries a variant tag (`tag`); the
+// `CARVE_IMPACT_VARIANTS` registry picks which tags play (one shipped look,
+// new looks are registry entries).
   impact: {
     key: "impact",
     label: "Debris + shock",
@@ -391,14 +391,13 @@ export const ROCKET_FX_EFFECTS = {
   },
 };
 
-// The selectable carve impact variants: each names the layer
-// tags that play — untagged layers (none in `impact` today) always play.
-// `fireCubes` ships: voxel cubes plus the bow fire, nothing else.
+// The carve impact variants: each names the layer tags that play —
+// untagged layers (none in `impact` today) always play. One shipped look;
+// a new look is another registry entry.
 export const CARVE_IMPACT_VARIANTS = {
   fireCubesRing: { key: "fireCubesRing", label: "Fire + cubes + ring", tags: ["fire", "debris", "ring"] },
-  debrisOnly: { key: "debrisOnly", label: "Cubes only", tags: ["debris"] },
 };
-export const CARVE_IMPACT_VARIANT_ORDER = ["fireCubesRing", "debrisOnly"];
+export const CARVE_IMPACT_VARIANT_ORDER = ["fireCubesRing"];
 export const CARVE_IMPACT_VARIANT_DEFAULT = "fireCubesRing";
 
 // The factors of a curve at a normalized input t (0 .. 1): the count, size,
@@ -560,7 +559,7 @@ const FACE_DIRS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 
 // buckets, so the sides of the bored shaft each keep a share of the budget
 // instead of one side crowding the others out.
 export function exposedFaces(cells, isSolidAt, opts = {}) {
-  const { maxFaces = 24, maxCells = 2400, skipBelow = true, idOf = null } = opts;
+  const { maxFaces = 24, maxCells = 2400, skipBelow = true, idOf = null, colorOf = null } = opts;
   const buckets = [[], [], [], [], [], []];
   if (!cells || !cells.length) return [];
   const n = Math.min(cells.length, maxCells);
@@ -579,6 +578,9 @@ export function exposedFaces(cells, isSolidAt, opts = {}) {
         // The cleared cell's own block id, when the caller maps it — the
         // debris tints each face with its own wall.
         id: idOf ? (idOf(c[0], c[1], c[2]) ?? null) : null,
+        // Per-cell color override (glowstone's own variant): wins over the
+        // id lookup so a carved stone throws its true hue.
+        color: colorOf ? (colorOf(c[0], c[1], c[2]) ?? null) : null,
       });
     }
   }

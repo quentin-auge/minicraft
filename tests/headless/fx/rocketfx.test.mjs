@@ -18,7 +18,11 @@ import {
   FEEL_RAMP_MAX, FEEL_RAMP_REF, FEEL_PUNCH_MAX, FEEL_ATTACK, FEEL_RELEASE, FEEL_SHIFT_MUL, fovFeelOffset, stepFeel,
   CARVE_DEBRIS_HALF, CARVE_IMPACT_VARIANTS, CARVE_IMPACT_VARIANT_ORDER, CARVE_IMPACT_VARIANT_DEFAULT,
 } from "../../../src/fx/rocketfx.js";
-import { BLOCK_DEBRIS_COLORS, BLOCK_DEBRIS_UNLIT, srgbToLinear } from "../../../src/core/blocks.js";
+import {
+  BLOCK_DEBRIS_COLORS, BLOCK_DEBRIS_UNLIT, BODY_ROCK_IDS, srgbToLinear,
+  DEBRIS_TINT, debrisIsUnlit, debrisUsesRegistry,
+} from "../../../src/core/blocks.js";
+import { glowVariantColor } from "../../../src/world/glowstone.js";
 
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 
@@ -188,10 +192,9 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
       assert.ok(impact.layers.some((l) => l.tag === tag), `${key}: tag ${tag} names an impact layer`);
     }
   }
-  assert.deepEqual(CARVE_IMPACT_VARIANT_ORDER, ["fireCubesRing", "debrisOnly"], "the registry lists the full look and cubes alone");
+  assert.deepEqual(CARVE_IMPACT_VARIANT_ORDER, ["fireCubesRing"], "the registry lists the one shipped look");
   assert.equal(CARVE_IMPACT_VARIANT_DEFAULT, "fireCubesRing", "fire + cubes + ring ship");
   assert.deepEqual(CARVE_IMPACT_VARIANTS.fireCubesRing.tags, ["fire", "debris", "ring"], "the default plays fire, cubes and ring");
-  assert.deepEqual(CARVE_IMPACT_VARIANTS.debrisOnly.tags, ["debris"], "the spare variant plays cubes alone");
 }
 
 // --- the reactor cones -----------------------------------------------------
@@ -574,20 +577,21 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(rocketSrc.includes("carveBlockIds.push(id);"), "the destroyed ids ride alongside the faces");
   assert.ok(rocketSrc.includes("BLOCK_DEBRIS_COLORS[id]"), "the wall colors resolve through the registry");
   assert.ok(!rocketSrc.includes("carveFire"), "no bow-fire variable survives");
-  assert.ok(!rocketSrc.includes("DEBRIS_GAINS"), "no brightness cursor survives");
-  assert.ok(!rocketSrc.includes("cycleDebrisGain"), "no brightness stepper survives");
-  assert.ok(!rocketSrc.includes("debrisGain"), "no brightness gain survives");
+  assert.ok(rocketSrc.includes("function vividLinear("), "the tint lift raises saturation and brightness");
+  assert.ok(rocketSrc.includes("DEBRIS_TINT"), "the tint reads the debris tint rules at spawn");
+  assert.ok(rocketSrc.includes("debrisUsesRegistry(id)"), "registry-first families read the palette");
+  assert.ok(rocketSrc.includes("debrisIsUnlit(id)"), "the tint reads the unlit routing");
   assert.ok(!rocketSrc.includes("cycleDebrisBox"), "no box-size stepper survives");
   assert.ok(!rocketSrc.includes('playFx("carve"'), "no hull dust call survives");
   assert.ok(!rocketSrc.includes("CARVE_DUST_MIN_CELLS"), "no hull dust budget survives");
   assert.ok(!rocketSrc.includes("skyFactor"), "no exposure hack skews the match");
   assert.ok(rocketSrc.includes("srgbToLinear(c[0]) * m"), "tints convert once to linear working space");
-  assert.ok(rocketSrc.includes("BLOCK_DEBRIS_UNLIT.has(id) ? 0.9 : 1"), "self-lit families sit on their emissive floor");
+  assert.ok(rocketSrc.includes("debrisIsUnlit(id) ? 0.9 : 1"), "self-lit families sit on their emissive floor");
   assert.equal(srgbToLinear(0), 0, "black stays black");
   assert.equal(srgbToLinear(1), 1, "white stays white");
   assert.ok(srgbToLinear(0.5) > 0.2 && srgbToLinear(0.5) < 0.23, "mid gray decodes to linear");
   assert.ok(srgbToLinear(0.59) < 0.59 && srgbToLinear(0.59) > 0.2, "red wall texel reads darker in linear");
-  assert.ok(!rocketSrc.includes("vividColor"), "no saturation shifts the hues");
+  assert.ok(rocketSrc.includes("faceTints(faces)"), "the flush tints each face through the vivid pipeline");
   const impact = ROCKET_FX_EFFECTS.impact;
   const bow = impact.layers.find((l) => l.place === "bowFront");
   assert.ok(bow, "the impact leads with a fixed bow fire");
@@ -632,7 +636,7 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(impactSrc.includes("follow: true,"), "the debris burst pins to the vessel");
   assert.ok(rocketSrc.includes("shiftFollowDebris(origin.x - shiftPrev.x, origin.y - shiftPrev.y, origin.z - shiftPrev.z);"), "every flight tick carries the live debris");
   assert.ok(rocketSrc.includes("ids,"), "the flush passes the ids alongside the colors");
-  assert.ok(rocketSrc.includes("out.push(null);"), "unmapped ids stay parallel, gray fallback downstream");
+  assert.ok(rocketSrc.includes("if (id == null && !srgbOverride) return null;"), "unmapped ids stay parallel, gray fallback downstream");
   assert.ok(impactSrc.includes("layer.wallColors ? (ctx.colors ?? []).filter(Boolean) : null"), "wall-colors layers read the destroyed blocks");
   assert.ok(impactSrc.includes("bowFront(ctx, layer)"), "the bow fire leads the debris");
   const parts = readFileSync(fileURLToPath(new URL("../../../src/fx/particles.js", import.meta.url)), "utf8");
@@ -640,22 +644,25 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(parts.includes("baseVel = null,"), "every spawner accepts a base velocity");
   assert.ok(parts.includes("f.mesh.position.x += (f.vel?.[0] ?? 0) * dt;"), "the flash shell drifts too");
   assert.ok(parts.includes("colors[i % colors.length]"), "each debris cube reads its own wall color");
-  assert.ok(rocketSrc.includes("averageBlockColor(id) ?? BLOCK_DEBRIS_COLORS[id]"), "measured texels first, registry fallback");
+  assert.ok(rocketSrc.includes("debrisUsesRegistry(id) ? BLOCK_DEBRIS_COLORS[id] : (averageBlockColor(id) ?? BLOCK_DEBRIS_COLORS[id])"), "registry-first families read the palette, the rest the measured texels");
   const texSrc = readFileSync(fileURLToPath(new URL("../../../src/core/textures.js", import.meta.url)), "utf8");
   assert.ok(texSrc.includes("export function averageBlockColor(id)"), "the measured wall color is exported");
   assert.ok(texSrc.includes('typeof document === "undefined"'), "headless falls back to the registry");
   assert.ok(parts.includes("DEBRIS_POOL_SIZE = 6"), "the pool holds a six-tick scrape window");
-  const burstFn = parts.slice(parts.indexOf("function makeDebrisBurst("), parts.indexOf("export function spawnDebris(o)"));
+  const burstFn = parts.slice(parts.indexOf("function debrisMaterials("), parts.indexOf("export function spawnDebris(o)"));
   assert.ok(burstFn.includes("new THREE.MeshLambertMaterial({ color: 0xffffff })"), "the lit pool shades ordinary cubes");
   assert.ok(burstFn.includes("new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false })"), "the unlit pool matches the self-lit sources");
-  assert.ok(parts.includes("BLOCK_DEBRIS_UNLIT.has(id)"), "each cube routes by its source family");
+  assert.ok(burstFn.includes('"#include <normal_fragment_begin>"'), "the lift runs where the normal exists");
+  assert.ok(burstFn.includes("totalEmissiveRadiance += diffuseColor.rgb * uDebrisEmissive * max(0.0, -wn.y)"), "the emissive floor only lifts the downward faces");
+  assert.ok(burstFn.includes("customProgramCacheKey"), "the injected shader keeps its own cache key");
+  assert.ok(parts.includes("debrisIsUnlit(id)"), "each cube routes by its source family");
   assert.ok(parts.includes("debrisLitPool") && parts.includes("debrisUnlitPool"), "two debris pools, one material each");
   assert.ok(BLOCK_DEBRIS_UNLIT.has(19), "moon debris skips the shade");
   for (const id of [29, 31, 33, 35, 37, 39, 41]) assert.ok(BLOCK_DEBRIS_UNLIT.has(id), `planet rock ${id} skips the shade`);
   assert.ok(BLOCK_DEBRIS_UNLIT.has(20), "glowstone debris skips the shade");
   assert.ok(!BLOCK_DEBRIS_UNLIT.has(3), "stone debris keeps its shaded relief");
   assert.deepEqual(BLOCK_DEBRIS_COLORS[3], [0.55, 0.55, 0.55], "stone reads gray");
-  assert.deepEqual(BLOCK_DEBRIS_COLORS[10], [0.75, 0.22, 0.17], "tnt reads red");
+  assert.deepEqual(BLOCK_DEBRIS_COLORS[10], [0.82, 0.26, 0.20], "tnt reads a vivid red");
   for (const [id, rgb] of Object.entries(BLOCK_DEBRIS_COLORS)) {
     assert.ok(rgb.length === 3 && rgb.every((v) => v >= 0 && v <= 1), `color ${id} is a unit rgb triple`);
   }
@@ -675,6 +682,37 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(!keys.includes("isDebrisGainCycleCode"), "no brightness key survives");
   assert.ok(!keys.includes("isDebrisBoxCycleCode"), "no box-size key survives");
   assert.ok(!keys.includes("isImpactVariantCycleCode"), "no variant key survives");
+}
+
+// --- debris tint rules ------------------------------------------------------
+{
+  assert.equal(DEBRIS_TINT.normal.sat, 1.2, "the normal lift ships mild saturation");
+  assert.equal(DEBRIS_TINT.normal.gain, 1.12, "the normal lift ships mild gain");
+  assert.equal(DEBRIS_TINT.body.sat, 0.9, "the body lift stays calmer");
+  assert.equal(DEBRIS_TINT.body.gain, 1.05, "the body lift stays calmer");
+  assert.ok(DEBRIS_TINT.emissive > 0 && DEBRIS_TINT.emissive < 1, "the tint carries an emissive floor");
+  assert.equal(debrisUsesRegistry(10), true, "tnt reads the authored registry palette");
+  assert.equal(debrisUsesRegistry(19), true, "moon reads the authored registry palette");
+  assert.equal(debrisIsUnlit(10), false, "tnt stays lit");
+  assert.equal(debrisIsUnlit(19), true, "moon stays unlit");
+  assert.equal(debrisIsUnlit(20), true, "glowstone stays unlit");
+  assert.ok(BODY_ROCK_IDS.has(19) && BODY_ROCK_IDS.has(29), "body rocks are registry-first");
+
+  for (let v = 0; v < 7; v++) {
+    const c = glowVariantColor(v);
+    assert.ok(c.length === 3 && c.every((x) => x >= 0 && x <= 1), `glow variant ${v} is a unit rgb triple`);
+  }
+
+  const parts = readFileSync(fileURLToPath(new URL("../../../src/fx/particles.js", import.meta.url)), "utf8");
+  assert.ok(parts.includes("tint[0] + j") && parts.includes("tint[1] + j") && parts.includes("tint[2] + j"), "the jitter is one luminance delta for every channel");
+  assert.ok(parts.includes("debrisIsUnlit(id)"), "the pool routes through the unlit helper");
+  assert.ok(!parts.includes("debrisEmissive()"), "the emissive value comes from the static tint rules");
+
+  const keys = readFileSync(fileURLToPath(new URL("../../../src/player/keys.js", import.meta.url)), "utf8");
+  assert.ok(!keys.includes("isVividCycleCode") && !keys.includes("isDarkCycleCode") && !keys.includes("isBlastCode"), "no temporary tuner keys survive");
+
+  const mainSrc = readFileSync(fileURLToPath(new URL("../../../main.js", import.meta.url)), "utf8");
+  assert.ok(!mainSrc.includes("debrisTunerLabel") && !mainSrc.includes("isBlastCode"), "no tuner HUD or blast key survives");
 }
 
 console.log("rocketfx.test.mjs: ok");

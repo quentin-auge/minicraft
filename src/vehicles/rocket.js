@@ -14,7 +14,7 @@
 // overlapping farm mobs ride along and fade with the hull.
 import * as THREE from "three";
 import {
-  AIR, GLASS, GLOWSTONE, FLOWER, THRUSTER, BLOCK_INFO, BLOCK_DEBRIS_COLORS, BLOCK_DEBRIS_UNLIT, srgbToLinear, isLiquid, isSolidId, isTntLike,
+  AIR, GLASS, GLOWSTONE, FLOWER, THRUSTER, BLOCK_INFO, BLOCK_DEBRIS_COLORS, BODY_ROCK_IDS, DEBRIS_TINT, debrisUsesRegistry, debrisIsUnlit, srgbToLinear, isLiquid, isSolidId, isTntLike,
 } from "../core/blocks.js";
 import {
   dim, getBlock, setBlock, isSolid, isCellProtected, protectCell,
@@ -29,7 +29,7 @@ import {
 } from "../player/physics.js";
 import { isUp, isDown, isLeft, isRight, isSprint, isConfirm } from "../player/keys.js";
 import { FLY, flyOn } from "../player/fly.js";
-import { clearGlowstoneAt, noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt } from "../world/glowstone.js";
+import { clearGlowstoneAt, noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt, glowVariantColor } from "../world/glowstone.js";
 import { MOON_MIN_Y, MOON_SURFACE_Y, markMoonDirty } from "../world/moon.js";
 import { spaceSpeedMul, spaceFactorFromDist, landingDistBox, SPACE_BUFFER } from "../world/spacezone.js";
 import { clearFlowerAt, noteFlowerPlace, noteFlowerPlaceShared, flowerVariantAt, flowerAngleAt } from "../world/flowers.js";
@@ -870,9 +870,10 @@ function flushCarveFaces() {
   const colors = gainedColors(ids);
   carveBlockIds.length = 0;
   // Per-face tints: every face's cubes read its own cleared wall (parallel
-  // arrays), so the burst covers the whole surface in its true colors.
+  // arrays), so the burst covers the whole surface in its true colors. A
+  // glowstone's captured variant color wins over its id lookup.
   const faceIds = faces.map((f) => f.id ?? null);
-  const faceColors = gainedColors(faceIds);
+  const faceColors = faceTints(faces);
   // Volume-scaled burst: a fixed cube budget per face, so a fast tick reads
   // as dense as a slow one instead of thinning out with the carved volume.
   const debrisCount = Math.min(DEBRIS_CHUNK * 2, faces.length * DEBRIS_PER_FACE);
@@ -1135,8 +1136,9 @@ function snapshot(shipCells) {
           if (isCellProtected(x, y, z)) continue;
           if (keepFrames.has(key(x, y, z))) continue;
           if (isTntLike(id)) tntUp = true;
+          const glowSrgb = id === GLOWSTONE ? glowVariantColor(glowVariantAt(x, y, z)) : null;
           clearVesselCell(x, y, z, id);
-          upCleared.push([x, y, z]);
+          upCleared.push([x, y, z, id, glowSrgb]);
         }
     if (tntUp) clearTNTBox(ox + box.x0, oy + box.y1 + 1, oz + box.z0, ox + box.x1, oy + box.y1 + vesselH, oz + box.z1);
     for (const c of upCleared) cleared.push(c);
@@ -1758,8 +1760,10 @@ function carveBoxAt(o, b) {
         // world floor without breaking the slab that seals the void.
         if (floor != null && y === floor) continue;
         if (isTntLike(id)) tntHit = true;
+        // Read a stone's own color before the clear drops its variant map.
+        const glowSrgb = id === GLOWSTONE ? glowVariantColor(glowVariantAt(x, y, z)) : null;
         clearVesselCell(x, y, z, id);
-        cleared.push([x, y, z, id]);
+        cleared.push([x, y, z, id, glowSrgb]);
         carveBlockIds.push(id);
         if (--budget <= 0) { rvel.set(0, 0, 0); exhausted = true; break outer; }
       }
@@ -1786,6 +1790,35 @@ function carveAt(o, descending = false) {
 let carveFaces = [];
 let carveBlockIds = [];
 
+// Lift a linear tint's saturation and brightness: keep the hue, pull the
+// channels away from the luminance, then scale.
+function vividLinear(rgb, sat, gain) {
+  const lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  return [
+    Math.min(1, Math.max(0, (lum + (rgb[0] - lum) * sat) * gain)),
+    Math.min(1, Math.max(0, (lum + (rgb[1] - lum) * sat) * gain)),
+    Math.min(1, Math.max(0, (lum + (rgb[2] - lum) * sat) * gain)),
+  ];
+}
+
+// One wall color in linear working space. Body rocks and the registry-first
+// dark families read their authored palette (a controlled moon white-grey,
+// a planet's own muted hue, a vivid TNT/portal); everything else reads the
+// measured texel first with the registry as fallback. A per-face override
+// (a glowstone's own variant) wins outright and skips the tint lift — its
+// authored bright triple is already saturated.
+function tintFor(id, srgbOverride = null) {
+  if (id == null && !srgbOverride) return null;
+  const c = srgbOverride ?? (debrisUsesRegistry(id) ? BLOCK_DEBRIS_COLORS[id] : (averageBlockColor(id) ?? BLOCK_DEBRIS_COLORS[id]));
+  if (!c) return null;
+  // Self-lit families sit on their emissive floor (0.9, like their materials).
+  const m = debrisIsUnlit(id) ? 0.9 : 1;
+  const rgb = [srgbToLinear(c[0]) * m, srgbToLinear(c[1]) * m, srgbToLinear(c[2]) * m];
+  if (srgbOverride || id === GLOWSTONE) return rgb;
+  const rule = BODY_ROCK_IDS.has(id) ? DEBRIS_TINT.body : DEBRIS_TINT.normal;
+  return vividLinear(rgb, rule.sat, rule.gain);
+}
+
 // The destroyed wall's ids as wall colors, capped to the debris pool
 // depth. The array stays parallel to the ids (unmapped stay null, gray
 // fallback downstream) so the engine can route each cube to the pool that
@@ -1793,22 +1826,18 @@ let carveBlockIds = [];
 function gainedColors(ids) {
   const out = [];
   for (const id of ids) {
-    // Measured average texel first, hand-tuned registry as fallback: both
-    // authored in sRGB, converted once to the linear working space so the
-    // debris matches the sampled wall instead of reading ~2x too bright.
-    const c = averageBlockColor(id) ?? BLOCK_DEBRIS_COLORS[id];
-    if (!c) {
-      out.push(null);
-      continue;
-    }
-    // Self-lit families sit on their emissive floor (0.9, like their
-    // materials) instead of the full measured mean.
-    const m = BLOCK_DEBRIS_UNLIT.has(id) ? 0.9 : 1;
-    out.push([
-      Math.min(1, srgbToLinear(c[0]) * m),
-      Math.min(1, srgbToLinear(c[1]) * m),
-      Math.min(1, srgbToLinear(c[2]) * m),
-    ]);
+    out.push(tintFor(id));
+    if (out.length >= 384) break;
+  }
+  return out;
+}
+
+// Per-face tints for the debris: a face's own color override (glowstone
+// variant) wins, else its own destroyed wall id. Parallel to the faces.
+function faceTints(faces) {
+  const out = [];
+  for (const f of faces) {
+    out.push(tintFor(f.id, f.color ?? null));
     if (out.length >= 384) break;
   }
   return out;
@@ -1820,12 +1849,18 @@ function gainedColors(ids) {
 // tints every face with its own wall.
 function collectCarveFaces(cells) {
   const byCell = new Map();
+  const byColor = new Map();
   for (const c of cells) {
-    if (c.length > 3) byCell.set(c[0] + "," + c[1] + "," + c[2], c[3]);
+    if (c.length > 3) {
+      const k = c[0] + "," + c[1] + "," + c[2];
+      byCell.set(k, c[3]);
+      if (c[4]) byColor.set(k, c[4]);
+    }
   }
   const faces = exposedFaces(cells, isSolid, {
     maxFaces: CARVE_FACE_BUDGET,
     idOf: (x, y, z) => byCell.get(x + "," + y + "," + z) ?? null,
+    colorOf: (x, y, z) => byColor.get(x + "," + y + "," + z) ?? null,
   });
   for (const f of faces) {
     if (carveFaces.length >= CARVE_FACE_FRAME_CAP) {

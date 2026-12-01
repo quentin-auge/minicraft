@@ -108,17 +108,17 @@ export const BLOCK_DEBRIS_COLORS = {
   [LEAVES]: [0.18, 0.49, 0.20],
   [PLANKS]: [0.73, 0.54, 0.31],
   [GLASS]: [0.80, 0.90, 0.95],
-  [TNT]: [0.75, 0.22, 0.17],
-  [MEGA_TNT]: [0.12, 0.25, 0.68],
-  [ULTRA_TNT]: [0.06, 0.06, 0.08],
+  [TNT]: [0.82, 0.26, 0.20],
+  [MEGA_TNT]: [0.18, 0.40, 0.85],
+  [ULTRA_TNT]: [0.14, 0.14, 0.20],
   [FLOWER]: [1.0, 0.82, 0.25],
-  [PORTAL]: [0.23, 0.05, 0.42],
+  [PORTAL]: [0.42, 0.12, 0.72],
   [ENDSTONE]: [0.90, 0.91, 0.93],
   [CLOUD]: [1.0, 1.0, 1.0],
   [OBSIDIAN]: [0.06, 0.09, 0.16],
   [NETHERRACK]: [0.45, 0.20, 0.15],
   [SOULSAND]: [0.35, 0.25, 0.18],
-  [MOON]: [0.60, 0.60, 0.63],
+  [MOON]: [0.64, 0.65, 0.67],
   [GLOWSTONE]: [1.0, 0.85, 0.40],
   [HULL]: [0.90, 0.90, 0.92],
   [HULL_ACCENT]: [0.87, 0.42, 0.14],
@@ -135,10 +135,40 @@ export const BLOCK_DEBRIS_COLORS = {
 
 // Debris shading family: these ids render self-lit at the source (moon and
 // planet rocks read Lambert + emissive 0.9, glowstone reads unlit), so their
-// debris cubes must skip the Lambert shade and read unlit too — otherwise
-// they fall dark where the wall stays readable. Every other carveable id
-// shares the plain Lambert path.
+// debris cubes skip the Lambert shade and read unlit too, with no fog fade
+// like their sources. Every other carveable id takes the lit Lambert path
+// (shaded + emissive floor + fog).
 export const BLOCK_DEBRIS_UNLIT = new Set([MOON, ...PLANET_ROCKS, GLOWSTONE]);
+
+// Body rocks read a single controlled palette color instead of the measured
+// texture average: a carved moon wall throws clean white-grey cubes, and a
+// planet wall its own palette hue, never a per-face mosaic.
+export const BODY_ROCK_IDS = new Set([MOON, ...PLANET_ROCKS]);
+
+// The debris tint rules: lift a wall color's saturation and brightness in
+// linear space, with a calmer pair for the body rocks so a planet reads as one
+// muted color, not a loud one. `emissive` is the per-instance shadow floor (a
+// fraction of the tint added as emissive) that keeps the lit cubes readable
+// from below without going flat/unlit. Extending to a new block needs only a
+// `BLOCK_DEBRIS_COLORS` entry plus optional family membership below.
+export const DEBRIS_TINT = {
+  normal: { sat: 1.2, gain: 1.12 },
+  body: { sat: 0.9, gain: 1.05 },
+  emissive: 0.30,
+};
+
+// Dark families (TNT likes + portal) read their authored registry color, never
+// the measured texel, always through the lit pool (Lambert + emissive floor +
+// fog). Other measured blocks keep reading their texture average.
+export function debrisDarkFamily(id) {
+  return isTntLike(id) || id === PORTAL;
+}
+export function debrisUsesRegistry(id) {
+  return BODY_ROCK_IDS.has(id) || debrisDarkFamily(id);
+}
+export function debrisIsUnlit(id) {
+  return BLOCK_DEBRIS_UNLIT.has(id);
+}
 
 export function isLiquid(id) {
   return id === WATER || id === LAVA || id === MOON_WATER || PLANET_WATERS.includes(id);
