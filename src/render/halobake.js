@@ -19,6 +19,24 @@ import { key, keyXYZ } from "../core/store.js";
 
 export const HALO_SOURCES = [];
 
+// Cells whose halo source presence changed (a source added or removed).
+// Only then does the baked tint of the neighbouring chunks change with it;
+// every other edit changes its own chunk's geometry alone. The mesher
+// reads the flag when it maps an edited cell to chunks, so the halo
+// fan-out (up to four chunks per cell) is paid only where a tint really
+// moved.
+const changedSources = new Set();
+export function noteHaloSourceChanged(x, y, z) {
+  changedSources.add(key(x, y, z));
+}
+// Consume-on-read: the flag arms the next chunk mapping for that cell.
+export function takeHaloSourceChanged(x, y, z) {
+  const k = key(x, y, z);
+  if (!changedSources.has(k)) return false;
+  changedSources.delete(k);
+  return true;
+}
+
 // Suspended spec keys: the bake skips them until cleared. Still-hold bridge
 // strokes suspend the glowstone halo so dense placements rebuild cheap
 // geometry-only chunks; the caller re-queues the touched range on release and

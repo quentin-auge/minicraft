@@ -13,7 +13,8 @@ import { igniteTNT, isLitTNT, detonateNow, noteTntPlaced, kindOfBlock, trackMega
 import { planetBodyAtPlaced, activeBodySeed, rayBodyHit, bodyReady, bodySurfaceCell, noteBodyInteract } from "../world/planets.js";
 import { refreshBlocks, isChunkBuilt, queueCelestialChunks } from "../render/mesher.js";
 import { noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt } from "../world/glowstone.js";
-import { noteFlowerPlace } from "../world/flowers.js";
+import { noteFlowerPlace, flowerPetalColors } from "../world/flowers.js";
+import { recordBreak } from "../fx/debris.js";
 import { armReaction } from "../world/reactions.js";
 import { clearCellState } from "../world/clearcell.js";
 import { dressNoteBreak } from "../world/dress.js";
@@ -247,7 +248,14 @@ export function breakBlockAt(x, y, z, opts) {
   // A broken pine cell trims its garlands (overlay-only: the dress pass
   // rebuilds from the dirty flag, no remesh needed here).
   dressNoteBreak(dim, x, y, z, bid);
+  // A bloom carries its petal hues — read before the clear below drops the
+  // variant, so the debris throws the flower's own colors.
+  const flowerColors = bid === FLOWER ? flowerPetalColors(x, y, z) : null;
   clearCellState(x, y, z, bid);
+  // The break really happened: journal the cell (with the bloom's hues when
+  // it had any) for the frame's single debris flush. TNT detonate/ignite
+  // paths return above — the blast records its own cells, unlit fuses none.
+  recordBreak(x, y, z, bid, { colors: flowerColors });
   setBlock(x, y, z, AIR);
   if (y >= MOON_MIN_Y) markMoonDirty();
   // Breaking a body cell counts as interacting with it (same LOD keep rule
@@ -407,13 +415,47 @@ export function flushChainBatch(cells) {
 
 // Stroke release: the single liquid purge over the whole stroke union.
 // Floating water painted mid-stroke stays until now, then returns to air
-// at once; anchored strokes purge nothing. Returns the purged cells so the
-// caller can refresh and notify them like a discrete edit would (the caller
-// owns the portal notify, so purge stays quiet).
+// at once; anchored strokes purge nothing. Small unions purge
+// synchronously and return the purged cells; huge unions (long holds)
+// slice across frames instead of spiking one release frame — the caller
+// drains them with pumpStrokePurge and handles the completed drain like a
+// sync purge. Returns the purged cells so the caller can refresh and
+// notify them like a discrete edit would (the caller owns the portal
+// notify, so purge stays quiet).
+const STROKE_PURGE_SLICE = 4096;
+let pendingPurgeUnion = null;
+let pendingPurgeDone = [];
+let pendingPurgeDim = null;
+export function strokePurgePending() {
+  return pendingPurgeUnion !== null;
+}
 export function endChainStroke() {
   const union = takeStrokeUnion(strokeUnion);
   if (!union.length) return [];
-  return purgeFloatingLiquidsAround(union, true);
+  if (union.length <= STROKE_PURGE_SLICE) return purgeFloatingLiquidsAround(union, true);
+  pendingPurgeUnion = union;
+  pendingPurgeDone = [];
+  pendingPurgeDim = dim;
+  return [];
+}
+export function pumpStrokePurge() {
+  if (!pendingPurgeUnion) return null;
+  if (dim !== pendingPurgeDim) {
+    // Left the dimension mid-drain (regenerate dims rebuild anyway):
+    // drop instead of purging foreign coordinates.
+    pendingPurgeUnion = null;
+    pendingPurgeDone = [];
+    return null;
+  }
+  // One slice per frame; the flood reads past the slice, so chunked
+  // purges converge to the same void as the single pass.
+  const purged = purgeFloatingLiquidsAround(pendingPurgeUnion.splice(0, STROKE_PURGE_SLICE), true);
+  for (const c of purged) pendingPurgeDone.push(c);
+  if (pendingPurgeUnion.length) return null;
+  const done = pendingPurgeDone;
+  pendingPurgeUnion = null;
+  pendingPurgeDone = [];
+  return done;
 }
 
 // World reset mid-hold: the voxels are rebuilt anyway, so the pending

@@ -21,11 +21,12 @@ import {
 } from "./src/player/physics.js";
 import * as player from "./src/player/physics.js";
 import { flyOn, setFly, setFlyMul, updateFly } from "./src/player/fly.js";
-import { updateTarget, breakTarget, placeAtSelection, breakBlockAt, pickBlock, pickCelestialBody, tryPlace, currentBlock, flushChainBatch, purgeFloatingLiquidsAround, takeLiquidCells, endChainStroke, clearChainStroke } from "./src/player/edit.js";
+import { updateTarget, breakTarget, placeAtSelection, breakBlockAt, pickBlock, pickCelestialBody, tryPlace, currentBlock, flushChainBatch, purgeFloatingLiquidsAround, takeLiquidCells, endChainStroke, strokePurgePending, pumpStrokePurge, clearChainStroke } from "./src/player/edit.js";
 import { fireHookTarget, fireSkyHook, grapplePick, mobGrabTarget, mobReleaseTarget, cancelHook, severHook, updateHook, hookActive, hookFillActive, hookHeldSwim, hookAnchor, tickHookFx, setMobAlpha, setMobAlphaFaded, HELD_ALPHA } from "./src/player/hook.js";
 import { initRope } from "./src/player/rope.js";
 import { tickTNT, initTNTFx, resetTNTMemory, clearRegularTntDim, clearTntCell, onExplode, onMegaPool, onCrater, onLiquidPurge, shakeSpecFor, bandActive, drainBlastRemesh, queueBlastRefresh, megaImminent, megaCarveActive, megaFxActive, MEGA_BLAST_T, MEGA_BLAST_TIME_SCALE, ultraFxSpec, useBodyTnt } from "./src/fx/tnt.js";
-import { initFx, tickFx, tickDenseFx, denseFxActive, prewarmDenseFx, prewarmBursts, spawnDense, flushDense, noteDenseSpawn } from "./src/fx/particles.js";
+import { initFx, tickFx, tickDenseFx, denseFxActive, prewarmDenseFx, prewarmBursts, spawnDense, flushDense, noteDenseSpawn, emitDebris } from "./src/fx/particles.js";
+import { resetDebrisFrame, drainBreaks, clearBreaks } from "./src/fx/debris.js";
 import { initPrecip, tickSnow } from "./src/fx/precip.js";
 import { MOON_MIN_Y, MOON_SURFACE_Y, MOON_R, generateMoon, generateMoonUnderRows, restoreBodyLakeWells, joinMoonLakeWater, markMoonBuilt, moonReady, moonChunkCenters, generateBody, generateBodySurface, generateBodySurfaceRows, generateBodyUnderRows, joinBodyLakeWaterStart, joinBodyLakeWaterSlice, bodyChunkCenters, bodyChunkKeys, findMoonSpawn, takeBodyFill, purgeUnsupportedKeeps, skyConverged } from "./src/world/moon.js";
 import {
@@ -44,7 +45,7 @@ import { registerDress, tickDress, takeDressDirtySoils, clearDressDim, resetDres
 import { initDress, rebuildDressMeshes, tickDressStars, clearDressMeshes, prewarmDress, clearDressPrewarm } from "./src/render/dress.js";
 import { initReactionFx, tickReactionFx, clearReactionFx, prewarmReactionMaterials, clearReactionPrewarm } from "./src/render/reactions.js";
 import { initPoolLights, tickPoolLights, resetPoolLightMemory, notePoolEdit } from "./src/render/poollights.js";
-import { initRenderer, rebuildAll, maybeStream, streamChunks, drainChunkQueue, drainCelestial, isChunkMeshed, beginDispose, disposeSome, refreshBlocks, queueRefreshBlocks, queuePineRefresh, pineGrowthPace, queueRefreshKeys, queueCelestialChunks, refreshBuiltQueueCelestial, queueBuiltRefresh, takeSuspendedBuilt, setRegionFade, setRegionLiquidFog, setSkyFree, nearestMissingDist, tickChunkFades, pinChunks, isChunkBuilt, chunkVersion, UNLOAD_MARGIN, FADE_CHUNKS, FADE_CHUNKS_FAST, celestialPendingSize, hasPendingChunks, CELESTIAL_DRAIN_MAX } from "./src/render/mesher.js";
+import { initRenderer, rebuildAll, maybeStream, streamChunks, drainChunkQueue, drainCelestial, isChunkMeshed, beginDispose, disposeSome, refreshBlocks, queueRefreshBlocks, queuePineRefresh, pineGrowthPace, queueRefreshKeys, queueCelestialChunks, refreshBuiltQueueCelestial, queueBuiltRefresh, takeSuspendedBuilt, setRegionFade, setRegionLiquidFog, setSkyFree, nearestMissingDist, tickChunkFades, pinChunks, isChunkBuilt, chunkVersion, UNLOAD_MARGIN, FADE_CHUNKS, FADE_CHUNKS_FAST, celestialPendingSize, hasPendingChunks, CELESTIAL_DRAIN_MAX, setChainRemeshBoost } from "./src/render/mesher.js";
 import { setHaloSuspended } from "./src/render/halobake.js";
 import { initChainProxy, proxyNote, proxyCull, proxyClear } from "./src/render/chainproxy.js";
 import { applyRegions } from "./src/render/regions.js";
@@ -53,7 +54,7 @@ import { initMenu, enterGame, started, isLocked } from "./src/ui/menu.js";
 import { initHelp, openHelp } from "./src/ui/help.js";
 import { toggleDebug, tickDebug } from "./src/ui/debug.js";
 import { FEEL_SHIFT_MUL, FEEL_ATTACK, FEEL_RELEASE, fovFeelOffset, stepFeel } from "./src/fx/rocketfx.js";
-import { setLiquidFogOverride } from "./src/core/textures.js";
+import { setLiquidFogOverride, averageBlockColor } from "./src/core/textures.js";
 import { tickWaterFog, eyeMediumId } from "./src/render/waterfog.js";
 import { tickSky } from "./src/render/sky.js";
 import { initAmbient, tickAmbient, exitAmbient } from "./src/fx/ambient.js";
@@ -212,6 +213,7 @@ initTargetDebug(scene);
 // Soak debug overlay (?color=1: green mobs + green soak paths).
 initSoakDebug(scene);
 const _hookDir = new THREE.Vector3();
+const _debrisAxis = new THREE.Vector3();
 const _spawnDir = new THREE.Vector3();
 // Cheat B press tracking: tap (<250 ms) spawns the next selected kind, a
 // 250–299 ms hold does nothing, holding >=300 ms opens the spawn menu.
@@ -464,6 +466,20 @@ let lastLavaEyeFog = null;
 // V (cheat only) cycles the world simulation speed. Player, camera, chain
 // editing, and loader/visual transitions stay on real dt (world ticks use sdt).
 const GAME_SPEEDS = [1, 2, 4, 8, 16];
+// Chain release past this many touched cells skips the synchronous rebuild:
+// one budgeted drain heals the stroke over frames instead of freezing one.
+const CHAIN_RELEASE_SYNC_MAX = 64;
+// Discrete edits rebuild through the budgeted drain, not inline: a sync
+// chunk rebuild per click is the tap hitch (column walk + allocs +
+// uploads). Unbuilt chunks keep the sync path so long-range edits past the
+// stream window still materialize through the build queue.
+function refreshEdit(changed, liquidCells) {
+  if (changed.length && changed.every(([x, y, z]) => isChunkBuilt(chunkOf(x) + "_" + chunkOf(z)))) {
+    queueRefreshBlocks(changed, liquidCells);
+  } else {
+    refreshBlocks(changed, liquidCells);
+  }
+}
 let gameSpeed = 1;
 // Boot dimension: the overworld by default; ?startdim=<dimension key> builds
 // that registered dimension directly. Unknown values fall back to overworld.
@@ -1295,10 +1311,10 @@ document.addEventListener("mousedown", (e) => {
       // Liquid pours queue their remesh: the reaction visuals (sinking
       // trigger cube + drips) already answer the pour on this frame, and
       // the settled tint follows one frame later — invisible, while a sync
-      // dense-chunk rebuild on the pour frame is a visible hitch. Solid
-      // placements keep the sync path (the block must be there at once).
+      // dense-chunk rebuild on the pour frame is a visible hitch. Other
+      // edits ride the budgeted drain when built, sync otherwise.
       if (isLiquid(id)) queueRefreshBlocks(changed);
-      else refreshBlocks(changed);
+      else refreshEdit(changed);
       notifyEndermanVoxelChange(changed, camera, dim);
       if (face && base) chainNotePressPlace(chain, base[0] + face[0], base[1] + face[1], base[2] + face[2]);
       else for (const c of changed) chainAnchorPush(chain, c[0], c[1], c[2]);
@@ -1310,7 +1326,7 @@ document.addEventListener("mousedown", (e) => {
     if (bt && !bt.body) {
       const changed = breakBlockAt(bt.x, bt.y, bt.z, { eyeY: camera.position.y });
       if (changed.length) {
-        refreshBlocks(changed);
+        refreshEdit(changed);
         notifyEndermanVoxelChange(changed, camera, dim);
       }
       chainAnchorPush(chain, bt.x, bt.y, bt.z);
@@ -1319,12 +1335,12 @@ document.addEventListener("mousedown", (e) => {
       // detonate); with none on board, mine the aimed cell like local.
       const r = useBodyTnt(bt.body, getSeed(), bt.x, bt.y, bt.z);
       if (r && r.action === "detonated") {
-        if (r.touched.length) refreshBlocks(r.touched);
+        if (r.touched.length) refreshEdit(r.touched);
         notePortalEdits(r.touched);
       } else if (!r) {
         const changed = breakBlockAt(bt.x, bt.y, bt.z, { eyeY: camera.position.y });
         if (changed.length) {
-          refreshBlocks(changed);
+          refreshEdit(changed);
           notifyEndermanVoxelChange(changed, camera, dim);
         } else toast("No TNT on this body");
       }
@@ -1554,6 +1570,28 @@ let last = performance.now();
 // time-based visual (precip sway phase), so pausing freezes the frame.
 let simTime = 0;
 
+// One debris flush per sim frame: drain every cause's journal and emit each
+// lot with its own shaping — hand breaks throw back along the aim axis, pine
+// overwrites puff upward, carve faces ride the vessel at true face centers
+// with the measured texel colors, blasts spread uniformly.
+function flushBreaks() {
+  const lots = drainBreaks();
+  if (!lots) return;
+  for (const lot of lots) {
+    const o = { cause: lot.cause, total: lot.total };
+    if (lot.cause === "break") {
+      camera.getWorldDirection(_debrisAxis);
+      o.axis = [_debrisAxis.x, _debrisAxis.y, _debrisAxis.z];
+    } else if (lot.cause === "pine") {
+      o.bias = [0, 6, 0];
+    } else if (lot.cause === "carve") {
+      o.follow = true;
+      o.measure = averageBlockColor;
+    }
+    emitDebris(lot.cells, o);
+  }
+}
+
 function loop(now) {
   requestAnimationFrame(loop);
   const dt = Math.min(0.05, (now - last) / 1000);
@@ -1643,6 +1681,7 @@ function loop(now) {
   tickDebug(dt, pos.x, pos.y, pos.z, " | v = " + Math.round(rocketFlying() ? rocketSpeed() : vel.length()));
   if (simActive) {
     simTime += sdt;
+    resetDebrisFrame();
     tickFx(sdt);
     tickDenseFx(sdt);
     tickReactionFx(simTime);
@@ -2019,22 +2058,41 @@ function loop(now) {
         // budgeted drain drops unknown keys, so the same cells ride the
         // prune-exempt celestial queue to a guaranteed mesh.
         if (dimHasMoon(dim)) queueCelestialChunks(touched);
+      } else if (touched.length > CHAIN_RELEASE_SYNC_MAX) {
+        queueRefreshBlocks(touched, liquidCells);
       } else refreshBlocks(touched, liquidCells);
       // Optimistic overlay: drawn this frame in the blocks' own materials,
       // culled as each chunk's real mesh rebuilds (see chainproxy.js).
       proxyNote(touched, simTime);
     }
     // Stroke release (paint and dig alike): the single deferred liquid
-    // purge over the whole stroke union. Purged cells join the bridge tint
-    // union on a bridge release, else rebuild synchronously like a discrete
-    // edit; End notifies match the touched path above.
+    // purge over the whole stroke union — sliced across frames when the
+    // union is huge, so a long hold never pays one release spike. Purged
+    // cells track portal frames only (fills heal from the dirty flag via
+    // the periodic scanner, like band wipes) and join the bridge tint
+    // union on a bridge release, else rebuild through the budgeted drain
+    // past the sync threshold (see CHAIN_RELEASE_SYNC_MAX); End notifies
+    // match the touched path above.
     if (wasChainHeld && !chainHoldActive(chain)) {
       const purged = endChainStroke();
       if (purged.length) {
-        if (purged.length) notifyEndermanVoxelChange(purged, camera, dim);
-        notePortalEdits(purged);
+        notifyEndermanVoxelChange(purged, camera, dim);
+        notePortalFramesOnly(purged);
         if (wasBridgeHeld && !bridge) for (const c of purged) bridgeTouchedUnion.push(c);
+        else if (purged.length > CHAIN_RELEASE_SYNC_MAX) queueRefreshBlocks(purged);
         else refreshBlocks(purged);
+      }
+    }
+    // Sliced release purge (huge unions only): one slice per frame, and
+    // the completed drain flows through the same notify/refresh path.
+    if (strokePurgePending()) {
+      const done = pumpStrokePurge();
+      if (done && done.length) {
+        notifyEndermanVoxelChange(done, camera, dim);
+        notePortalFramesOnly(done);
+        if (chainBridgeActive(chain)) for (const c of done) bridgeTouchedUnion.push(c);
+        else if (done.length > CHAIN_RELEASE_SYNC_MAX) queueRefreshBlocks(done);
+        else refreshBlocks(done);
       }
     }
     wasChainHeld = chainHoldActive(chain);
@@ -2050,8 +2108,10 @@ function loop(now) {
       notePoolEdit();
     }
     wasBridgeHeld = bridge;
+    flushBreaks();
   } else {
     highlight.visible = false;
+    clearBreaks();
   }
   // Late camera refresh: the sim above moved the player (rocket pin, hook
   // pull, walk), so the eye re-syncs here — a fast hull no longer outruns
@@ -2084,6 +2144,9 @@ function loop(now) {
   // meshed.
   const leadM = streamLead();
   const fadeM = vel.length() > 60 ? FADE_CHUNKS_FAST : FADE_CHUNKS;
+  // A live chain stroke outruns the base 2 ms remesh drain: boost it while
+  // held so hundreds of cells per tick converge instead of freezing.
+  setChainRemeshBoost(chainHoldActive(chain));
   if (!travelActive) maybeStream(pos.x, pos.z, camera.position.y, scene.fog.near, scene.fog.far, leadM.x, leadM.z, fadeM);
   if (worldReady && !travelActive && dimHasMoon(dim)) {
     tickLod(scene, pos.x, pos.y, pos.z, getSeed(), dt, leadM.x, leadM.y, leadM.z);

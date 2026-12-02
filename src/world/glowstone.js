@@ -11,7 +11,7 @@
 import { GLOWSTONE } from "../core/blocks.js";
 import { key, keyXYZ, dim } from "../core/store.js";
 import { hash2 } from "../core/noise.js";
-import { registerHaloSource } from "../render/halobake.js";
+import { registerHaloSource, noteHaloSourceChanged } from "../render/halobake.js";
 
 export const CLUSTER_DIST = 10;
 // Hotbar icon / fallback texture variant (yellow, like master).
@@ -114,6 +114,9 @@ export function glowVariantAt(x, y, z) {
 export function noteGlowstonePlace(x, y, z) {
   const v = glowVariantNear(x, y, z);
   const k = key(x, y, z);
+  // A stone that joins the source set tints its neighbours: the chunks
+  // around it rebuild with the new bake.
+  if (!glowstoneSets[dim].has(k)) noteHaloSourceChanged(x, y, z);
   glowstoneSets[dim].add(k);
   glowVariants[dim].set(k, v);
 }
@@ -123,12 +126,16 @@ export function noteGlowstonePlace(x, y, z) {
 // Same maps, same lights — only the variant lookup is skipped.
 export function noteGlowstonePlaceShared(x, y, z, v) {
   const k = key(x, y, z);
+  if (!glowstoneSets[dim].has(k)) noteHaloSourceChanged(x, y, z);
   glowstoneSets[dim].add(k);
   glowVariants[dim].set(k, v);
 }
 
 export function clearGlowstoneAt(x, y, z) {
   const k = key(x, y, z);
+  // A stone leaving the source set un-tints its neighbours: the chunks
+  // around it rebuild with the new bake.
+  if (glowstoneSets[dim].has(k)) noteHaloSourceChanged(x, y, z);
   glowstoneSets[dim].delete(k);
   glowVariants[dim].delete(k);
 }

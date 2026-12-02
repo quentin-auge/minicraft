@@ -19,9 +19,11 @@
 //     foliage overwrites whatever stands there (own trunk cells excepted).
 // Per-dimension state (growths, reservations, plantings) pauses with the
 // dimension like runs/pending and survives retain-dimension portal trips.
-import { AIR, DIRT, LOG, LEAVES } from "../core/blocks.js";
+import { AIR, DIRT, LOG, LEAVES, FLOWER } from "../core/blocks.js";
 import { DIMENSION_KEYS, dim, getBlock, setBlock, key, isCellProtected, beginBulkWrite, endBulkWrite } from "../core/store.js";
 import { clearCellState } from "./clearcell.js";
+import { flowerPetalColors } from "./flowers.js";
+import { recordBreak } from "../fx/debris.js";
 import { snowZoneBodyAt } from "./planets.js";
 
 // Trunk cells per second; each foliage phase lasts this long.
@@ -346,11 +348,17 @@ export function pineRefit(dimName, x, y, z, dims) {
 // One pine write (stump, trunk, foliage): protected cells persist — the
 // growth skips them and continues above. Anything else is overwritten with
 // the replaced block's associated state cleared (glow, flower, soak, TNT
-// via the wired hook). Returns true when the voxel was written.
+// via the wired hook). Overwriting a non-air cell records it for the frame's
+// debris flush (a crown crushing a placement reads as a break).
+// Returns true when the voxel was written.
 function writePineCell(dimName, x, y, z, id) {
   if (isCellProtected(x, y, z, dimName)) return false;
   const old = getBlock(x, y, z);
+  // A crushed bloom carries its petal hues — read before the clear below
+  // drops the variant, like every other break path.
+  const bloomHues = old === FLOWER ? flowerPetalColors(x, y, z) : null;
   if (old !== id) clearCellState(x, y, z, old);
+  if (old !== AIR && old !== id) recordBreak(x, y, z, old, { colors: bloomHues, cause: "pine" });
   setBlock(x, y, z, id);
   return true;
 }

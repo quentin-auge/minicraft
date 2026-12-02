@@ -14,13 +14,13 @@
 // overlapping farm mobs ride along and fade with the hull.
 import * as THREE from "three";
 import {
-  AIR, GLASS, GLOWSTONE, FLOWER, THRUSTER, BLOCK_INFO, BLOCK_DEBRIS_COLORS, BODY_ROCK_IDS, DEBRIS_TINT, debrisUsesRegistry, debrisIsUnlit, srgbToLinear, isLiquid, isSolidId, isTntLike,
+  AIR, GLASS, GLOWSTONE, FLOWER, THRUSTER, BLOCK_INFO, isLiquid, isSolidId, isTntLike,
 } from "../core/blocks.js";
 import {
   dim, getBlock, setBlock, isSolid, isCellProtected, protectCell,
   unprotectCell, WORLD_RADIUS, key,
 } from "../core/store.js";
-import { materialsFor, averageBlockColor } from "../core/textures.js";
+import { materialsFor } from "../core/textures.js";
 import { ROCKET_SPEC, rocketSite, rideBoardable, pickUnderFeet, takeoffAllowed, resetVessels, listVessels, vesselWorldBox, refreshAllVessels, stealCellsFromVessels, sweptBoxCells, flightCarveBox, shipBounds, registerVessel, updateVessel, removeVessel, resetPads, listPads, takeoffBox } from "../world/rocketpad.js";
 import { registerVehicleType } from "./registry.js";
 import { footprintTouches, stopBelow, gapBelowFootprint, bodyOverlapCells } from "./rocketbox.js";
@@ -32,7 +32,7 @@ import { FLY, flyOn } from "../player/fly.js";
 import { clearGlowstoneAt, noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt, glowVariantColor } from "../world/glowstone.js";
 import { MOON_MIN_Y, MOON_SURFACE_Y, markMoonDirty } from "../world/moon.js";
 import { spaceSpeedMul, spaceFactorFromDist, landingDistBox, SPACE_BUFFER } from "../world/spacezone.js";
-import { clearFlowerAt, noteFlowerPlace, noteFlowerPlaceShared, flowerVariantAt, flowerAngleAt } from "../world/flowers.js";
+import { clearFlowerAt, noteFlowerPlace, noteFlowerPlaceShared, flowerVariantAt, flowerAngleAt, flowerPetalColors } from "../world/flowers.js";
 import { FLOWER_GEOS, flightFlowerMat } from "../render/flowers.js";
 import { clearReactionAt } from "../world/reactions.js";
 import { clearTNTBox } from "../fx/tnt.js";
@@ -44,6 +44,7 @@ import { ORDERS } from "../render/orders.js";
 import { exposedFaces, speedFactor, countdownFactor, fxScale, CARVE_IMPACT_VARIANT_DEFAULT } from "../fx/rocketfx.js";
 import { playFx } from "../fx/rocketimpact.js";
 import { shiftFollowDebris } from "../fx/particles.js";
+import { recordBreak } from "../fx/debris.js";
 import { REACTOR_SETUP, mergeReactors } from "./reactors.js";
 import { dimTntTiersUnlocked, dimFloorY } from "../world/dimensions.js";
 import { isTntTierUnlocked } from "../world/tntunlock.js";
@@ -797,7 +798,6 @@ export function tickRocket(dt) {
     updateCountdown();
     // Leaving the dimension drops any pending wall impacts.
     carveFaces.length = 0;
-    carveBlockIds.length = 0;
     chordWas = chordHeld();
     return;
   }
@@ -805,7 +805,6 @@ export function tickRocket(dt) {
     setPrompt("");
     updateCountdown();
     carveFaces.length = 0;
-    carveBlockIds.length = 0;
     chordWas = chordHeld();
     return;
   }
@@ -847,41 +846,29 @@ export function tickRocket(dt) {
 
 // One batched blast per frame over the walls the ascent tore open, at the
 // true face positions (bbox–obstacle intersections — never rebased). Every
-// frame with a carve emits: the burst covers the whole tick of shaft at once,
-// volume-scaled (fixed cubes per face) so a fast tick reads as dense as a
-// slow one. The live bursts ride the vessel delta (see shiftFollowDebris),
-// so the cloud stays visible at any speed or accel instead of lagging down
-// the shaft the fast ticks bore.
-// Cubes per emitted face, pooled in 384-box bursts (see particles.js)
-// — 192 faces read as 768 cubes in at most two bursts.
-const DEBRIS_PER_FACE = 4;
-const DEBRIS_CHUNK = 384;
+// frame with a carve emits: fire + ring through the impact effect, cubes
+// through the unified debris emitter (same per-face budget as before, so a
+// fast tick reads as dense as a slow one). The live bursts ride the vessel
+// delta (see shiftFollowDebris), so the cloud stays visible at any speed or
+// accel instead of lagging down the shaft the fast ticks bore.
 function flushCarveFaces() {
   const debrisFaces = carveFaces;
   carveFaces = [];
-  if (!debrisFaces.length) { carveBlockIds.length = 0; return; }
+  if (!debrisFaces.length) return;
   // Stride-thin to the cap so the oldest and newest walls both keep a share.
   let faces = debrisFaces;
   while (faces.length > CARVE_FACE_FRAME_CAP) faces = faces.filter((_, i) => i % 2 === 0);
-  // The destroyed wall's own colors, capped to the debris pool depth. Ids
-  // ride alongside so the engine can route each cube to the pool that
-  // matches its source family.
-  const ids = carveBlockIds.slice(-384);
-  const colors = gainedColors(ids);
-  carveBlockIds.length = 0;
-  // Per-face tints: every face's cubes read its own cleared wall (parallel
-  // arrays), so the burst covers the whole surface in its true colors. A
-  // glowstone's captured variant color wins over its id lookup.
-  const faceIds = faces.map((f) => f.id ?? null);
-  const faceColors = faceTints(faces);
-  // Volume-scaled burst: a fixed cube budget per face, so a fast tick reads
-  // as dense as a slow one instead of thinning out with the carved volume.
-  const debrisCount = Math.min(DEBRIS_CHUNK * 2, faces.length * DEBRIS_PER_FACE);
   // Fixed cruise look at any speed: the same carve look standing still,
-  // cruising, or boosted. The cloud rides the vessel
-  // delta, so it never diverges from the ship under accel.
-  // Fire, ring and debris all anchor on the same tick of shaft.
-  playFx("impact", { faces, factor: CARVE_FX_FACTOR, vel: [rvel.x, rvel.y, rvel.z], colors, ids, debrisFaces: faces, faceColors, faceIds, debrisCount, variant: CARVE_IMPACT_VARIANT_DEFAULT });
+  // cruising, or boosted. Fire, ring and debris all anchor on the same tick
+  // of shaft; the cloud rides the vessel delta, so it never diverges from
+  // the ship under accel.
+  playFx("impact", { faces, factor: CARVE_FX_FACTOR, vel: [rvel.x, rvel.y, rvel.z], variant: CARVE_IMPACT_VARIANT_DEFAULT });
+  // Every face records its own cleared wall (a glowstone's captured variant
+  // color wins over its id lookup), so the burst covers the whole surface in
+  // its true colors once the main loop drains the journal this frame.
+  for (const f of faces) {
+    recordBreak(f.x, f.y, f.z, f.id ?? null, { c: [f.x, f.y, f.z], color: f.color ?? null, colors: f.colors ?? null, cause: "carve" });
+  }
 }
 
 function startCountdown(offer) {
@@ -1137,8 +1124,9 @@ function snapshot(shipCells) {
           if (keepFrames.has(key(x, y, z))) continue;
           if (isTntLike(id)) tntUp = true;
           const glowSrgb = id === GLOWSTONE ? glowVariantColor(glowVariantAt(x, y, z)) : null;
+          const bloomHues = id === FLOWER ? flowerPetalColors(x, y, z) : null;
           clearVesselCell(x, y, z, id);
-          upCleared.push([x, y, z, id, glowSrgb]);
+          upCleared.push([x, y, z, id, glowSrgb, bloomHues]);
         }
     if (tntUp) clearTNTBox(ox + box.x0, oy + box.y1 + 1, oz + box.z0, ox + box.x1, oy + box.y1 + vesselH, oz + box.z1);
     for (const c of upCleared) cleared.push(c);
@@ -1762,9 +1750,10 @@ function carveBoxAt(o, b) {
         if (isTntLike(id)) tntHit = true;
         // Read a stone's own color before the clear drops its variant map.
         const glowSrgb = id === GLOWSTONE ? glowVariantColor(glowVariantAt(x, y, z)) : null;
+        // A bloom carries its petal hues — same read-before-clear.
+        const bloomHues = id === FLOWER ? flowerPetalColors(x, y, z) : null;
         clearVesselCell(x, y, z, id);
-        cleared.push([x, y, z, id, glowSrgb]);
-        carveBlockIds.push(id);
+        cleared.push([x, y, z, id, glowSrgb, bloomHues]);
         if (--budget <= 0) { rvel.set(0, 0, 0); exhausted = true; break outer; }
       }
   if (!cleared.length) return { cleared, exhausted };
@@ -1785,63 +1774,8 @@ function carveAt(o, descending = false) {
 }
 
 // Impact faces found by the carve passes of this frame, flushed once per
-// tick so a fast ascent stays a handful of batched draw calls. The destroyed
-// block ids ride alongside for the debris tint, capped per flush.
+// tick so a fast ascent stays a handful of batched draw calls.
 let carveFaces = [];
-let carveBlockIds = [];
-
-// Lift a linear tint's saturation and brightness: keep the hue, pull the
-// channels away from the luminance, then scale.
-function vividLinear(rgb, sat, gain) {
-  const lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-  return [
-    Math.min(1, Math.max(0, (lum + (rgb[0] - lum) * sat) * gain)),
-    Math.min(1, Math.max(0, (lum + (rgb[1] - lum) * sat) * gain)),
-    Math.min(1, Math.max(0, (lum + (rgb[2] - lum) * sat) * gain)),
-  ];
-}
-
-// One wall color in linear working space. Body rocks and the registry-first
-// dark families read their authored palette (a controlled moon white-grey,
-// a planet's own muted hue, a vivid TNT/portal); everything else reads the
-// measured texel first with the registry as fallback. A per-face override
-// (a glowstone's own variant) wins outright and skips the tint lift — its
-// authored bright triple is already saturated.
-function tintFor(id, srgbOverride = null) {
-  if (id == null && !srgbOverride) return null;
-  const c = srgbOverride ?? (debrisUsesRegistry(id) ? BLOCK_DEBRIS_COLORS[id] : (averageBlockColor(id) ?? BLOCK_DEBRIS_COLORS[id]));
-  if (!c) return null;
-  // Self-lit families sit on their emissive floor (0.9, like their materials).
-  const m = debrisIsUnlit(id) ? 0.9 : 1;
-  const rgb = [srgbToLinear(c[0]) * m, srgbToLinear(c[1]) * m, srgbToLinear(c[2]) * m];
-  if (srgbOverride || id === GLOWSTONE) return rgb;
-  const rule = BODY_ROCK_IDS.has(id) ? DEBRIS_TINT.body : DEBRIS_TINT.normal;
-  return vividLinear(rgb, rule.sat, rule.gain);
-}
-
-// The destroyed wall's ids as wall colors, capped to the debris pool
-// depth. The array stays parallel to the ids (unmapped stay null, gray
-// fallback downstream) so the engine can route each cube to the pool that
-// matches its source family.
-function gainedColors(ids) {
-  const out = [];
-  for (const id of ids) {
-    out.push(tintFor(id));
-    if (out.length >= 384) break;
-  }
-  return out;
-}
-
-// Per-face tints for the debris: a face's own color override (glowstone
-// variant) wins, else its own destroyed wall id. Parallel to the faces.
-function faceTints(faces) {
-  const out = [];
-  for (const f of faces) {
-    out.push(tintFor(f.id, f.color ?? null));
-    if (out.length >= 384) break;
-  }
-  return out;
-}
 
 // Find the shaft walls the carve just exposed: a cleared cell whose
 // neighbour is still solid is a face the rocket burst through. Each face
@@ -1850,11 +1784,18 @@ function faceTints(faces) {
 function collectCarveFaces(cells) {
   const byCell = new Map();
   const byColor = new Map();
+  const byBloomHues = new Map();
   for (const c of cells) {
     if (c.length > 3) {
       const k = c[0] + "," + c[1] + "," + c[2];
       byCell.set(k, c[3]);
       if (c[4]) byColor.set(k, c[4]);
+      // A bloom's full hue set rides alongside: the face tint reads the
+      // first hue through byColor above, the emitter expands the rest.
+      if (c[5]?.length) {
+        if (!c[4]) byColor.set(k, c[5][0]);
+        byBloomHues.set(k, c[5]);
+      }
     }
   }
   const faces = exposedFaces(cells, isSolid, {
@@ -1865,6 +1806,15 @@ function collectCarveFaces(cells) {
   for (const f of faces) {
     if (carveFaces.length >= CARVE_FACE_FRAME_CAP) {
       carveFaces = carveFaces.filter((_, i) => i % 2 === 0);
+    }
+    // Recover the cleared cell behind the face point (point = cell center
+    // pushed 0.35 out along the contact normal, see exposedFaces) to
+    // reattach the bloom's hue set.
+    const ck = Math.round(f.x + f.nx * 0.35 - 0.5) + "," + Math.round(f.y + f.ny * 0.35 - 0.5) + "," + Math.round(f.z + f.nz * 0.35 - 0.5);
+    const hues = byBloomHues.get(ck);
+    if (hues) {
+      f.colors = hues;
+      f.color = hues[0];
     }
     carveFaces.push(f);
   }

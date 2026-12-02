@@ -7,7 +7,7 @@ import { createPocketCache, isPocketAir } from "../core/airpocket.js";
 import { queueCelestialKeys, takeCelestialBatch, dropQueued } from "./celestialQueue.js";
 import { materialsFor, liquidSurfaceMat, glowstoneMats, ghoststoneMats, setGhostOpacity } from "../core/textures.js";
 import { FLOWER_GEOS, FLOWER_MAT } from "./flowers.js";
-import { haloRadius, bakeHaloTint, isHaloSuspended } from "./halobake.js";
+import { haloRadius, bakeHaloTint, isHaloSuspended, takeHaloSourceChanged } from "./halobake.js";
 import { flowerVariantAt, flowerAngleAt } from "../world/flowers.js";
 import { glowVariantAt, isPadGhostVariant, padGhostOpacityAt, glowstoneBlocks, glowstoneVariantKey, PAD_GHOST_RED, PAD_GHOST_YELLOW } from "../world/glowstone.js";
 import { variantAt, VARIANT_BLOCKS } from "../world/reactions.js";
@@ -818,9 +818,15 @@ function finishChunkBuild(rec, fade) {
       a[o + 4] = 0; a[o + 5] = 1; a[o + 6] = 0; a[o + 7] = 0;
       a[o + 8] = 0; a[o + 9] = 0; a[o + 10] = 1; a[o + 11] = 0;
       a[o + 12] = list[i][0] + 0.5; a[o + 13] = list[i][1] + 0.5; a[o + 14] = list[i][2] + 0.5; a[o + 15] = 1;
-      if (tinted) {
-        const c = list[i];
-        const t = tintMap.get(key(c[0], c[1], c[2]));
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    // Baked halo: untinted instances read white (no-op multiply), so the
+    // color buffer only exists on meshes a source actually reaches. Shared
+    // materials stay shared — three keys programs per object state, not per
+    // material, so tinted and untinted chunks coexist on one material.
+    if (tintMap && tintMap.size) {
+      for (let i = 0; i < list.length; i++) {
+        const t = tintMap.get(key(list[i][0], list[i][1], list[i][2]));
         if (t) mesh.setColorAt(i, tintScratch.setRGB(t[0], t[1], t[2]));
         else mesh.setColorAt(i, tintScratch.setRGB(1, 1, 1));
       }
@@ -1456,6 +1462,7 @@ export function maybeStream(px, pz, eyeY = TERRAIN_REF_Y, fogNear = 0, fogFar = 
     nearestMissingDist(px, eyeY, pz) : Infinity;
   const behind = missingDist <= fogFar;
   // Single-point tuning: behind splits the 16 ms total, steady the 6 ms.
+  // Single-point tuning: behind splits the 16 ms total, steady the 6 ms.
   // Global rebuild cap: every drain below enforces its own budget, but one
   // max-size rebuild per drain still stacks (walk + build ≈ 10 ms each).
   // The combined spend is capped per frame — priority order pine, refresh,
@@ -1467,8 +1474,12 @@ export function maybeStream(px, pz, eyeY = TERRAIN_REF_Y, fogNear = 0, fogFar = 
   if (pendingPineRefresh.size) {
     drainPineRefresh(px, eyeY, pz, behind ? CHUNK_BEHIND_BUDGET_MS / 2 : PINE_REMESH_BUDGET_MS);
   }
+  // The chain boost holds until the backlog itself clears — not just while
+  // the stroke is held — so a long chain's tail drains at 6 ms instead of
+  // freezing voxels for seconds at the 2 ms base.
+  const chainDrain = chainRemeshBoost || pendingRefresh.size > 0 ? CHAIN_REMESH_BOOST_MS : 2;
   if (pendingRefresh.size) {
-    drainPendingRefresh(px, eyeY, pz, behind ? CHUNK_BEHIND_BUDGET_MS / 2 : 2);
+    drainPendingRefresh(px, eyeY, pz, behind ? CHUNK_BEHIND_BUDGET_MS / 2 : chainDrain);
   }
   const spentSync = performance.now() - tDrains;
   // Celestial first (slack-budgeted, cheap shell chunks), then the window
@@ -1670,12 +1681,18 @@ function liquidKeys(x, y, z) {
 
 // Per-cell key mapping shared by both refresh paths: liquid-transition
 // cells (known air/liquid→liquid, still liquid now) take the narrow range,
-// everything else keeps the halo fan-out.
+// everything else takes its own column (plus the border neighbours whose
+// exposure the edit changed). The halo fan-out — every chunk the source
+// radius reaches — is paid only when a halo source (glowstone, portal
+// frame) appeared or vanished at that cell: the baked tint of those
+// chunks follows the source, every other edit only moves its own
+// geometry.
 function editKeys(x, y, z, narrow) {
   if (narrow && narrow.has(key(x, y, z)) && isLiquid(getBlock(x, y, z))) {
     return liquidKeys(x, y, z);
   }
-  return haloKeys(x, z);
+  if (takeHaloSourceChanged(x, y, z)) return haloKeys(x, z);
+  return columnKeys(x, z);
 }
 
 // Key set behind editKeys' narrow branch: null without transition cells.
@@ -1717,6 +1734,16 @@ export function refreshBlocks(coords, liquidCells) {
 // hundreds of occupancy entries each). Drained nearest-first under its own
 // sub-budget in maybeStream; unbuilt keys resolve through the normal build
 // queue, out-of-range keys drop when the stream window moves on.
+// A live chain stroke raises the steady drain (see setChainRemeshBoost):
+// hundreds of cells per tick outrun the 2 ms base and read as frozen
+// voxels. The budget covers one chunk rebuild (the chain digs inside one
+// chunk at a time), so the mesh keeps up with the stroke instead of
+// trailing it by seconds.
+const CHAIN_REMESH_BOOST_MS = 12;
+let chainRemeshBoost = false;
+export function setChainRemeshBoost(on) {
+  chainRemeshBoost = !!on;
+}
 const pendingRefresh = new Set();
 export function queueRefreshBlocks(coords, liquidCells) {
   const narrow = narrowSet(liquidCells);

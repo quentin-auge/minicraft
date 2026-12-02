@@ -8,7 +8,7 @@
 // Every rocket layer draws on the vehicle FX band of the compositing ladder
 // (see src/render/orders.js), so the rocket's own effects never sit under
 // the world's transparent bands.
-import { spawnBurst, spawnBurstBatch, spawnFlashBatch, spawnDebris, coneBasis } from "./particles.js";
+import { spawnBurst, spawnBurstBatch, spawnFlashBatch, coneBasis } from "./particles.js";
 import { ROCKET_FX_EFFECTS, ROCKET_FX_HALOS, ROCKET_FX_HALO_KEYS, ROCKET_FX_REACTOR_DIAMETERS, ROCKET_FX_DEFAULT_DIAMETER, ROCKET_FX_REACTOR_DEPTHS, ROCKET_FX_DEFAULT_DEPTH, ROCKET_FX_PALETTE, CARVE_IMPACT_VARIANTS, fxScale, resolveLayer, landingRingPoints, coneSpreadK, coneBaseMul } from "./rocketfx.js";
 import { ORDERS } from "../render/orders.js";
 
@@ -22,18 +22,9 @@ const PLACEMENTS = {
       dirs: faces.map((f) => [f.nx, f.ny, f.nz]),
     };
   },
-  // One debris center per exposed face of the tick of shaft, so the
-  // cubes cover the whole carved surface in its true colors. Falls back to
-  // the anchor faces when no debris sample rides along.
-  faceCentroid(ctx) {
-    const faces = ctx.debrisFaces ?? ctx.faces ?? [];
-    if (!faces.length) return { centers: [], dirs: null };
-    return { centers: faces.map((f) => [f.x, f.y, f.z]), dirs: null };
-  },
-  // Ahead of the debris along the flight direction: the face centroid
+  // A ring lying in the plane of the dominant contact normal, so a wall hit
   // pushed forward by the layer's lead, spraying along the motion so the
-  // fire licks ahead of the cubes that follow through it. Falls back to
-  // straight up when the emitter is at rest.
+  // fire licks ahead. Falls back to straight up when the emitter is at rest.
   bowFront(ctx, layer) {
     const faces = ctx.faces ?? [];
     if (!faces.length) return { centers: [], dirs: null };
@@ -223,35 +214,6 @@ const RENDERERS = {
     }
     spawnBurstBatch({ ...common, centers, directions: dirs });
   },
-  // Instanced voxel debris thrown off every exposed face, at the true face
-  // positions (bbox–obstacle intersections — never rebased). `faceColors`
-  // tints each face's cubes with its own destroyed block (absent reads the
-  // backend gray), `faceIds` routes each cube to the pool matching its
-  // source family. `follow` pins the burst to the vessel: the cloud rides
-  // the ship instead of diverging from it under accel — so no base velocity
-  // at spawn (it would double-count the ride: integration plus shift).
-  debris(layer, props, place, ctx) {
-    const centers = place.centers.length > 1 ? place.centers : null;
-    const single = place.centers[0];
-    // Volume-scaled burst: the caller budgets cubes per emitted face; split
-    // past one pool burst (384 boxes) so a fast tick still lands whole.
-    let remaining = Math.max(1, Math.round(ctx?.debrisCount ?? props.count));
-    while (remaining > 0) {
-      const count = Math.min(384, remaining);
-      remaining -= count;
-      spawnDebris({
-        x: single[0], y: single[1], z: single[2],
-        R: props.radius,
-        count,
-        life: props.life,
-        baseVel: null,
-        colors: ctx?.faceColors ?? ctx?.colors ?? null,
-        ids: ctx?.faceIds ?? ctx?.ids ?? null,
-        centers,
-        follow: true,
-      });
-    }
-  },
 };
 
 // Play one effect of the registry.
@@ -260,22 +222,13 @@ const RENDERERS = {
 //   factor     the normalized input the effect's curve reads (0 .. 1)
 //   diameter   the key of the chosen reactor diameter
 //   depth      the key of the chosen reactor depth
-//   faces      the anchor faces (fire lead, ring plane, debris fallback)
-//   debrisFaces the tick-of-shaft faces the debris covers (parallel to
-//              faceColors/faceIds); falls back to `faces`
-//   faceColors per-face wall colors (parallel to `debrisFaces`), for the debris
-//   faceIds    per-face block ids (parallel to `debrisFaces`), for the debris
-//              pool routing by source family
-//   debrisCount the volume-scaled debris budget (cubes), split past one pool
-//              burst
+//   faces      the anchor faces (fire lead, ring plane)
 //   nozzles    the thruster positions (the nozzle placement)
 //   x, y, z    the hull's min corner; halfW/halfD its footprint
 //   hullHeight how tall the hull is (the shell climbs it)
 //   ramp       the ramp inputs a layer names (level, progress)
 //   amount     the torn volume, for the layers that count it
 //   colors     the destroyed wall's colors, for the wall-colors layers
-//   ids        the destroyed block ids, parallel to colors, for the debris
-//              pool routing by source family
 //   vel        the emitter velocity the cloud drifts with (carve follows
 //              the vessel instead of hanging in world space)
 //   variant    the selectable impact variant key (see CARVE_IMPACT_VARIANTS):
@@ -295,7 +248,7 @@ export function playFx(key, ctx = {}) {
   // play after the effect's own, with the same scale.
   const halo = effect.halo ? ROCKET_FX_HALOS[ROCKET_FX_HALO_KEYS[0]] : null;
   // The selectable impact variant: only the layers carrying one of its tags
-  // play, so the pilot tunes fire+cubes+ring against cubes alone.
+  // play (fire + ring for the carve; the cubes ride the unified emitter).
   const tags = ctx.variant ? new Set(CARVE_IMPACT_VARIANTS[ctx.variant]?.tags ?? []) : null;
   const layers = [...effect.layers.filter((l) => !tags || !l.tag || tags.has(l.tag)), ...(halo ? halo.layers : [])];
   // The tuned numbers, read once per effect: the smoke envelope's

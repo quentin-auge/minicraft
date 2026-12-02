@@ -3,6 +3,8 @@
 // explosion is the first specialization; future effects reuse these spawners.
 import * as THREE from "three";
 import { debrisIsUnlit, DEBRIS_TINT } from "../core/blocks.js";
+import { isSolid } from "../core/store.js";
+import { planDebris, takeDebrisBudget, HAND_TICK_MAX, stridePick } from "./debris.js";
 
 let sceneRef = null;
 const bursts = [];
@@ -681,7 +683,7 @@ const DEBRIS_BOXES = 384;
 // unlit pool reads like the self-lit sources (moon/planet rock emissive,
 // glowstone) with no fog fade, exactly as they do. Cubes route per block id
 // at spawn.
-let debrisLitPool = []; // [{ mesh, vel, spin, rot, birth, life, n, active, count, follow }]
+let debrisLitPool = []; // [{ mesh, vel, pos, spin, rot, scl, bounce, rest, birth, life, n, active, count, moving, follow }]
 let debrisUnlitPool = [];
 const allDebrisPools = () => [...debrisLitPool, ...debrisUnlitPool];
 
@@ -714,6 +716,26 @@ function debrisMaterials() {
   return [debrisLitMat, debrisUnlitMat];
 }
 
+// Precomputed unit-sphere spray table: golden-spiral dirs plus cbrt-spaced
+// radii, so spawns pay no trig per cube (the dense pools already spray
+// from tables for the same reason). One random index picks the direction,
+// another the radius.
+const SPHERE_TABLE_N = 1024;
+const sphereDirs = new Float32Array(SPHERE_TABLE_N * 3);
+const sphereRadii = new Float32Array(SPHERE_TABLE_N);
+{
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < SPHERE_TABLE_N; i++) {
+    const yy = 1 - (2 * (i + 0.5)) / SPHERE_TABLE_N;
+    const rr = Math.sqrt(Math.max(0, 1 - yy * yy));
+    const aa = golden * i;
+    sphereDirs[i * 3] = Math.cos(aa) * rr;
+    sphereDirs[i * 3 + 1] = yy;
+    sphereDirs[i * 3 + 2] = Math.sin(aa) * rr;
+    sphereRadii[i] = Math.cbrt((i + 0.5) / SPHERE_TABLE_N);
+  }
+}
+
 function makeDebrisBurst(unlit) {
   const n = DEBRIS_BOXES;
   const geo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
@@ -727,26 +749,22 @@ function makeDebrisBurst(unlit) {
   for (let i = 0; i < n; i++) mesh.setMatrixAt(i, dummy.matrix);
   mesh.instanceMatrix.needsUpdate = true;
   sceneRef.add(mesh);
-  return { mesh, vel: new Float32Array(n * 3), spin: new Float32Array(n * 2), rot: new Float32Array(n * 2), birth: 0, life: 0, n, active: false, count: 0, follow: false };
+  return { mesh, vel: new Float32Array(n * 3), pos: new Float32Array(n * 3), spin: new Float32Array(n * 2), rot: new Float32Array(n * 2), scl: new Float32Array(n), bounce: new Uint8Array(n), rest: new Uint8Array(n), birth: 0, life: 0, n, active: false, count: 0, moving: 0, follow: false };
 }
 
 export function spawnDebris(o) {
   if (!sceneRef) return;
-  const { x, y, z, R, count = 260, life = 1.6, baseVel = null, colors = null, ids = null, centers = null, follow = false } = o;
+  const { x, y, z, R, count = 260, life = 1.6, baseVel = null, colors = null, ids = null, centers = null, follow = false, speed = 1, size = 1 } = o;
   if (!debrisLitPool.length) {
     for (let i = 0; i < DEBRIS_POOL_SIZE; i++) debrisLitPool.push(makeDebrisBurst(false));
     for (let i = 0; i < DEBRIS_POOL_SIZE; i++) debrisUnlitPool.push(makeDebrisBurst(true));
   }
-  // A free slot first, else the oldest live burst gives way — per pool.
-  const takeBurst = (pool) => {
-    let debris = pool.find((d) => !d.active);
-    if (!debris) {
-      debris = pool[0];
-      for (const d of pool) if (d.birth < debris.birth) debris = d;
-    }
-    return debris;
-  };
-  let lit = null, unlit = null, li = 0, ui = 0;
+  // A free slot first, else nothing — live bursts are never stolen, so a
+  // saturated pool drops the new cubes instead of cutting a live cloud
+  // mid-life (the emitter thins to the free capacity first, so this
+  // drop is the rare remainder, never the rule).
+  const takeBurst = (pool) => pool.find((d) => !d.active) ?? null;
+  let lit = null, unlit = null, li = 0, ui = 0, lip = 0, uip = 0;
   const m = Math.min(count, DEBRIS_BOXES);
   // Multi-center spawn: cubes spread per center (i % centers.length) so one
   // burst covers a whole carved surface instead of one ball. Tints and pool
@@ -762,22 +780,55 @@ export function spawnDebris(o) {
     let debris, idx;
     if (id != null && debrisIsUnlit(id)) {
       if (!unlit) unlit = takeBurst(debrisUnlitPool);
+      if (!unlit) continue;
       debris = unlit; idx = ui++;
     } else {
       if (!lit) lit = takeBurst(debrisLitPool);
+      if (!lit) continue;
       debris = lit; idx = li++;
     }
     if (idx >= debris.n) continue;
-    const th = Math.random() * Math.PI * 2;
-    const ph = Math.acos(2 * Math.random() - 1);
-    const rr = R * 0.5 * Math.cbrt(Math.random());
+    const ti = (Math.random() * SPHERE_TABLE_N) | 0;
+    const tdx = sphereDirs[ti * 3], tdy = sphereDirs[ti * 3 + 1], tdz = sphereDirs[ti * 3 + 2];
+    const rr = R * 0.5 * sphereRadii[(Math.random() * SPHERE_TABLE_N) | 0];
     const ox = multi ? centers[ci][0] : x, oy = multi ? centers[ci][1] : y, oz = multi ? centers[ci][2] : z;
-    dummy.position.set(ox + rr * Math.sin(ph) * Math.cos(th), oy + rr * Math.cos(ph), oz + rr * Math.sin(ph) * Math.sin(th));
-    const s = 10 + Math.random() * 22;
+    let px = ox + rr * tdx;
+    let py = oy + rr * tdy;
+    let pz = oz + rr * tdz;
+    // Spawn containment: a cube born inside rock (a pine overwrite whose
+    // cell just turned solid) nudges up out of it, twice; nowhere to go
+    // parks off-world instead of sitting embedded and invisible.
+    if (isSolid(Math.floor(px), Math.floor(py), Math.floor(pz))) {
+      py += 1;
+      if (isSolid(Math.floor(px), Math.floor(py), Math.floor(pz))) {
+        py += 1;
+        if (isSolid(Math.floor(px), Math.floor(py), Math.floor(pz))) {
+          dummy.position.set(0, -9999, 0);
+          dummy.rotation.set(0, 0, 0);
+          dummy.updateMatrix();
+          debris.mesh.setMatrixAt(idx, dummy.matrix);
+          debris.vel[idx * 3] = debris.vel[idx * 3 + 1] = debris.vel[idx * 3 + 2] = 0;
+          debris.pos[idx * 3] = 0; debris.pos[idx * 3 + 1] = -9999; debris.pos[idx * 3 + 2] = 0;
+          debris.rest[idx] = 9;
+          if (debris === unlit) uip++; else lip++;
+          continue;
+        }
+      }
+    }
+    dummy.position.set(px, py, pz);
+    // Per-cube size (the tuning knob, plus one luminance-style variance so
+    // stacked cubes still vary) and fresh wall-hit/rest counters for the
+    // tunnel damp-and-die below. The position rides the persistent array
+    // from here — no matrix readback in the integrator.
+    debris.pos[idx * 3] = px; debris.pos[idx * 3 + 1] = py; debris.pos[idx * 3 + 2] = pz;
+    debris.scl[idx] = size * (0.7 + Math.random() * 0.6);
+    debris.bounce[idx] = 0;
+    debris.rest[idx] = 0;
+    const s = (10 + Math.random() * 22) * speed;
     const [ivx, ivy, ivz] = applyBaseVel(
-      s * Math.sin(ph) * Math.cos(th),
-      Math.abs(s * Math.cos(ph)) + 14 + Math.random() * 10,
-      s * Math.sin(ph) * Math.sin(th),
+      s * tdx,
+      (Math.abs(s * tdy) + 14 + Math.random() * 10) * speed,
+      s * tdz,
       baseVel,
     );
     debris.vel[idx * 3] = ivx;
@@ -788,6 +839,7 @@ export function spawnDebris(o) {
     debris.rot[idx * 2] = Math.random() * Math.PI;
     debris.rot[idx * 2 + 1] = Math.random() * Math.PI;
     dummy.rotation.set(debris.rot[idx * 2], debris.rot[idx * 2 + 1], 0);
+    dummy.scale.setScalar(debris.scl[idx]);
     dummy.updateMatrix();
     debris.mesh.setMatrixAt(idx, dummy.matrix);
     // The destroyed wall's own color when provided, with a light jitter so
@@ -829,12 +881,97 @@ export function spawnDebris(o) {
     debris.mesh.instanceMatrix.needsUpdate = true;
     if (debris.mesh.instanceColor) debris.mesh.instanceColor.needsUpdate = true;
     debris.birth = denseFire.time;
-    debris.life = life;
+    // Jittered expiry desynchronizes the turnover: saturated pools retire
+    // bursts one by one instead of blinking a whole generation at once.
+    debris.life = life * (0.85 + Math.random() * 0.3);
     debris.active = true;
     debris.count = debris === lit ? li : ui;
+    // Spawn-parked cubes never move: exclude them so the burst can still
+    // reach the settled skip.
+    debris.moving = debris.count - (debris === lit ? lip : uip);
     debris.follow = follow;
     debris.mesh.visible = true;
   }
+}
+// Free pool capacity per family, in cubes. Before the first spawn the pools
+// do not exist yet — the spawn builds them, so report the full depth.
+export function debrisFreeCapacity() {
+  if (!debrisLitPool.length) {
+    return { lit: DEBRIS_POOL_SIZE * DEBRIS_BOXES, unlit: DEBRIS_POOL_SIZE * DEBRIS_BOXES };
+  }
+  let lit = 0, unlit = 0;
+  for (const d of debrisLitPool) if (!d.active) lit += d.n;
+  for (const d of debrisUnlitPool) if (!d.active) unlit += d.n;
+  return { lit, unlit };
+}
+// Unified debris emission (planned in fx/debris.js): every block break
+// funnels through here. One plan per call, one spawnDebris per pool burst,
+// thinned to the free pool capacity first and then to the per-frame cube
+// budget — saturation reads as a thinner continuous trickle of
+// complete-life cubes, never as popped clouds, and excess cubes drop,
+// never queue, so a mega chain can't snowball the pools across frames.
+// `axis` biases the cloud off the aim (hand/chain debris flies back toward
+// the breaker, out of the broken face); null reads as the backend's
+// uniform sphere (blast, carve). `follow` pins the burst to the vessel
+// (carve only).
+export function emitDebris(slots, o = {}) {
+  if (!sceneRef || !slots?.length) return 0;
+  const plan = planDebris(slots, o);
+  if (!plan) return 0;
+  // Thin to the free capacity: cubes route per id, so the fit reads the
+  // same routing the spawner will use (null ids read the lit pool).
+  const nIds = Math.max(1, plan.ids.length);
+  let unlitIds = 0;
+  for (const id of plan.ids) if (id != null && debrisIsUnlit(id)) unlitIds++;
+  // The hand path emits every tick a stroke is held: cap the request to
+  // the sustainable trickle first (a tap never reaches it), then fit.
+  const want = o.cause === "break" ? Math.min(plan.count, HAND_TICK_MAX) : plan.count;
+  const unlitNeed = Math.round((want * unlitIds) / nIds);
+  const litNeed = want - unlitNeed;
+  const free = debrisFreeCapacity();
+  let fit = 1;
+  if (litNeed > 0) fit = Math.min(fit, free.lit / litNeed);
+  if (unlitNeed > 0) fit = Math.min(fit, free.unlit / unlitNeed);
+  let count = Math.floor(want * Math.min(1, fit));
+  count = Math.min(count, takeDebrisBudget(count));
+  if (count <= 0) return 0;
+  // Even spread: fewer cubes than centers still cover the whole broken
+  // area (stride) instead of only its head (prefix).
+  let centers = plan.centers, colors = plan.colors, ids = plan.ids;
+  const pick = stridePick(centers.length, count);
+  if (pick) {
+    centers = pick.map((i) => centers[i]);
+    colors = pick.map((i) => colors[i]);
+    ids = pick.map((i) => ids[i]);
+  }
+  const { axis = null, bias = null, follow = false } = o;
+  let baseVel = bias;
+  if (!baseVel && axis) {
+    const k = 10 * plan.speed;
+    baseVel = [-axis[0] * k, -axis[1] * k + 8 * plan.speed, -axis[2] * k];
+  }
+  // Volume-scaled burst: split past one pool burst (384 boxes) so a big
+  // event lands whole.
+  const single = centers[0];
+  let remaining = count;
+  while (remaining > 0) {
+    const chunk = Math.min(384, remaining);
+    remaining -= chunk;
+    spawnDebris({
+      x: single[0], y: single[1], z: single[2],
+      R: plan.radius,
+      count: chunk,
+      life: plan.life,
+      baseVel,
+      colors,
+      ids,
+      centers: centers.length > 1 ? centers : null,
+      follow,
+      speed: plan.speed,
+      size: plan.size ?? 1,
+    });
+  }
+  return count;
 }
 // Rigid vessel follow for carve debris: translates every live cube of the
 // follow-flagged bursts by the vessel's per-tick delta, so the cloud rides
@@ -845,12 +982,16 @@ export function shiftFollowDebris(dx, dy, dz) {
   for (const debris of allDebrisPools()) {
     if (!debris.active || !debris.follow) continue;
     for (let i = 0; i < debris.count; i++) {
-      debris.mesh.getMatrixAt(i, _dm);
-      _dd.position.setFromMatrixPosition(_dm);
-      _dd.position.x += dx;
-      _dd.position.y += dy;
-      _dd.position.z += dz;
+      if (debris.pos[i * 3 + 1] < -100) continue;
+      // Settled cubes already landed: the ride is over for them, they
+      // stay where the world caught them while the vessel moves on.
+      if (debris.rest[i] > 8) continue;
+      debris.pos[i * 3] += dx;
+      debris.pos[i * 3 + 1] += dy;
+      debris.pos[i * 3 + 2] += dz;
+      _dd.position.set(debris.pos[i * 3], debris.pos[i * 3 + 1], debris.pos[i * 3 + 2]);
       _dd.rotation.set(debris.rot[i * 2], debris.rot[i * 2 + 1], 0);
+      _dd.scale.setScalar(debris.scl[i]);
       _dd.updateMatrix();
       debris.mesh.setMatrixAt(i, _dd.matrix);
     }
@@ -858,7 +999,6 @@ export function shiftFollowDebris(dx, dy, dz) {
   }
 }
 const _dd = new THREE.Object3D();
-const _dm = new THREE.Matrix4();
 export function tickDenseFx(dt) {
   if (!densePoolsLive && !allDebrisPools().some((d) => d.active)) {
     // Still advance clocks so births stay valid once pools exist.
@@ -883,20 +1023,69 @@ export function tickDenseFx(dt) {
       debris.mesh.visible = false;
       continue;
     }
-    // Integrate from current matrices (cheap at 384).
+    // A settled burst costs one draw call and nothing else: matrices are
+    // frozen, so the upload and the whole integration loop skip.
+    if (debris.moving <= 0) continue;
+    // Integrate from the persistent positions (no matrix readback per
+    // cube — the matrix is only composed on write).
+    const pos = debris.pos, vel = debris.vel;
     for (let i = 0; i < debris.count; i++) {
-      debris.vel[i * 3 + 1] -= 42 * dt;
-      debris.mesh.getMatrixAt(i, _dm);
-      _dd.position.setFromMatrixPosition(_dm);
-      _dd.position.x += debris.vel[i * 3] * dt;
-      _dd.position.y += debris.vel[i * 3 + 1] * dt;
-      _dd.position.z += debris.vel[i * 3 + 2] * dt;
-      if (_dd.position.y < 1) { _dd.position.y = 1; debris.vel[i * 3 + 1] *= -0.35; }
+      // Parked cubes (spawn containment found no air) stay off-world:
+      // the floor clamp below would otherwise resurrect them at y = 1.
+      if (pos[i * 3 + 1] < -100) continue;
+      // Settled cubes sleep until respawn or eviction: no integration,
+      // no matrix write, no upload for their share.
+      if (debris.rest[i] > 8) continue;
+      vel[i * 3 + 1] -= 42 * dt;
+      const qx = pos[i * 3], qy = pos[i * 3 + 1], qz = pos[i * 3 + 2];
+      let nx = qx + vel[i * 3] * dt;
+      let ny = qy + vel[i * 3 + 1] * dt;
+      let nz = qz + vel[i * 3 + 2] * dt;
+      // Ground contact: clamp plus friction, so cubes skid to a stop
+      // instead of sliding until expiry.
+      if (ny < 1) {
+        ny = 1;
+        vel[i * 3 + 1] *= -0.35;
+        vel[i * 3] *= 0.8;
+        vel[i * 3 + 2] *= 0.8;
+      }
+      // Voxel collision, one probe per cube per frame (no alloc): rock
+      // stops cubes, so a 1x1 tunnel keeps its debris inside instead of
+      // gushing through the walls. On a hit the cube steps back out and
+      // damps hard; past three wall hits it parks off-world instead of
+      // rattling forever — tunnels read as settling dust, not static.
+      if (isSolid(Math.floor(nx), Math.floor(ny), Math.floor(nz))) {
+        nx = qx; ny = qy; nz = qz;
+        if (++debris.bounce[i] >= 3) {
+          nx = 0; ny = -9999; nz = 0;
+          vel[i * 3] = vel[i * 3 + 1] = vel[i * 3 + 2] = 0;
+          debris.moving--;
+        } else {
+          const ax = Math.abs(vel[i * 3]), ay = Math.abs(vel[i * 3 + 1]), az = Math.abs(vel[i * 3 + 2]);
+          if (ax >= ay && ax >= az) {
+            vel[i * 3] *= -0.3; vel[i * 3 + 1] *= 0.5; vel[i * 3 + 2] *= 0.5;
+          } else if (ay >= az) {
+            vel[i * 3] *= 0.5; vel[i * 3 + 1] *= -0.3; vel[i * 3 + 2] *= 0.5;
+          } else {
+            vel[i * 3] *= 0.5; vel[i * 3 + 1] *= 0.5; vel[i * 3 + 2] *= -0.3;
+          }
+        }
+      }
+      pos[i * 3] = nx; pos[i * 3 + 1] = ny; pos[i * 3 + 2] = nz;
       debris.rot[i * 2] += debris.spin[i * 2] * dt;
       debris.rot[i * 2 + 1] += debris.spin[i * 2 + 1] * dt;
+      _dd.position.set(nx, ny, nz);
       _dd.rotation.set(debris.rot[i * 2], debris.rot[i * 2 + 1], 0);
+      _dd.scale.setScalar(debris.scl[i]);
       _dd.updateMatrix();
       debris.mesh.setMatrixAt(i, _dd.matrix);
+      // Rest detection: a slow cube banks frames, then freezes — eight
+      // still frames and it sleeps until respawn or eviction. The apex
+      // pause never banks enough to trip it.
+      const rvx = vel[i * 3], rvy = vel[i * 3 + 1], rvz = vel[i * 3 + 2];
+      if (rvx * rvx + rvy * rvy + rvz * rvz < 1) {
+        if (++debris.rest[i] > 8) debris.moving--;
+      } else debris.rest[i] = 0;
     }
     debris.mesh.instanceMatrix.needsUpdate = true;
   }

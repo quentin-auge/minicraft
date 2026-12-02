@@ -160,11 +160,12 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
 // --- the layer resolution ---------------------------------------------------
 {
   const impact = ROCKET_FX_EFFECTS.impact;
-  const debris = impact.layers.find((l) => l.kind === "debris");
+  // The cubes left the engine for the unified emitter: no debris layer
+  // survives in the spec — the ring still widens with the blast.
+  assert.ok(!impact.layers.some((l) => l.kind === "debris"), "no debris layer survives in the impact");
   const ring = impact.layers.find((l) => l.place === "planeRing");
 
   // The scale factors multiply the layer's props.
-  assert.ok(near(resolveLayer(debris, { scale: fxScale("impact", 1) }).radius, 1.6 * 1.4), "the debris spread grows with the blast");
   assert.ok(near(resolveLayer(ring, { scale: fxScale("impact", 1) }).radius, 0.7 * 1.4), "the shock ring widens with the blast");
 
   // The ramp adds to the base: the thrust level drives the plume's density
@@ -185,16 +186,16 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(!("carve" in ROCKET_FX_EFFECTS), "no hull dust effect survives");
 
   // The impact layers carry variant tags; every tag answers a variant.
-  assert.deepEqual(impact.layers.map((l) => l.tag), ["fire", "debris", "ring"], "impact layers carry variant tags");
+  assert.deepEqual(impact.layers.map((l) => l.tag), ["fire", "ring"], "impact layers carry variant tags");
   for (const [key, variant] of Object.entries(CARVE_IMPACT_VARIANTS)) {
     assert.equal(variant.key, key, `${key} carries its registry key`);
     for (const tag of variant.tags) {
       assert.ok(impact.layers.some((l) => l.tag === tag), `${key}: tag ${tag} names an impact layer`);
     }
   }
-  assert.deepEqual(CARVE_IMPACT_VARIANT_ORDER, ["fireCubesRing"], "the registry lists the one shipped look");
-  assert.equal(CARVE_IMPACT_VARIANT_DEFAULT, "fireCubesRing", "fire + cubes + ring ship");
-  assert.deepEqual(CARVE_IMPACT_VARIANTS.fireCubesRing.tags, ["fire", "debris", "ring"], "the default plays fire, cubes and ring");
+  assert.deepEqual(CARVE_IMPACT_VARIANT_ORDER, ["fireRingOnly"], "the registry lists the one shipped look");
+  assert.equal(CARVE_IMPACT_VARIANT_DEFAULT, "fireRingOnly", "fire + ring ship");
+  assert.deepEqual(CARVE_IMPACT_VARIANTS.fireRingOnly.tags, ["fire", "ring"], "the default plays fire and ring");
 }
 
 // --- the reactor cones -----------------------------------------------------
@@ -573,25 +574,30 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(!rocketSrc.includes("function boostSpeed()"), "no boost accessor survives");
   assert.ok(!rocketSrc.includes("function accelBase()"), "no accel accessor survives");
   assert.ok(rocketSrc.includes("const CARVE_FX_FACTOR = 1;"), "the carve look is a fixed factor");
-  assert.ok(rocketSrc.includes('playFx("impact", { faces,'), "fire, ring and debris anchor on the same tick of shaft");
-  assert.ok(rocketSrc.includes("carveBlockIds.push(id);"), "the destroyed ids ride alongside the faces");
-  assert.ok(rocketSrc.includes("BLOCK_DEBRIS_COLORS[id]"), "the wall colors resolve through the registry");
+  assert.ok(rocketSrc.includes('playFx("impact", { faces,'), "fire and ring anchor on the same tick of shaft");
+  assert.ok(rocketSrc.includes('recordBreak(f.x, f.y, f.z, f.id ?? null'), "every carve face records its own cleared wall");
+  assert.ok(rocketSrc.includes('cause: "carve"'), "the carve records read for the unified frame flush");
+  // The tint pipeline moved to the unified emitter (fx/debris.js): the wall
+  // colors still resolve through the registry, the measured texels still
+  // win everywhere else, the lift still runs in linear space.
+  const debrisSrc = readFileSync(fileURLToPath(new URL("../../../src/fx/debris.js", import.meta.url)), "utf8");
+  assert.ok(debrisSrc.includes("BLOCK_DEBRIS_COLORS[id]"), "the wall colors resolve through the registry");
   assert.ok(!rocketSrc.includes("carveFire"), "no bow-fire variable survives");
-  assert.ok(rocketSrc.includes("function vividLinear("), "the tint lift raises saturation and brightness");
-  assert.ok(rocketSrc.includes("DEBRIS_TINT"), "the tint reads the debris tint rules at spawn");
-  assert.ok(rocketSrc.includes("debrisUsesRegistry(id)"), "registry-first families read the palette");
-  assert.ok(rocketSrc.includes("debrisIsUnlit(id)"), "the tint reads the unlit routing");
+  assert.ok(debrisSrc.includes("function vividLinear("), "the tint lift raises saturation and brightness");
+  assert.ok(debrisSrc.includes("DEBRIS_TINT"), "the tint reads the debris tint rules at spawn");
+  assert.ok(debrisSrc.includes("debrisUsesRegistry(id)"), "registry-first families read the palette");
+  assert.ok(debrisSrc.includes("debrisIsUnlit(id)"), "the tint reads the unlit routing");
   assert.ok(!rocketSrc.includes("cycleDebrisBox"), "no box-size stepper survives");
   assert.ok(!rocketSrc.includes('playFx("carve"'), "no hull dust call survives");
   assert.ok(!rocketSrc.includes("CARVE_DUST_MIN_CELLS"), "no hull dust budget survives");
   assert.ok(!rocketSrc.includes("skyFactor"), "no exposure hack skews the match");
-  assert.ok(rocketSrc.includes("srgbToLinear(c[0]) * m"), "tints convert once to linear working space");
-  assert.ok(rocketSrc.includes("debrisIsUnlit(id) ? 0.9 : 1"), "self-lit families sit on their emissive floor");
+  assert.ok(debrisSrc.includes("srgbToLinear(c[0]) * m"), "tints convert once to linear working space");
+  assert.ok(debrisSrc.includes("debrisIsUnlit(id) ? 0.9 : 1"), "self-lit families sit on their emissive floor");
   assert.equal(srgbToLinear(0), 0, "black stays black");
   assert.equal(srgbToLinear(1), 1, "white stays white");
   assert.ok(srgbToLinear(0.5) > 0.2 && srgbToLinear(0.5) < 0.23, "mid gray decodes to linear");
   assert.ok(srgbToLinear(0.59) < 0.59 && srgbToLinear(0.59) > 0.2, "red wall texel reads darker in linear");
-  assert.ok(rocketSrc.includes("faceTints(faces)"), "the flush tints each face through the vivid pipeline");
+  assert.ok(debrisSrc.includes("faceTints("), "the emitter tints each slot through the vivid pipeline");
   const impact = ROCKET_FX_EFFECTS.impact;
   const bow = impact.layers.find((l) => l.place === "bowFront");
   assert.ok(bow, "the impact leads with a fixed bow fire");
@@ -607,15 +613,14 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(specSrc.includes('place: "bowFront"'), "a bow geometry exists");
   assert.ok(specSrc.includes('bowFront: { props: ["lead"], sprays: true }'), "the bow geometry is declared");
   assert.ok(rocketSrc.includes("factor: CARVE_FX_FACTOR,"), "the impact ignores speed");
-  assert.ok(rocketSrc.includes("gainedColors(ids)"), "the impact reads the wall colors");
-  assert.ok(rocketSrc.includes("function gainedColors(ids)"), "one helper colors every wall");
+  assert.ok(!debrisSrc.includes("gainedColors"), "no batch wall-color helper survives (per-slot tinting only)");
   assert.ok(rocketSrc.includes("vel: [rvel.x, rvel.y, rvel.z],"), "the impact drifts with the vessel");
   assert.ok(!rocketSrc.includes("amount: cleared.length,"), "no torn-volume dust survives");
   assert.equal(CARVE_DEBRIS_HALF, 3, "the debris box ships at 3");
   assert.ok(!specSrc.includes("CARVE_DEBRIS_HALVES"), "no box-size presets survive");
   assert.ok(!rocketSrc.includes("function boxEnclosed()"), "no enclosure gate: every carve tick emits");
   assert.ok(rocketSrc.includes("CARVE_FACE_FRAME_CAP = 192"), "one frame holds one tick of shaft");
-  assert.ok(rocketSrc.includes("debrisCount = Math.min(DEBRIS_CHUNK * 2, faces.length * DEBRIS_PER_FACE)"), "cubes scale with emitted faces");
+  assert.ok(debrisSrc.includes("perCube: 4"), "carve cubes scale with emitted faces");
   assert.ok(!rocketSrc.includes("f.x += dx"), "no centroid rebase: debris stay at the true intersections");
   assert.ok(rocketSrc.includes("variant: CARVE_IMPACT_VARIANT_DEFAULT"), "the flush plays the fixed shipped look");
   assert.ok(!rocketSrc.includes("cycleImpactVariant"), "no variant cycling survives");
@@ -626,25 +631,27 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(impactSrc.includes("!tags || !l.tag || tags.has(l.tag)"), "untagged layers always play");
   assert.ok(!impactSrc.includes("fireLayers"), "no fire layer splice survives");
   assert.ok(impactSrc.includes("baseVel: ctx?.vel ?? null,"), "bursts and flashes keep the emitter velocity");
-  assert.ok(impactSrc.includes("baseVel: null,"), "the debris skips base velocity under follow (no double-count)");
-  assert.ok(impactSrc.includes("ctx.debrisFaces ?? ctx.faces"), "the debris covers the traversal sample");
-  assert.ok(impactSrc.includes("ctx?.debrisCount"), "the debris budget scales with emitted faces");
-  assert.ok(impactSrc.includes("Math.min(384, remaining)"), "past one pool burst the debris splits in chunks");
-  assert.ok(impactSrc.includes("colors: ctx?.faceColors ?? ctx?.colors ?? null,"), "the engine forwards the per-face wall colors");
-  assert.ok(impactSrc.includes("ids: ctx?.faceIds ?? ctx?.ids ?? null,"), "the engine forwards the per-face block ids");
-  assert.ok(impactSrc.includes("centers,"), "the debris spreads over every exposed face");
-  assert.ok(impactSrc.includes("follow: true,"), "the debris burst pins to the vessel");
+  assert.ok(!impactSrc.includes("faceCentroid"), "no debris geometry survives in the engine");
+  assert.ok(!impactSrc.includes("ctx.debrisFaces"), "no debris sample rides the impact ctx");
+  assert.ok(!impactSrc.includes("ctx?.debrisCount"), "no debris budget rides the impact ctx");
+  assert.ok(!impactSrc.includes("faceColors"), "no per-face colors ride the impact ctx");
   assert.ok(rocketSrc.includes("shiftFollowDebris(origin.x - shiftPrev.x, origin.y - shiftPrev.y, origin.z - shiftPrev.z);"), "every flight tick carries the live debris");
-  assert.ok(rocketSrc.includes("ids,"), "the flush passes the ids alongside the colors");
-  assert.ok(rocketSrc.includes("if (id == null && !srgbOverride) return null;"), "unmapped ids stay parallel, gray fallback downstream");
+  assert.ok(!rocketSrc.includes("measure: averageBlockColor"), "the measure moved to the frame flush, not the carve record");
+  assert.ok(debrisSrc.includes("if (id == null && !srgbOverride) return null;"), "unmapped ids stay parallel, gray fallback downstream");
   assert.ok(impactSrc.includes("layer.wallColors ? (ctx.colors ?? []).filter(Boolean) : null"), "wall-colors layers read the destroyed blocks");
-  assert.ok(impactSrc.includes("bowFront(ctx, layer)"), "the bow fire leads the debris");
+  assert.ok(impactSrc.includes("bowFront(ctx, layer)"), "the bow fire leads the burst");
   const parts = readFileSync(fileURLToPath(new URL("../../../src/fx/particles.js", import.meta.url)), "utf8");
   assert.ok(parts.includes("export function applyBaseVel(vx, vy, vz, baseVel)"), "the velocity helper is exported");
+  const partsDebris = parts.slice(parts.indexOf("export function emitDebris("));
+  assert.ok(partsDebris.includes("Math.min(384, remaining)"), "past one pool burst the debris splits in chunks");
+  assert.ok(partsDebris.includes("let centers = plan.centers, colors = plan.colors, ids = plan.ids;"), "the emitter forwards the planned wall colors");
+  assert.ok(partsDebris.includes("baseVel,\n      colors,\n      ids,"), "the emitter forwards the planned block ids");
+  assert.ok(partsDebris.includes("centers,"), "the debris spreads over every planned slot");
   assert.ok(parts.includes("baseVel = null,"), "every spawner accepts a base velocity");
   assert.ok(parts.includes("f.mesh.position.x += (f.vel?.[0] ?? 0) * dt;"), "the flash shell drifts too");
   assert.ok(parts.includes("colors[i % colors.length]"), "each debris cube reads its own wall color");
-  assert.ok(rocketSrc.includes("debrisUsesRegistry(id) ? BLOCK_DEBRIS_COLORS[id] : (averageBlockColor(id) ?? BLOCK_DEBRIS_COLORS[id])"), "registry-first families read the palette, the rest the measured texels");
+  assert.ok(debrisSrc.includes("debrisUsesRegistry(id) ? BLOCK_DEBRIS_COLORS[id]"), "registry-first families read the palette");
+  assert.ok(debrisSrc.includes("measure ? measure(id) : null"), "the rest read the measured texels through the injected reader");
   const texSrc = readFileSync(fileURLToPath(new URL("../../../src/core/textures.js", import.meta.url)), "utf8");
   assert.ok(texSrc.includes("export function averageBlockColor(id)"), "the measured wall color is exported");
   assert.ok(texSrc.includes('typeof document === "undefined"'), "headless falls back to the registry");
@@ -667,6 +674,8 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
     assert.ok(rgb.length === 3 && rgb.every((v) => v >= 0 && v <= 1), `color ${id} is a unit rgb triple`);
   }
   const main = readFileSync(fileURLToPath(new URL("../../../main.js", import.meta.url)), "utf8");
+  assert.ok(main.includes("o.follow = true"), "the carve flush pins the cubes to the vessel");
+  assert.ok(main.includes("o.measure = averageBlockColor"), "the flush measures the texels through the shared reader");
   assert.ok(!main.includes("rocketflymul"), "no rocket multiplier param survives");
   assert.ok(!main.includes("setRocketMul"), "no rocket multiplier wiring survives");
   assert.ok(!main.includes("cycleDebrisGain"), "no brightness cursor wiring survives");

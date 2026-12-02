@@ -57,6 +57,30 @@ export function noteFlowerPlaceShared(x, y, z, v, a) {
   flowerAngles[dim].set(k, a);
 }
 
+// Petal hues per variant, 0..1 sRGB triples in FLOWER_VARIANTS order (the
+// multicolor entry holds all eight quadrant hues). Mirrors the 0..255
+// `petals` in render/flowers.js — update both if the registry gains, loses,
+// or repaints a variant (same convention as FLOWER_WEIGHTS above).
+const FLOWER_PETAL_COLORS = [
+  [[232, 30, 52]],
+  [[56, 106, 252]],
+  [[248, 188, 16]],
+  [[16, 204, 186]],
+  [[252, 112, 10]],
+  [[176, 66, 250]],
+  [[232, 30, 52], [252, 112, 10], [248, 188, 16], [78, 210, 64], [16, 204, 186], [56, 106, 252], [176, 80, 250], [252, 90, 196]],
+];
+
+// The petal color(s) of the placed bloom: one triple for the six single-hue
+// variants, all eight for the multicolor one — so debris throws the
+// flower's own hues instead of the generic yellow icon. Missing entries
+// fall back to variant 0, like the mesher reads.
+export function flowerPetalColors(x, y, z) {
+  const v = flowerVariantAt(x, y, z);
+  const hues = FLOWER_PETAL_COLORS[v] ?? FLOWER_PETAL_COLORS[0];
+  return hues.map(([r, g, b]) => [r / 255, g / 255, b / 255]);
+}
+
 // Pure reads for the mesher: missing entries fall back to variant 0 / angle
 // 0 instead of rolling, so rebuilds never compute anything.
 export function flowerVariantAt(x, y, z) {

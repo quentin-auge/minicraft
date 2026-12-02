@@ -12,7 +12,7 @@
 //   ROCKET_FX_DEFAULT_MERGE     the shipped footprint merge threshold
 //
 // A layer is { kind, place, ...props }. `kind` picks the renderer (flash /
-// burst / debris), `place` picks the geometry (faces, faceCentroid,
+// burst), `place` picks the geometry (faces,
 // planeRing, hullShell, nozzles, point). The engine reads
 // the props and the palette roles, never a name: a new effect is a
 // registry entry.
@@ -201,22 +201,22 @@ export const CARVE_DEBRIS_HALF = 3;
 // above the hull base where the effect anchors (the touchdown dust sits on
 // the ground, the hull dust a body-height up).
 export const ROCKET_FX_EFFECTS = {
-  // The walls a carve exposed: a fixed bow fire ahead of the nose, one
-  // voxel-debris burst per exposed face in the destroyed walls' own colors,
-  // and a shock ring lying in the plane of the dominant contact normal, so
-  // a wall hit throws its ring across the wall. The fire leads, the debris
-  // follows through it, all at the true face positions (bbox–obstacle
+  // The walls a carve exposed: a fixed bow fire ahead of the nose and a
+  // shock ring lying in the plane of the dominant contact normal, so a
+  // wall hit throws its ring across the wall. The cubes left the engine
+  // for the unified debris emitter (see fx/debris.js); fire and ring anchor
+  // on the same tick of shaft at the true face positions (bbox–obstacle
 // intersections). Each layer carries a variant tag (`tag`); the
 // `CARVE_IMPACT_VARIANTS` registry picks which tags play (one shipped look,
 // new looks are registry entries).
   impact: {
     key: "impact",
-    label: "Debris + shock",
+    label: "Fire + shock",
     curve: "impact",
     layers: [
       {
         // Fixed bow fire ahead of the debris: a wide fireball thrown at the
-        // bow, particle-only so the wall-colored debris stays readable.
+        // bow, particle-only so the wall-colored cubes stay readable.
         // Fixed numbers (no speed input anywhere), the emitter velocity
         // alone drifts it with the vessel. Depth-tested, behind the cubes.
         kind: "burst",
@@ -235,18 +235,6 @@ export const ROCKET_FX_EFFECTS = {
         fillRadius: 1.5,
         additive: true,
         foreground: false,
-      },
-      {
-        // Instanced voxel debris thrown off every exposed face, tinted per
-        // face with the destroyed wall's own colors (see
-        // ctx.faceColors/ctx.faceIds in rocketimpact.js).
-        kind: "debris",
-        place: "faceCentroid",
-        tag: "debris",
-        count: 120,
-        life: 1.0,
-        radius: 1.6,
-        scale: { count: "count", radius: "size" },
       },
       {
         // Flat expanding shock ring around the impact: sparks spreading
@@ -392,13 +380,14 @@ export const ROCKET_FX_EFFECTS = {
 };
 
 // The carve impact variants: each names the layer tags that play —
-// untagged layers (none in `impact` today) always play. One shipped look;
-// a new look is another registry entry.
+// untagged layers (none in `impact` today) always play. The cubes left the
+// engine for the unified debris emitter (see fx/debris.js), so one shipped
+// look remains; a new look is another registry entry.
 export const CARVE_IMPACT_VARIANTS = {
-  fireCubesRing: { key: "fireCubesRing", label: "Fire + cubes + ring", tags: ["fire", "debris", "ring"] },
+  fireRingOnly: { key: "fireRingOnly", label: "Fire + ring", tags: ["fire", "ring"] },
 };
-export const CARVE_IMPACT_VARIANT_ORDER = ["fireCubesRing"];
-export const CARVE_IMPACT_VARIANT_DEFAULT = "fireCubesRing";
+export const CARVE_IMPACT_VARIANT_ORDER = ["fireRingOnly"];
+export const CARVE_IMPACT_VARIANT_DEFAULT = "fireRingOnly";
 
 // The factors of a curve at a normalized input t (0 .. 1): the count, size,
 // span, lifetime and shake the layers scale by. The intensity knob scales
@@ -610,12 +599,10 @@ export function exposedFaces(cells, isSolidAt, opts = {}) {
 export const FX_LAYER_KINDS = {
   flash: { props: ["life", "size", "growth"], bools: [] },
   burst: { props: ["count", "life", "size", "gravity", "speedMin", "speedMax", "up"], bools: ["additive", "foreground"], triples: ["variance"] },
-  debris: { props: ["count", "life", "radius"], bools: [] },
 };
 
 export const FX_PLACES = {
   faces: { props: [], sprays: true },
-  faceCentroid: { props: [], sprays: false },
   bowFront: { props: ["lead"], sprays: true },
   planeRing: { props: ["radius", "steps", "nudge"], sprays: true },
   hullShell: { props: ["pad", "steps", "rows", "dirY", "dirScale", "span"], sprays: true },

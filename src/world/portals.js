@@ -28,7 +28,7 @@ import { AIR, PORTAL, OBSIDIAN, TNT, MEGA_TNT, ULTRA_TNT, isLiquid } from "../co
 import { materialsFor } from "../core/textures.js";
 import { DIMENSION_KEYS, dim, dimBound, key, keyXYZ, getBlock, isSolid } from "../core/store.js";
 import { dimFloorY, dimSpec } from "./dimensions.js";
-import { registerHaloSource } from "../render/halobake.js";
+import { registerHaloSource, noteHaloSourceChanged } from "../render/halobake.js";
 import {
   FILL_FLIGHT_FADE, fillBox, frameRingCells as ringCellsOf, ridingFills,
   rideSigFromKey,
@@ -97,7 +97,12 @@ export let portalDirty = true;
 function trackFrame(x, y, z, id) {
   const k = key(x, y, z);
   const set = frameSets[dim];
-  if (isFrameBlock(id)) set.add(k);
+  const was = set.has(k);
+  const is = isFrameBlock(id);
+  // A frame joining or leaving the source set tints or un-tints its
+  // neighbours: the chunks around it rebuild with the new bake.
+  if (was !== is) noteHaloSourceChanged(x, y, z);
+  if (is) set.add(k);
   else set.delete(k);
   // Frame membership changed: this block's own gather is stale.
   gatherCacheFor(dim).delete(k);

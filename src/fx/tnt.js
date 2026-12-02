@@ -33,6 +33,8 @@ import { pos, vel, setOnGround, addPlayerKnockback } from "../player/physics.js"
 import { computeMegaLaunch, megaFlyShove } from "../core/launch.js";
 import { flyOn } from "../player/fly.js";
 import { spawnBurst, spawnBurstBatch, spawnFlash, spawnFlashBatch, spawnFireballBatch, sharedFlashGeo, initBandShell, updateBandShell, hideBandShell, spawnDense, denseCount, noteDenseSpawn, resetDenseFx, flushDense } from "./particles.js";
+import { recordBreak } from "./debris.js";
+import { flowerPetalColors } from "../world/flowers.js";
 import { PALETTES } from "./palettes.js";
 import { clearCellState } from "../world/clearcell.js";
 import { dressNoteBreak } from "../world/dress.js";
@@ -2141,8 +2143,12 @@ function clearCell(x, y, z, touched) {
   // A carved pine cell trims its garlands (overlay-only: no remesh needed,
   // the dress pass rebuilds from the dirty flag).
   dressNoteBreak(dim, x, y, z, id);
+  // A bloom carries its petal hues — read before the clear below drops the
+  // variant, so the debris throws the flower's own colors.
+  const flowerColors = id === FLOWER ? flowerPetalColors(x, y, z) : null;
   clearCellState(x, y, z, id, clearTntCell);
   setBlock(x, y, z, AIR);
+  recordBreak(x, y, z, id, { colors: flowerColors, cause: "blast" });
   if (y >= MOON_MIN_Y) noteMoonDirty(); // deferred across band wipes (see explodeBand)
   if (touched) touched.push([x, y, z]);
   return true;
@@ -2682,7 +2688,9 @@ function carvePoolCellContents(x, y, z, kind, touched, pool) {
   // reverting to the default green.
   if (setBlock(x, y, z, AIR)) {
     dressNoteBreak(dim, x, y, z, bid);
+    const flowerColors = bid === FLOWER ? flowerPetalColors(x, y, z) : null;
     clearCellState(x, y, z, bid, clearTntCell);
+    recordBreak(x, y, z, bid, { colors: flowerColors, cause: "blast" });
     touched.push([x, y, z]);
   }
 }
