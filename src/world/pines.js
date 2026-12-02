@@ -20,7 +20,7 @@
 // Per-dimension state (growths, reservations, plantings) pauses with the
 // dimension like runs/pending and survives retain-dimension portal trips.
 import { AIR, DIRT, LOG, LEAVES } from "../core/blocks.js";
-import { DIMENSION_KEYS, dim, getBlock, setBlock, key, isCellProtected } from "../core/store.js";
+import { DIMENSION_KEYS, dim, getBlock, setBlock, key, isCellProtected, beginBulkWrite, endBulkWrite } from "../core/store.js";
 import { clearCellState } from "./clearcell.js";
 import { snowZoneBodyAt } from "./planets.js";
 
@@ -67,14 +67,23 @@ function pineCellKey(dimName, x, y, z) {
 }
 
 // Crown layer widths, bottom-up without the apex: m <= 1 is apex + two 3x3
-// levels, otherwise 1 plus paired runs widening from the base.
+// levels, otherwise 1 plus paired runs widening from the base. Pure in m,
+// so one frozen copy is shared (callers only read).
+const widthsCache = new Map();
 export function pineLayerWidths(m) {
-  if (m <= 1) return [1, 3, 3];
-  const ws = [1];
-  for (let k = 1; k <= m; k++) {
-    const w = 2 * k + 1;
-    const n = 3 + Math.floor((m - k) / 2);
-    for (let i = 0; i < n; i++) ws.push(w);
+  let ws = widthsCache.get(m);
+  if (!ws) {
+    if (m <= 1) ws = [1, 3, 3];
+    else {
+      ws = [1];
+      for (let k = 1; k <= m; k++) {
+        const w = 2 * k + 1;
+        const n = 3 + Math.floor((m - k) / 2);
+        for (let i = 0; i < n; i++) ws.push(w);
+      }
+    }
+    Object.freeze(ws);
+    widthsCache.set(m, ws);
   }
   return ws;
 }
@@ -85,8 +94,13 @@ export function pineTrunkE0(m) {
 }
 
 // Center-out square spiral over a (2h+1)^2 level, same rotational sense
-// everywhere so the builder circles the tree level by level.
+// everywhere so the builder circles the tree level by level. Pure in h
+// (h <= 8: levels, layers, and every pickPineDims attempt share them), so
+// results memoize — callers only iterate.
+const spiralCache = new Map();
 export function pineSpiralOrder(h) {
+  const hit = spiralCache.get(h);
+  if (hit) return hit;
   const cells = [];
   const seen = new Set();
   const total = (2 * h + 1) * (2 * h + 1);
@@ -104,6 +118,7 @@ export function pineSpiralOrder(h) {
     const d = dirs[leg % 4], len = (leg >> 1) + 1;
     for (let i = 0; i < len && cells.length < total; i++) { x += d[0]; z += d[1]; take(x, z); }
   }
+  spiralCache.set(h, cells);
   return cells;
 }
 
@@ -113,8 +128,31 @@ export function pineSummit(y, m, e) {
 
 // Full build order: trunk bottom-up, then the 1x1+3x3 core + apex, then
 // alternating outer rings top-down / bottom-up. s tags the phase
-// (0 = trunk, 3 = core, 5.. = rings).
+// (0 = trunk, 3 = core, 5.. = rings). Pure in (x,y,z,m,e): every caller
+// (fit scans, growth records, dress indexes, trims) rebuilds the same list
+// independently, so one frozen copy per key is shared (bounded LRU).
+// Callers only read cells — frozen to fail loudly otherwise.
+const cellsCache = new Map();
+const CELLS_CACHE_MAX = 64;
 export function pineCellsFor(x, y, z, m, e) {
+  const k = x + "," + y + "," + z + "," + m + "," + e;
+  const hit = cellsCache.get(k);
+  if (hit) {
+    cellsCache.delete(k);
+    cellsCache.set(k, hit);
+    return hit;
+  }
+  const cells = pineCellsForUncached(x, y, z, m, e);
+  for (const c of cells) Object.freeze(c);
+  Object.freeze(cells);
+  cellsCache.set(k, cells);
+  if (cellsCache.size > CELLS_CACHE_MAX) {
+    const oldest = cellsCache.keys().next();
+    if (!oldest.done) cellsCache.delete(oldest.value);
+  }
+  return cells;
+}
+function pineCellsForUncached(x, y, z, m, e) {
   const cells = [];
   const ws = pineLayerWidths(m);
   const summit = pineSummit(y, m, e);
@@ -291,6 +329,20 @@ export function pineEligible(dimName, x, y, z, rand = Math.random) {
   return { ok: true, dims };
 }
 
+// Dry-tick fast path for a face-complete draw: the stored dims revalidate
+// with a single fit (dirt base, spacing memory, same crown) instead of a
+// full pickPineDims cascade. Returns the dims when they still fit, else
+// null — the caller falls back to the full scan, so a surviving fit keeps
+// its draw and every other case reads exactly like a fresh check.
+export function pineRefit(dimName, x, y, z, dims) {
+  if (!dims || dimName !== "over") return null;
+  if (getBlock(x, y, z) !== DIRT) return null;
+  if (pineNearBlocked(dimName, x, y, z)) return null;
+  const owner = pineSoilKey(dimName, x, y, z);
+  if (!pineFits(x, y, z, dims.m, dims.e, owner, dimName)) return null;
+  return dims;
+}
+
 // One pine write (stump, trunk, foliage): protected cells persist — the
 // growth skips them and continues above. Anything else is overwritten with
 // the replaced block's associated state cleared (glow, flower, soak, TNT
@@ -330,6 +382,11 @@ export function pineStartGrowth(dimName, x, y, z, dims) {
 export function tickPineGrowths(dt, dimName = dim) {
   const list = growths[dimName];
   if (!list?.length) return [];
+  // One revision bump for the whole tick (see store.js bulk guard): a phase
+  // writes several cells per frame, and per-cell bumps invalidate every
+  // revision-keyed cache (soak tours, mob legs) on every cell.
+  beginBulkWrite();
+  try {
   const touched = [];
   for (let gi = list.length - 1; gi >= 0; gi--) {
     const g = list[gi];
@@ -368,6 +425,9 @@ export function tickPineGrowths(dt, dimName = dim) {
     }
   }
   return touched;
+  } finally {
+    endBulkWrite();
+  }
 }
 
 export function pineGrowthsPending(dimName = dim) {

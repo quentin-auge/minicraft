@@ -70,6 +70,16 @@ export function spawnBurst(o) {
     // drifts with its moving emitter (see applyBaseVel).
     baseVel = null,
   } = o;
+  // Pooled Points reuse: a dead burst's geometry/material/Points come back
+  // here instead of disposing every cloud (reaction drips fire on every arm
+  // and settle). Match on capacity plus the material signature — visuals
+  // identical, only the allocation disappears. Bounded, scene-agnostic
+  // (re-added to the live scene on spawn).
+  const sig = size + "|" + (additive ? 1 : 0) + "|" + (foreground ? 1 : 0);
+  const pooled = takePooledBurst(count, sig);
+  const positions = pooled ? pooled.positions : new Float32Array(count * 3);
+  const colors = pooled ? pooled.colors : new Float32Array(count * 3);
+  const vel = pooled ? pooled.vel : new Float32Array(count * 3);
   let axis = null, right = null, upAxis = null, cosSpread = Math.cos(spread);
   if (direction) {
     const b = coneBasis(direction);
@@ -77,9 +87,6 @@ export function spawnBurst(o) {
     right = new THREE.Vector3(b.right[0], b.right[1], b.right[2]);
     upAxis = new THREE.Vector3(b.upAxis[0], b.upAxis[1], b.upAxis[2]);
   }
-  const positions = new Float32Array(count * 3);
-  const colors = new Float32Array(count * 3);
-  const vel = new Float32Array(count * 3);
   for (let i = 0; i < count; i++) {
     let px = x, py = y, pz = z;
     if (fillRadius > 0) {
@@ -131,20 +138,57 @@ export function spawnBurst(o) {
         colors[i * 3 + j] = Math.min(1, Math.max(0, color[j] + Math.random() * variance[j]));
     }
   }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-  const mat = new THREE.PointsMaterial({
-    size, vertexColors: true, transparent: true, depthWrite: false,
-    depthTest: !foreground,
-    blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
-  });
-  const pts = new THREE.Points(geo, mat);
-  pts.frustumCulled = false;
-  if (renderOrder !== undefined) pts.renderOrder = renderOrder;
-  else if (foreground) pts.renderOrder = 998;
+  let geo, mat, pts;
+  if (pooled) {
+    ({ geo, mat, pts } = pooled);
+    geo.setDrawRange(0, count);
+    geo.attributes.position.needsUpdate = true;
+    geo.attributes.color.needsUpdate = true;
+  } else {
+    geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    mat = new THREE.PointsMaterial({
+      size, vertexColors: true, transparent: true, depthWrite: false,
+      depthTest: !foreground,
+      blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+    });
+    pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    if (renderOrder !== undefined) pts.renderOrder = renderOrder;
+    else if (foreground) pts.renderOrder = 998;
+  }
   sceneRef.add(pts);
-  bursts.push({ pts, vel, life, max: life, gravity });
+  bursts.push({ pts, vel, life, max: life, gravity, poolSig: sig, poolCap: positions.length / 3 });
+}
+
+// Dead-burst freelist for spawnBurst (see above): bounded, scene-agnostic,
+// reused only on matching capacity + material signature.
+const BURST_POOL_MAX = 24;
+const burstPool = [];
+function takePooledBurst(count, sig) {
+  let best = -1;
+  for (let i = 0; i < burstPool.length; i++) {
+    const e = burstPool[i];
+    if (e.sig !== sig || e.cap < count) continue;
+    if (best < 0 || e.cap < burstPool[best].cap) best = i;
+  }
+  if (best < 0) return null;
+  const [e] = burstPool.splice(best, 1);
+  return {
+    positions: e.geo.attributes.position.array,
+    colors: e.geo.attributes.color.array,
+    vel: e.vel,
+    geo: e.geo, mat: e.mat, pts: e.pts,
+  };
+}
+function returnBurstToPool(b) {
+  if (burstPool.length >= BURST_POOL_MAX) return false;
+  burstPool.push({
+    geo: b.pts.geometry, mat: b.pts.material, pts: b.pts, vel: b.vel,
+    cap: b.poolCap, sig: b.poolSig,
+  });
+  return true;
 }
 
 // Batched burst: one Points cloud shared by many simultaneous blast centers
@@ -839,6 +883,11 @@ export function prewarmBursts() {
   const seed = { x: 0.5, y: -100, z: 0.5, count: 1, life: 0.05, size: 0.18 };
   spawnBurst({ ...seed, additive: true, foreground: true });
   spawnBurst({ ...seed, additive: false });
+  // Drip-spec seed (reaction drips: count 14, size 0.22, additive, downward):
+  // it dies into the freelist, so the first real soak arm/settle reuses the
+  // pooled geometry/material instead of allocating + uploading on the pour
+  // frame. Same pixels — only the allocation disappears.
+  spawnBurst({ x: 0.5, y: -100, z: 0.5, count: 14, life: 0.05, size: 0.22, gravity: 22, additive: true, direction: [0, -1, 0], speedMin: 1, speedMax: 3, up: 0 });
   spawnBurstBatch({ centers: [[0.5, -100, 0.5]], directions: [[0, -1, 0]], count: 1, life: 0.05 });
   spawnFlash({ x: 0.5, y: -100, z: 0.5, life: 0.05 });
   spawnDebris({ x: 0.5, y: -100, z: 0.5, R: 1, count: 1, life: 0.05 });
@@ -969,8 +1018,10 @@ export function tickFx(dt) {
     b.life -= dt;
     if (b.life <= 0) {
       sceneRef.remove(b.pts);
-      b.pts.geometry.dispose();
-      b.pts.material.dispose();
+      if (!returnBurstToPool(b)) {
+        b.pts.geometry.dispose();
+        b.pts.material.dispose();
+      }
       bursts.splice(i, 1);
       continue;
     }

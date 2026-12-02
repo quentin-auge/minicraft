@@ -3,7 +3,7 @@
 // standard dwell-free growth path) and a bare control on the ground.
 import assert from "node:assert/strict";
 import { DIRT, LOG, LEAVES, MOON, AIR } from "../../../src/core/blocks.js";
-import { setDimension, resetWorld, setBlock, getBlock } from "../../../src/core/store.js";
+import { setDimension, resetWorld, setBlock, getBlock, worldRevision, beginBulkWrite, endBulkWrite } from "../../../src/core/store.js";
 import { generateMoon, findMoonSpawn } from "../../../src/world/moon.js";
 import { setPlanetSeed, planetBodyAtPlaced, MOON_SURFACE_Y } from "../../../src/world/planets.js";
 import {
@@ -13,7 +13,7 @@ import {
 } from "../../../src/world/pines.js";
 import {
   registerDress, dressEntries, dressNoteBreak, garlandPathFor, trimDress,
-  countUpperVisible, tickDress, takeDressDirty, resetDress, setDressSeed,
+  countUpperVisible, tickDress, takeDressDirtySoils, resetDress, setDressSeed,
   refreshDressStars, hasMoonStar,
   starRidePin, starRevolve, noteStarPlatforms, STAR_SPIN,
 } from "../../../src/world/dress.js";
@@ -65,7 +65,7 @@ assert.ok(entry.reveal > 0 && entry.starT > 0, "reveal/star countdowns armed");
 assert.equal([...dressEntries("over")].length, 1, "one dressed pine");
 tickDress(2, "over");
 assert.ok(entry.reveal === 0 && entry.starT === 0, "countdowns elapse on sim time");
-assert.equal(takeDressDirty("over"), true, "reveal marks dirty");
+assert.equal(takeDressDirtySoils("over").progress.length, 1, "reveal marks dirty");
 // 3b. Star presence cache: the moon pine shows a star in Moon Voronoi.
 refreshDressStars("over");
 assert.equal(entry.star, true, "star cached once countdowns elapse");
@@ -166,6 +166,47 @@ assert.equal(starRidePin("over", 30.5, 100.0, 20.5, -1, false), null, "off-disc 
     const d = pickPineDims(40, 30, 40, "test", "over", lcg(500 + i));
     assert.ok(!d || d.m <= PINE_MAX_M, "ground crown within ground max");
   }
+}
+
+// 11. Per-soil dirty sets (incremental render rebuild): structural changes
+// invalidate all, breaks only their own soil, countdowns only mark
+// progress (cached paths reused, matrices rewritten with the reveal gate).
+{
+  const e2 = registerDress("over", c.x, c.y, c.z, c.m, c.e);
+  assert.ok(e2, "re-registered for dirty-set checks");
+  const reg = takeDressDirtySoils("over");
+  assert.equal(reg.all, true, "register invalidates all");
+  tickDress(0.1, "over");
+  const counting = takeDressDirtySoils("over");
+  assert.equal(counting.all, false, "countdown does not invalidate all");
+  assert.equal(counting.soils.length, 0, "countdown recomputes no path");
+  assert.equal(counting.progress.length, 1, "countdown marks its own progress");
+  const leaf = pineCellsFor(e2.x, e2.y, e2.z, e2.m, e2.e)
+    .find((cc) => cc.id === LEAVES && getBlock(cc.x, cc.y, cc.z) === LEAVES);
+  assert.ok(leaf, "standing leaf for the break check");
+  setBlock(leaf.x, leaf.y, leaf.z, AIR);
+  assert.equal(dressNoteBreak("over", leaf.x, leaf.y, leaf.z, LEAVES), true, "leaf break noted");
+  const brk = takeDressDirtySoils("over");
+  assert.equal(brk.all, false, "leaf break does not invalidate all");
+  assert.equal(brk.soils.length, 1, "leaf break dirties its own soil");
+  setBlock(e2.x, e2.y, e2.z, AIR);
+  assert.equal(dressNoteBreak("over", e2.x, e2.y, e2.z, LOG), true, "soil break noted");
+  assert.equal(takeDressDirtySoils("over").all, true, "soil loss invalidates all");
+}
+
+// 12. Bulk revision guard: a growth tick's worth of writes bumps once.
+{
+  const r0 = worldRevision;
+  beginBulkWrite();
+  setBlock(9001, 5, 9001, DIRT);
+  setBlock(9001, 6, 9001, LOG);
+  setBlock(9002, 5, 9001, LEAVES);
+  endBulkWrite();
+  assert.equal(worldRevision, r0 + 1, "three bulk writes bump once");
+  setBlock(9001, 5, 9001, AIR);
+  setBlock(9001, 6, 9001, AIR);
+  setBlock(9002, 5, 9001, AIR);
+  assert.equal(worldRevision, r0 + 4, "unbulk writes bump each");
 }
 
 console.log("PASS dress");

@@ -7,7 +7,7 @@ import { setDimension, resetWorld, setBlock, getBlock, protectCell } from "../..
 import {
   PINE_MIN_M, PINE_MAX_M,
   pineLayerWidths, pineTrunkE0, pineSpiralOrder, pineSummit, pineCellsFor,
-  pineFits, pickPineDims, pineEligible, pineStartGrowth, tickPineGrowths,
+  pineFits, pickPineDims, pineEligible, pineRefit, pineStartGrowth, tickPineGrowths,
   pineGrowthsPending, clearPinesDim, resetPines, pineSoilKey,
 } from "../../../src/world/pines.js";
 import { setCellClearTntHook } from "../../../src/world/clearcell.js";
@@ -215,4 +215,27 @@ console.log("PASS reset clears");
   assert.equal(getBlock(0, trunkYs[0], 0), LOG, "protected: below still grows");
   assert.equal(getBlock(0, trunkYs[trunkYs.length - 1], 0), LOG, "protected: above still grows");
   console.log("PASS protected persists");
+}
+// --- dry-tick refit: stored draw revalidates with a single fit ---
+{
+  fresh();
+  floor(-20, -20, 20, 20);
+  setBlock(0, 1, 0, DIRT);
+  const elig = pineEligible("over", 0, 1, 0, mulberry32(7));
+  assert.ok(elig.ok, "refit: eligible before growth");
+  assert.deepEqual(pineRefit("over", 0, 1, 0, elig.dims), elig.dims, "refit: open soil keeps its draw");
+  // A stone block inside the stored crown refuses the refit.
+  const target = pineCellsFor(0, 1, 0, elig.dims.m, elig.dims.e).find((c) => c.id === LEAVES);
+  setBlock(target.x, target.y, target.z, STONE);
+  assert.equal(pineRefit("over", 0, 1, 0, elig.dims), null, "refit: filled crown refuses");
+  setBlock(target.x, target.y, target.z, AIR);
+  assert.deepEqual(pineRefit("over", 0, 1, 0, elig.dims), elig.dims, "refit: healed crown fits again");
+  // Spacing memory (a second growth in flight) refuses the refit too.
+  setBlock(1, 1, 0, DIRT);
+  assert.ok(pineStartGrowth("over", 1, 1, 0, elig.dims), "refit: neighbour growth starts");
+  assert.equal(pineRefit("over", 0, 1, 0, elig.dims), null, "refit: neighbour growth blocks");
+  // Non-dirt and other dimensions refuse.
+  assert.equal(pineRefit("over", 0, 1, 0, null), null, "refit: no dims refuses");
+  assert.equal(pineRefit("end", 0, 1, 0, elig.dims), null, "refit: other dims refuse");
+  console.log("PASS refit keeps its draw");
 }

@@ -1350,10 +1350,25 @@ function cellOverlapsBody(cx, cy, cz, px, py, pz, hw, h) {
 // movement). Returns the moved count.
 export function shoveBodiesOutOfCells(cells, bodies) {
   if (!cells.length || !bodies.length) return 0;
+  // Exact AABB precheck: a body outside the written box can overlap no
+  // cell, so it skips the per-cell scan (same moved set, same exits).
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (const c of cells) {
+    if (c[0] < minX) minX = c[0];
+    if (c[1] < minY) minY = c[1];
+    if (c[2] < minZ) minZ = c[2];
+    if (c[0] > maxX) maxX = c[0];
+    if (c[1] > maxY) maxY = c[1];
+    if (c[2] > maxZ) maxZ = c[2];
+  }
   let moved = 0;
   for (const b of bodies) {
     if (!b || !b.pos || b.alive === false) continue;
     if (!Number.isFinite(b.hw) || !Number.isFinite(b.h)) continue;
+    if (b.pos.x + b.hw <= minX || b.pos.x - b.hw >= maxX + 1 ||
+        b.pos.y + b.h <= minY || b.pos.y >= maxY + 1 ||
+        b.pos.z + b.hw <= minZ || b.pos.z - b.hw >= maxZ + 1) continue;
     let preferUp = false, embedded = false;
     for (const c of cells) {
       const id = getBlock(c[0], c[1], c[2]);

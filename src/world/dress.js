@@ -48,20 +48,29 @@ const fromKeys = (make) => Object.fromEntries(DIMENSION_KEYS.map((k) => [k, make
 const dressed = fromKeys(() => new Map());
 const dressBroken = fromKeys(() => new Map());
 const dressCells = fromKeys(() => new Map());
-const dressDirty = fromKeys(() => false);
+// Per-dimension dirty state: structural changes (register/unregister)
+// invalidate every entry, breaks only their own soil, reveal/star
+// countdowns only mark progress. The render pass recomputes paths/trims
+// solely for structural soils and reuses cached results for the rest —
+// a counting pine rewrites instance matrices with a fresh reveal gate but
+// never repays path+trim, so the 1.15 s reveal costs no per-frame storm.
+const dressDirty = fromKeys(() => ({ all: false, soils: new Set(), prog: new Set() }));
 
-function markDirty(dimName) {
-  dressDirty[dimName] = true;
+function markDirty(dimName, soil, kind) {
+  if (soil === undefined) dressDirty[dimName].all = true;
+  else if (kind === "prog") dressDirty[dimName].prog.add(soil);
+  else dressDirty[dimName].soils.add(soil);
 }
 
-export function dressNeedsRebuild(dimName) {
-  return !!dressDirty[dimName];
-}
-
-export function takeDressDirty(dimName) {
-  const d = !!dressDirty[dimName];
-  dressDirty[dimName] = false;
-  return d;
+// Drained per-soil dirty set for the incremental render rebuild: { all,
+// soils, progress } — all means recompute every entry, soils recompute
+// paths/trims (plus uncached newcomers), progress reuses cached paths and
+// only rewrites matrices with the new reveal gate.
+export function takeDressDirtySoils(dimName) {
+  const d = dressDirty[dimName];
+  const out = { all: !!d?.all, soils: d ? [...d.soils] : [], progress: d ? [...d.prog] : [] };
+  if (d) { d.all = false; d.soils.clear(); d.prog.clear(); }
+  return out;
 }
 
 export function dressEntries(dimName) {
@@ -117,20 +126,22 @@ export function dressNoteBreak(dimName, x, y, z, bid) {
     return true;
   }
   dressBroken[dimName].get(soil)?.add(x + "," + y + "," + z);
-  markDirty(dimName);
+  markDirty(dimName, soil);
   return true;
 }
 
 // Sim-time reveal/star countdowns (pause-safe, unlike master's wall clock).
 // Render reads entry.reveal for the bottom-up wrap and entry.starT for the
-// star spawn gate.
+// star spawn gate. Counting entries mark progress only — settled ones and
+// their cached paths rebuild nothing.
 export function tickDress(dt, dimName) {
-  let any = false;
   for (const entry of dressed[dimName]?.values() ?? []) {
-    if (entry.reveal > 0) { entry.reveal = Math.max(0, entry.reveal - dt); any = true; }
-    if (entry.starT > 0) { entry.starT = Math.max(0, entry.starT - dt); any = true; }
+    if (entry.reveal > 0 || entry.starT > 0) {
+      if (entry.reveal > 0) entry.reveal = Math.max(0, entry.reveal - dt);
+      if (entry.starT > 0) entry.starT = Math.max(0, entry.starT - dt);
+      markDirty(dimName, pineSoilKey(dimName, entry.x, entry.y, entry.z), "prog");
+    }
   }
-  if (any) markDirty(dimName);
 }
 
 // Crown radius at height: linear interpolation over the layer widths plus
@@ -488,7 +499,7 @@ export function clearDressDim(name) {
   dressed[name]?.clear();
   dressBroken[name]?.clear();
   dressCells[name]?.clear();
-  dressDirty[name] = false;
+  if (dressDirty[name]) { dressDirty[name].all = false; dressDirty[name].soils.clear(); dressDirty[name].prog.clear(); }
 }
 
 export function resetDress() {

@@ -2,7 +2,7 @@
 // only for exposed blocks. Rebuilds stay local via refreshBlocks().
 import * as THREE from "three";
 import { AIR, BLOCK_INFO, DIRT, FLOWER, GLASS, GLOWSTONE, isLiquid } from "../core/blocks.js";
-import { WORLD_RADIUS, CHUNK, renderDist, getBlock, topAt, colTopIdx, colOcc, dim, dimInfinite, chunkOf, ensureChunkArea, rimRefreshKeys, key, keyXYZ, frameBudgetScale } from "../core/store.js";
+import { WORLD_RADIUS, CHUNK, renderDist, getBlock, getBlockByKey, topAt, colTopIdx, colOcc, colTransp, colTops, dim, dimInfinite, chunkOf, ensureChunkArea, rimRefreshKeys, key, keyXYZ, KEY_STRIDE_X, KEY_STRIDE_Y, KEY_STRIDE_Z, frameBudgetScale } from "../core/store.js";
 import { createPocketCache, isPocketAir } from "../core/airpocket.js";
 import { queueCelestialKeys, takeCelestialBatch, dropQueued } from "./celestialQueue.js";
 import { materialsFor, liquidSurfaceMat, glowstoneMats, ghoststoneMats, setGhostOpacity } from "../core/textures.js";
@@ -15,6 +15,8 @@ import { variantMaterials, shellMaterial, shellGeometry, trackShellMaterial, syn
 import { selectBallInstances } from "../world/ultravol.js";
 import { regionOf, regionByKey } from "./regions.js";
 import { ORDERS } from "./orders.js";
+import { createPineQueue, PINE_LAG_CHUNKS } from "./pinequeue.js";
+export { PINE_LAG_CHUNKS };
 
 const boxGeo = new THREE.BoxGeometry(1, 1, 1);
 const dummy = new THREE.Object3D();
@@ -276,6 +278,9 @@ export function initRenderer(scene) {
 // Y faces first: surface cells (the majority of meshed blocks) expose upward
 // and return on the first test; interior cells pay all six either way.
 const EXPOSE_DIRS = [[0, 1, 0], [0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]];
+// Key-arithmetic twin of EXPOSE_DIRS: neighbor key = center key + offset,
+// no re-encoding. Same order (Y faces first), same exposure rule.
+const EXPOSE_OFF = EXPOSE_DIRS.map(([dx, dy, dz]) => dx * KEY_STRIDE_X + dy * KEY_STRIDE_Y + dz * KEY_STRIDE_Z);
 
 // Static bounds for chunk meshes: every instance sits inside its chunk
 // column, so one conservative sphere replaces per-mesh computation at build
@@ -291,10 +296,9 @@ function stampStatic(mesh, x0, x1, z0, z1, top, bottom, pad = 0) {
   mesh.matrixAutoUpdate = false;
 }
 
-function isExposed(x, y, z) {
-  for (let i = 0; i < EXPOSE_DIRS.length; i++) {
-    const d = EXPOSE_DIRS[i];
-    const n = getBlock(x + d[0], y + d[1], z + d[2]);
+function isExposedByKey(ck) {
+  for (let i = 0; i < EXPOSE_OFF.length; i++) {
+    const n = getBlockByKey(ck + EXPOSE_OFF[i]);
     if (n === AIR) return true;
     const info = BLOCK_INFO[n];
     if (!info || !info.opaque) return true;
@@ -321,6 +325,8 @@ export function beginDispose() {
   // frozen, streaming gated), and every cache below repopulates on build.
   cullVersion++;
   chunkVersions.clear();
+  pendingBuild.clear(); // sliced walks belong to the old world, like meshes
+  pendingInvalid.clear();
   celestialPending.clear(); // queued body chunks belong to the old world
   suspendedBuilt.clear(); // geometry-only chunks are gone; nothing to re-tint
   topMaxCache.clear();
@@ -347,6 +353,9 @@ export function disposeSome(count) {
   while (disposeKeys.length && n < count) {
     const ck = disposeKeys.pop();
     n++;
+    lastRebuildAt.delete(ck);
+    lastRebuildCost.delete(ck);
+    clearPending(ck);
     const meshes = chunkMeshes.get(ck);
     if (meshes) {
       for (const m of meshes.values()) { sceneRef.remove(m); m.dispose(); }
@@ -365,6 +374,9 @@ export function disposeSome(count) {
 
 function disposeChunk(ck) {
   topMaxCache.delete(ck);
+  lastRebuildAt.delete(ck);
+  lastRebuildCost.delete(ck);
+  clearPending(ck);
   bumpVersion(ck); // an evicted chunk drops the real mesh: proxies follow it
   // A chunk rebuilt or evicted mid-fade drops its fade entries: the clones
   // die with the meshes, steady state never holds one.
@@ -401,6 +413,8 @@ export function purgeChunkQueues(ck) {
   const qi = chunkQueue.indexOf(ck);
   if (qi >= 0) chunkQueue.splice(qi, 1);
   pendingRefresh.delete(ck);
+  pendingPineRefresh.delete(ck);
+  clearPending(ck);
   celestialPending.delete(ck);
 }
 
@@ -507,6 +521,7 @@ function compactInstances(mesh, keep) {
 // wipes carve adjacent survivors and need real rebuilds.
 export function filterChunkBall(cx, cz, ball) {
   const ck = cx + "_" + cz;
+  dropPending(ck); // in-place compaction supersedes any walked state
   if (fadingCks.has(ck)) return false;
   const meshes = chunkMeshes.get(ck);
   if (!meshes) return true; // nothing rendered: already void
@@ -535,36 +550,112 @@ export function filterChunkBall(cx, cz, ball) {
   return true;
 }
 
-export function rebuildChunk(cx, cz, fade = false) {
-  const ck = cx + "_" + cz;
-  // Streaming dims (Nether sea): neighbours must exist before border faces
-  // are read, else a liquid-liquid boundary emits a seam against default AIR
-  // and the already-built neighbour is never revisited. Ensuring the 3x3
-  // keeps this build exact; only neighbours adjacent to freshly generated
-  // voxels refresh (surgical: rebuilding anything else replays an identical
-  // mesh at full cost while holes wait).
-  const fresh = ensureChunkArea(cx, cz, 1);
-  if (fresh.length) {
-    for (const fk of fresh) topMaxCache.delete(fk);
-    const rim = rimRefreshKeys(fresh, ck, (k) => chunkMeshes.has(k));
-    for (const nk of rim) topMaxCache.delete(nk);
-    if (rim.length) queueRefreshKeys(rim);
+// Time-sliced rebuilds: walk frame N, build frame N+1. A single dense
+// rebuild costs 10-15 ms (walk 4-8 + build 6-9) — past any per-drain
+// budget, since one started rebuild always runs to completion. Splitting
+// bounds each frame's share: the walk only reads voxels (cheap to repeat),
+// the build allocates meshes and uploads buffers. Only chunks whose walk
+// alone exceeds SLICE_WALK_MS (or whose last full rebuild exceeded
+// SLICE_TOTAL_MS) split; everything else builds synchronously the same
+// frame, so cheap edits never gain latency.
+const pendingBuild = new Map(); // ck -> walk record awaiting its build frame
+const pendingInvalid = new Map(); // ck -> consecutive invalidation count (starvation guard)
+const PENDING_INVALID_MAX = 5; // re-walk at most this often before one sync rebuild
+// A requeue supersedes a sliced walk whose voxels may have changed: drop the
+// pending record so the next drain re-walks from live voxels. Counted —
+// after PENDING_INVALID_MAX consecutive drops the drain builds synchronously
+// once instead of re-walking forever (unbuilt chunks under continuous
+// writes would otherwise never converge).
+function dropPending(ck) {
+  if (pendingBuild.delete(ck)) pendingInvalid.set(ck, (pendingInvalid.get(ck) || 0) + 1);
+}
+// Teardown / supersede paths: forget in-flight slices without counting them
+// as churn (the chunk is gone, rebuilt synchronously, or fully requeued).
+function clearPending(ck) {
+  pendingBuild.delete(ck);
+  pendingInvalid.delete(ck);
+}
+const SLICE_WALK_MS = 3; // walk longer than this defers the build one frame
+const SLICE_TOTAL_MS = 6; // known-expensive chunks always split
+function sliceThresholds() {
+  const s = frameBudgetScale();
+  return [SLICE_WALK_MS * s, SLICE_TOTAL_MS * s];
+}
+// Voxel fingerprint over the chunk: occupancy count + column tops. Compared
+// between walk and build; any add/remove/reshape re-walks instead of
+// building stale lists. Same-count replaces slip through — but those always
+// requeue the chunk (all gameplay writers notify), which drops the pending
+// record first, so the fingerprint is only a second net.
+function fingerprintChunk(x0, x1, z0, z1) {
+  let n = 0, t = 0;
+  const occMap = colOcc[dim], topsMap = colTops[dim];
+  for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) {
+    const ci = colTopIdx(x, z);
+    const o = occMap.get(ci);
+    if (o) n += o.size;
+    t += topsMap.get(ci) ?? 0;
   }
-  topMaxCache.delete(ck);
-  disposeChunk(ck);
-  bumpVersion(ck); // the fresh mesh covers every proxied cell of this chunk
-  const B = clipBound();
-  const x0 = Math.max(cx * CHUNK, -B);
-  const x1 = Math.min(cx * CHUNK + CHUNK - 1, B);
-  const z0 = Math.max(cz * CHUNK, -B);
-  const z1 = Math.min(cz * CHUNK + CHUNK - 1, B);
-  const perId = new Map();
-  const variantCells = new Map(); // variant key -> marked cells
-  const flowers = [];
-  const glows = [];
-  const liquids = new Map();
-  const liquidsIn = new Map();
-  const liquidsPocket = new Map();
+  return { n, t };
+}
+function shouldSlice(ck, walkMs) {
+  const [sw, st] = sliceThresholds();
+  if (walkMs > sw) return true;
+  const est = lastRebuildCost.get(ck);
+  return est !== undefined && est > st;
+}
+// Walk phase of a rebuild: ensure voxels, walk columns, bake halo tints.
+// Returns a build record, or null when the chunk is empty (registered
+// inline — nothing to defer). Never touches live meshes: the old mesh stays
+// visible until finishChunkBuild swaps it, so a deferred build never opens
+// a hole.
+function walkChunk(cx, cz, deadline = Infinity, prev = null) {
+  const ck = cx + "_" + cz;
+  // A completed record never resumes (the drain finishes those directly);
+  // treat it as a fresh walk rather than misreading its missing cursor.
+  if (prev && prev.done) prev = null;
+  const tSeg0 = performance.now();
+  // Resume a sliced walk: keep the accumulated lists and continue at the
+  // saved column. Only fresh walks ensure voxels (resume would requeue the
+  // rim pointlessly — generation already happened) — and a resumed walk is
+  // always fresh by construction, since any touch drops its record first.
+  let x0, x1, z0, z1;
+  let perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket;
+  let chunkTop, chunkBottom;
+  let walkMsPrev = 0, startCol = 0;
+  const occMap = colOcc[dim], transpMap = colTransp[dim];
+  if (prev) {
+    ({ x0, x1, z0, z1, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, chunkTop, chunkBottom, walkMs: walkMsPrev } = prev);
+    startCol = prev.nextCol;
+    topMaxCache.delete(ck);
+  } else {
+    // Streaming dims (Nether sea): neighbours must exist before border faces
+    // are read, else a liquid-liquid boundary emits a seam against default AIR
+    // and the already-built neighbour is never revisited. Ensuring the 3x3
+    // keeps this build exact; only neighbours adjacent to freshly generated
+    // voxels refresh (surgical: rebuilding anything else replays an identical
+    // mesh at full cost while holes wait).
+    const fresh = ensureChunkArea(cx, cz, 1);
+    if (fresh.length) {
+      for (const fk of fresh) topMaxCache.delete(fk);
+      const rim = rimRefreshKeys(fresh, ck, (k) => chunkMeshes.has(k));
+      for (const nk of rim) topMaxCache.delete(nk);
+      if (rim.length) queueRefreshKeys(rim);
+    }
+    topMaxCache.delete(ck);
+    const B = clipBound();
+    x0 = Math.max(cx * CHUNK, -B);
+    x1 = Math.min(cx * CHUNK + CHUNK - 1, B);
+    z0 = Math.max(cz * CHUNK, -B);
+    z1 = Math.min(cz * CHUNK + CHUNK - 1, B);
+    perId = new Map();
+    variantCells = new Map(); // variant key -> marked cells
+    flowers = [];
+    glows = [];
+    liquids = new Map();
+    liquidsIn = new Map();
+    liquidsPocket = new Map();
+    chunkTop = -1; chunkBottom = Infinity;
+  }
   const liquidMaps = [liquids, liquidsIn, liquidsPocket];
   const pocketCache = createPocketCache();
   const pushQuad = (map, id, quad) => {
@@ -575,25 +666,51 @@ export function rebuildChunk(cx, cz, fade = false) {
   // Column tops for this build: chunkTop/chunkBottom bound every mesh
   // sphere; restTop (highest rest cell, folded up from each partition
   // below) drives the fog-cull box of the rest group.
-  let chunkTop = -1, chunkBottom = Infinity;
-  let restTop = -1, restBottom = Infinity;
-
-  for (let x = x0; x <= x1; x++) {
-    for (let z = z0; z <= z1; z++) {
+  // Linear column order, resumable: the drain caps each visit by the clock
+  // and resumes at nextCol on the next one, so no single frame pays a whole
+  // dense walk.
+  const nx = x1 - x0 + 1, nz = z1 - z0 + 1;
+  const nCols = nx * nz;
+  for (let li = startCol; li < nCols; li++) {
+    // At least one column per call: the drain loop always terminates (by
+    // deadline or by completion), so a sliced walk can never spin in place.
+    if (li !== startCol && (li & 3) === 0 && performance.now() > deadline) {
+      return { ck, wx: cx, wz: cz, x0, x1, z0, z1, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, chunkTop, chunkBottom, walkMs: walkMsPrev + (performance.now() - tSeg0), done: false, nextCol: li };
+    }
+    const x = x0 + ((li / nz) | 0), z = z0 + (li % nz);
       // Sparse column walk: only occupied cells are visited (ascending, as
       // before), so tall builds cost by blocks instead of height.
-      const occ = colOcc[dim].get(colTopIdx(x, z));
+      const ci = colTopIdx(x, z);
+      const occ = occMap.get(ci);
       if (!occ) continue;
+      // Buried fast path: neighbor occupancy for this column, read once.
+      // A cell whose six neighbors are all occupied and opaque draws
+      // nothing (exposure needs an air or transparent neighbor) — skipping
+      // it is exact, and interior cells are the large majority in relief.
+      const t = transpMap.get(ci);
+      const oxN = occMap.get(colTopIdx(x + 1, z)), txN = transpMap.get(colTopIdx(x + 1, z));
+      const oxP = occMap.get(colTopIdx(x - 1, z)), txP = transpMap.get(colTopIdx(x - 1, z));
+      const ozN = occMap.get(colTopIdx(x, z + 1)), tzN = transpMap.get(colTopIdx(x, z + 1));
+      const ozP = occMap.get(colTopIdx(x, z - 1)), tzP = transpMap.get(colTopIdx(x, z - 1));
       // Unsorted walk: instance order inside a mesh has no visual effect, so
       // the per-column sort was pure rebuild cost (tall Moon columns worst).
       for (const y of occ) {
-        const id = getBlock(x, y, z);
+        if (occ.has(y + 1) && !(t && t.has(y + 1)) &&
+            occ.has(y - 1) && !(t && t.has(y - 1)) &&
+            oxN && oxN.has(y) && !(txN && txN.has(y)) &&
+            oxP && oxP.has(y) && !(txP && txP.has(y)) &&
+            ozN && ozN.has(y) && !(tzN && tzN.has(y)) &&
+            ozP && ozP.has(y) && !(tzP && tzP.has(y))) continue;
+        // One key per cell: self + six exposure reads share it by offset
+        // instead of re-encoding x/y/z seven times.
+        const bk = key(x, y, z);
+        const id = getBlockByKey(bk);
         if (!BLOCK_INFO[id]) continue;
         if (y > chunkTop) chunkTop = y;
         if (y < chunkBottom) chunkBottom = y;
         if (id === FLOWER) { flowers.push([x, y, z]); continue; }
         if (id === GLOWSTONE) {
-          if (isExposed(x, y, z)) glows.push([x, y, z]);
+          if (isExposedByKey(bk)) glows.push([x, y, z]);
           continue;
         }
         if (isLiquid(id)) {
@@ -613,7 +730,7 @@ export function rebuildChunk(cx, cz, fade = false) {
           }
           continue;
         }
-        if (!isExposed(x, y, z)) continue;
+        if (!isExposedByKey(bk)) continue;
         // Settled reaction variants (wet soil): drawn in their own look,
         // never in the block's plain bucket. Only marked cells pay the
         // lookup; everything else keeps the old path bit-for-bit.
@@ -630,13 +747,46 @@ export function rebuildChunk(cx, cz, fade = false) {
         if (!arr) { arr = []; perId.set(id, arr); }
         arr.push([x, y, z]);
       }
-    }
   }
   if (!perId.size && !variantCells.size && !flowers.length && !glows.length && !liquidMaps.some((m) => m.size)) {
     // Keep empty chunks registered as built so deferred edits can remesh them.
+    // Disposed here, not deferred: there is no build to split, and the old
+    // meshes must go now so the empty registration is exact.
+    disposeChunk(ck);
+    bumpVersion(ck);
     chunkMeshes.set(ck, new Map());
-    return;
+    const nowE = performance.now();
+    const totalMs = walkMsPrev + (nowE - tSeg0);
+    lastRebuildAt.set(ck, nowE);
+    lastRebuildCost.set(ck, totalMs);
+    return null;
   }
+  const tintMap = (perId.size || variantCells.size) ? bakeHaloTint(dim, x0, x1, z0, z1, chunkBottom, chunkTop) : null;
+  // Halo suspended (still-hold bridge stroke): this chunk built geometry-only
+  // and needs a tint pass on release. Tracked only when a bake would have run.
+  if ((perId.size || variantCells.size) && isHaloSuspended()) suspendedBuilt.add(ck);
+  const fp = fingerprintChunk(x0, x1, z0, z1);
+  const walkMs = walkMsPrev + (performance.now() - tSeg0);
+  return { ck, wx: cx, wz: cz, x0, x1, z0, z1, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, chunkTop, chunkBottom, tintMap, fpN: fp.n, fpT: fp.t, suspended: isHaloSuspended(), walkMs, done: true };
+}
+// Build phase of a rebuild: dispose the old meshes, write instance buffers,
+// register the new meshes. Runs the frame after a long walk (time-sliced)
+// or immediately for cheap chunks. Re-walks inline if voxels or halo state
+// changed meanwhile, so a deferred build never lands stale data.
+function finishChunkBuild(rec, fade) {
+  const fp = fingerprintChunk(rec.x0, rec.x1, rec.z0, rec.z1);
+  let r = rec;
+  if (fp.n !== rec.fpN || fp.t !== rec.fpT || rec.suspended !== isHaloSuspended()) {
+    const fresh = walkChunk(rec.wx, rec.wz);
+    if (!fresh) return; // went empty meanwhile (walkChunk registered it)
+    r = fresh;
+  }
+  const tBuild0 = performance.now();
+  const { ck } = r;
+  disposeChunk(ck);
+  bumpVersion(ck); // the fresh mesh covers every proxied cell of this chunk
+  const { wx: cx, wz: cz, x0, x1, z0, z1, chunkTop, chunkBottom, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, tintMap } = r;
+  let restTop = -1, restBottom = Infinity;
   const meshes = new Map();
   // Non-region meshes share one static group per chunk so the whole ground
   // content culls as a unit when it sits past the fog (the Moon case).
@@ -648,6 +798,17 @@ export function rebuildChunk(cx, cz, fade = false) {
   const tintScratch = new THREE.Color();
   const buildBoxes = (list, mats, tintMap, geo = boxGeo, pad = 0) => {
     const mesh = new THREE.InstancedMesh(geo, mats, list.length);
+    // Presence scan first: buckets no halo source reaches skip per-instance
+    // color writes AND the color buffer entirely (uncolored instances read
+    // white, matching the old explicit white writes exactly). Tinted buckets
+    // pay one fused matrix + color pass instead of two full passes.
+    let tinted = false;
+    if (tintMap && tintMap.size) {
+      for (let i = 0; i < list.length; i++) {
+        const c = list[i];
+        if (tintMap.has(key(c[0], c[1], c[2]))) { tinted = true; break; }
+      }
+    }
     // Translation-only instances: write the column-major matrix directly
     // instead of composing through the shared dummy Object3D.
     const a = mesh.instanceMatrix.array;
@@ -657,30 +818,26 @@ export function rebuildChunk(cx, cz, fade = false) {
       a[o + 4] = 0; a[o + 5] = 1; a[o + 6] = 0; a[o + 7] = 0;
       a[o + 8] = 0; a[o + 9] = 0; a[o + 10] = 1; a[o + 11] = 0;
       a[o + 12] = list[i][0] + 0.5; a[o + 13] = list[i][1] + 0.5; a[o + 14] = list[i][2] + 0.5; a[o + 15] = 1;
-    }
-    mesh.instanceMatrix.needsUpdate = true;
-    // Baked halo: untinted instances read white (no-op multiply), so the
-    // color buffer only exists on meshes a source actually reaches. Shared
-    // materials stay shared — three keys programs per object state, not per
-    // material, so tinted and untinted chunks coexist on one material.
-    if (tintMap && tintMap.size) {
-      for (let i = 0; i < list.length; i++) {
-        const t = tintMap.get(list[i][0] + "," + list[i][1] + "," + list[i][2]);
+      if (tinted) {
+        const c = list[i];
+        const t = tintMap.get(key(c[0], c[1], c[2]));
         if (t) mesh.setColorAt(i, tintScratch.setRGB(t[0], t[1], t[2]));
         else mesh.setColorAt(i, tintScratch.setRGB(1, 1, 1));
       }
-      mesh.instanceColor.needsUpdate = true;
     }
+    mesh.instanceMatrix.needsUpdate = true;
+    // Shared materials stay shared — three keys programs per object state,
+    // not per material, so tinted and untinted chunks coexist on one
+    // material. Integer store keys on both sides: the old "x,y,z" concat
+    // allocated a string per instance per rebuild (hundreds of KB of
+    // garbage on big relief chunks).
+    if (tinted) mesh.instanceColor.needsUpdate = true;
     stampStatic(mesh, x0, x1, z0, z1, chunkTop, chunkBottom, pad);
     return mesh;
   };
   // One halo map per chunk build: sources are read R past the chunk in every
   // axis, so border cells pick up their neighbor chunk's sources too. Skipped
   // when the chunk holds no tintable blocks (glowstone-only chunks).
-  const tintMap = (perId.size || variantCells.size) ? bakeHaloTint(dim, x0, x1, z0, z1, chunkBottom, chunkTop) : null;
-  // Halo suspended (still-hold bridge stroke): this chunk built geometry-only
-  // and needs a tint pass on release. Tracked only when a bake would have run.
-  if ((perId.size || variantCells.size) && isHaloSuspended()) suspendedBuilt.add(ck);
   for (const [id, list] of perId) {
     const { rest, groups, restTop: rt, restBottom: rb } = partitionRegion(id, list);
     if (rt > restTop) restTop = rt;
@@ -853,6 +1010,18 @@ export function rebuildChunk(cx, cz, fade = false) {
   }
   cullVersion++;
   chunkMeshes.set(ck, meshes);
+  pendingInvalid.delete(ck); // built: any earlier churn is resolved
+  // Explicit total: the walk ran on an earlier frame, so a wall-clock delta
+  // from here would undercount — add the recorded walk time instead.
+  const nowB = performance.now();
+  lastRebuildAt.set(ck, nowB);
+  lastRebuildCost.set(ck, r.walkMs + (nowB - tBuild0));
+}
+export function rebuildChunk(cx, cz, fade = false) {
+  const ck = cx + "_" + cz;
+  clearPending(ck);
+  const rec = walkChunk(cx, cz);
+  if (rec) finishChunkBuild(rec, fade);
 }
 
 // Transient per-chunk fade-in: chunks that materialize inside the visible
@@ -862,7 +1031,13 @@ export function rebuildChunk(cx, cz, fade = false) {
 // materials are restored and the clones disposed — steady state keeps zero
 // clones, and only a few chunks ever fade at once. Region meshes are
 // excluded (their reveal owns opacity).
+// Storm guard: a rebuild storm (growth + blasts + streaming in dense areas)
+// would stack hundreds of transient clones whose fades restart faster than
+// FADE_T — pure draw calls, uploads and program binds for zero visual
+// benefit (nothing stays still long enough to read the fade). Past the cap
+// chunks build opaque instead: identical steady state, bounded storm cost.
 const FADE_T = 0.35;
+const FADE_STORM_MAX = 8;
 const fading = []; // { ck, cx, cz, mesh, shared, clones:[{m, base}], t }
 const fadingCks = new Set(); // chunk keys with an active time fade
 // Clone a mesh's materials for opacity blending (shared base kept for
@@ -880,6 +1055,7 @@ function cloneMats(mesh) {
   return { shared, clones };
 }
 function fadeChunkIn(ck, cx, cz, group) {
+  if (fadingCks.size >= FADE_STORM_MAX && !fadingCks.has(ck)) return;
   for (const mesh of group.children) {
     const { shared, clones } = cloneMats(mesh);
     for (const c of clones) c.m.opacity = 0;
@@ -1137,7 +1313,10 @@ export function streamChunks(px, pz, eyeY = TERRAIN_REF_Y, fogFar = Infinity) {
     disposeChunk(ck);
   }
   for (let i = chunkQueue.length - 1; i >= 0; i--) {
-    if (dropQueued(chunkQueue[i], keep, (ck) => pinnedChunks.has(ck), (ck) => chunkMeshes.has(ck))) chunkQueue.splice(i, 1);
+    if (dropQueued(chunkQueue[i], keep, (ck) => pinnedChunks.has(ck), (ck) => chunkMeshes.has(ck))) {
+      clearPending(chunkQueue[i]);
+      chunkQueue.splice(i, 1);
+    }
   }
   const queued = new Set(chunkQueue);
   const missing = [];
@@ -1273,17 +1452,46 @@ export function maybeStream(px, pz, eyeY = TERRAIN_REF_Y, fogNear = 0, fogFar = 
   // farther out waits its turn, and the fog guard still caps visibility on
   // whatever remains missing. Streaming remesh requests drain first under
   // their own sub-budget (steady frames keep the old 6 ms total).
-  const behind = (chunkQueue.length + pendingRefresh.size) > 0 &&
-    nearestMissingDist(px, eyeY, pz) <= fogFar;
+  const missingDist = (chunkQueue.length + pendingRefresh.size + pendingPineRefresh.size) > 0 ?
+    nearestMissingDist(px, eyeY, pz) : Infinity;
+  const behind = missingDist <= fogFar;
   // Single-point tuning: behind splits the 16 ms total, steady the 6 ms.
-  if (pendingRefresh.size) drainPendingRefresh(px, eyeY, pz, behind ? CHUNK_BEHIND_BUDGET_MS / 2 : 2);
+  // Global rebuild cap: every drain below enforces its own budget, but one
+  // max-size rebuild per drain still stacks (walk + build ≈ 10 ms each).
+  // The combined spend is capped per frame — priority order pine, refresh,
+  // celestial, chunk — so a growth burst spreads over frames instead of
+  // spiking one. Queues only ever hold legitimately dirty chunks, so the
+  // deferred work converges a few frames later under the same budgets.
+  const streamTotalMs = (behind ? CHUNK_BEHIND_BUDGET_MS : 8) * frameBudgetScale();
+  const tDrains = performance.now();
+  if (pendingPineRefresh.size) {
+    drainPineRefresh(px, eyeY, pz, behind ? CHUNK_BEHIND_BUDGET_MS / 2 : PINE_REMESH_BUDGET_MS);
+  }
+  if (pendingRefresh.size) {
+    drainPendingRefresh(px, eyeY, pz, behind ? CHUNK_BEHIND_BUDGET_MS / 2 : 2);
+  }
+  const spentSync = performance.now() - tDrains;
   // Celestial first (slack-budgeted, cheap shell chunks), then the window
   // queue with whatever budget remains — steady frames never pay more than
   // the old total, fast ascents converge instead of popping late.
-  const spentCelestial = drainCelestial(px, pz, behind ? CELESTIAL_DRAIN_BEHIND_MS : CELESTIAL_DRAIN_MS, lx, lz, fr);
+  const spentCelestial = drainCelestial(px, pz, Math.max(0, Math.min(behind ? CELESTIAL_DRAIN_BEHIND_MS : CELESTIAL_DRAIN_MS, streamTotalMs - spentSync)), lx, lz, fr);
   if (chunkQueue.length) {
-    const remain = Math.max(1, (behind ? CHUNK_BEHIND_BUDGET_MS / 2 : CHUNK_BUDGET_MS - 2) - spentCelestial);
-    drainChunkQueue(false, remain, px, pz, fr);
+    // Steady mode yields entirely once higher-priority drains spent the
+    // frame (no 1 ms floor: one more rebuild would stack onto the spike).
+    // Behind mode keeps the floor so fast movement always converges.
+    const floor = behind ? 1 : 0;
+    const remain = Math.max(floor, Math.min((behind ? CHUNK_BEHIND_BUDGET_MS / 2 : CHUNK_BUDGET_MS - 2) - spentCelestial, streamTotalMs - spentSync - spentCelestial));
+    // Est-gated chunk drain (steady only): the queue is nearest-first, so the
+    // front chunk is what would build now. If higher-priority drains already
+    // spent the frame AND that chunk doesn't fit what's left, skip this frame
+    // instead of stacking another rebuild onto the spike. Unknown chunks
+    // (never built) always run — convergence never stalls on missing data.
+    let skipChunk = false;
+    if (!behind && remain > 0 && spentSync + spentCelestial > STEADY_SPENT_MS) {
+      const est = lastRebuildCost.get(chunkQueue[0]);
+      if (est !== undefined && est * REBUILD_COST_MARGIN > remain) skipChunk = true;
+    }
+    if (remain > 0 && !skipChunk) drainChunkQueue(false, remain, px, pz, fr);
   }
   // Clear-bubble guard: anything still queued inside the clear bubble would
   // pop in plain sight, so it builds synchronously no matter the budget.
@@ -1312,6 +1520,15 @@ export function maybeStream(px, pz, eyeY = TERRAIN_REF_Y, fogNear = 0, fogFar = 
 }
 
 const CHUNK_BUDGET_MS = 6;
+// Est-gated chunk drain (steady mode only): a known-expensive next chunk is
+// skipped when the frame already spent past STEADY_SPENT_MS in higher-priority
+// drains *and* the chunk cannot fit the remaining budget — one started
+// rebuild always runs past it, and the bad-frame stacks are exactly
+// drainPine + drainChunk + render landing together. The spent threshold is
+// what prevents starvation: idle frames always build, so a dense chunk only
+// ever waits for quieter frames (or behind mode, which bypasses the gate).
+const REBUILD_COST_MARGIN = 1.25; // headroom for run-to-run variance
+const STEADY_SPENT_MS = 4;
 // Fade radius (chunks): streaming builds past it appear instantly. The
 // 0.35 s fade hides pops up close; past ~4 chunks a pop is sub-pixel (and
 // fog-covered), while fading costs a transparent see-through phase per
@@ -1343,11 +1560,50 @@ export function drainChunkQueue(all, budgetMs = CHUNK_BUDGET_MS, px, pz, fr = FA
   }
   if (!chunkQueue.length) return;
   const deadline = all ? Infinity : performance.now() + budgetMs * frameBudgetScale();
+  const sliceMs = sliceThresholds()[0];
   while (chunkQueue.length && (all || performance.now() < deadline)) {
     const ck = chunkQueue.shift();
     if (chunkMeshes.has(ck)) continue;
     const [wx, wz] = parseChunkKey(ck);
-    rebuildChunk(wx, wz, nearBuild(px, pz, wx, wz, fr));
+    // Loading/teardown path: build whole chunks synchronously, same as
+    // before — the overlay hides the cost, convergence wants throughput.
+    if (all) { rebuildChunk(wx, wz, nearBuild(px, pz, wx, wz, fr)); continue; }
+    // Invalidated too many times in a row (voxels churn under every walk):
+    // rebuild synchronously once instead of re-walking forever. Bounded and
+    // rare — and always terminates with a fresh mesh.
+    const inv = pendingInvalid.get(ck) || 0;
+    if (inv >= PENDING_INVALID_MAX) {
+      pendingInvalid.delete(ck);
+      rebuildChunk(wx, wz, nearBuild(px, pz, wx, wz, fr));
+      continue;
+    }
+    // Resume a sliced walk, or start a fresh column-budgeted one. The walk
+    // itself is capped per frame; only a finished build may still overrun
+    // (single meshes, bounded by the global stream cap). Deferral is capped
+    // at one extra frame per chunk (rec.deferred): without the cap, a chunk
+    // whose estimate never drops under the slice threshold would defer
+    // forever instead of converging.
+    const sliceTo = Math.min(deadline, performance.now() + sliceMs);
+    let rec = pendingBuild.get(ck);
+    if (rec) {
+      pendingBuild.delete(ck);
+      if (!rec.done) {
+        rec = walkChunk(wx, wz, sliceTo, rec);
+        if (!rec) continue;
+        if (!rec.done) { pendingBuild.set(ck, rec); chunkQueue.unshift(ck); continue; }
+      }
+    } else {
+      rec = walkChunk(wx, wz, sliceTo, null);
+      if (!rec) continue;
+      if (!rec.done) { pendingBuild.set(ck, rec); chunkQueue.unshift(ck); continue; }
+    }
+    if (!rec.deferred && shouldSlice(ck, rec.walkMs)) {
+      rec.deferred = true;
+      pendingBuild.set(ck, rec);
+      chunkQueue.unshift(ck);
+      continue;
+    }
+    finishChunkBuild(rec, nearBuild(px, pz, wx, wz, fr));
   }
 }
 
@@ -1467,8 +1723,46 @@ export function queueRefreshBlocks(coords, liquidCells) {
   for (const [x, y, z] of coords) {
     // Same halo range as refreshBlocks: the budgeted drain covers the rim.
     // Liquid transitions take the narrow range via editKeys above.
-    for (const ck of editKeys(x, y, z, narrow)) pendingRefresh.add(ck);
+    for (const ck of editKeys(x, y, z, narrow)) { dropPending(ck); pendingRefresh.add(ck); }
   }
+}
+// Pine growths write a few cells every sim frame for seconds, potentially
+// across several dense chunks at once: their own queue with its own budget,
+// drained before the shared one, so a multi-pine growth never wedges behind
+// TNT/chain/rocket remeshes and pops in late. Growth pacing reads the queue
+// depth (pineGrowthPace below): voxels never run ahead of meshes by more
+// than a bounded lag — growth slows instead of popping.
+const pendingPineRefresh = createPineQueue();
+// Per-chunk rebuild stamps, shared by the drains: lastRebuildAt powers the
+// same-frame dupe drop (two drains must never replay the same post-tick
+// voxels twice), lastRebuildCost powers the window-queue slicing decision
+// below (known-expensive initial builds split walk and build across frames).
+const lastRebuildAt = new Map(); // ck -> performance.now() of last rebuild
+const lastRebuildCost = new Map(); // ck -> ms of last rebuildChunk
+// Steady budget for the pine drain: a dense chunk rebuild runs ~5-15 ms,
+// so this covers a sparse chunk per frame and yields the rest to the sim.
+export const PINE_REMESH_BUDGET_MS = 4;
+// Pause growth writes past this many queued pine chunks (~2+ dense rebuild
+// frames of lag): bounded pop-in, growth resumes when drained. The live
+// control is pineGrowthPace below (proportional); this threshold is its
+// full-stop end.
+export function queuePineRefresh(coords, halo = true) {
+  for (const [x, y, z] of coords) {
+    // Narrow (columnKeys) unless the halo tint may have changed: pine
+    // writes are LOG/LEAVES, never halo sources themselves, so neighbor
+    // exposure is fully covered by the old adjacent-chunk rule and the
+    // tint is identical — unless a glowstone was added or crushed this
+    // tick, in which case keep the halo fan-out.
+    const keys = halo ? haloKeys(x, z) : columnKeys(x, z);
+    for (const ck of keys) { dropPending(ck); pendingPineRefresh.add(ck); }
+  }
+}
+// Proportional growth pacing: full rate on a drained queue, easing to a
+// standstill past the lag threshold. Same bounded pop-in as a hard gate,
+// but a saturated remesher reads as a smoothly slower growth instead of
+// stop-go stutter — the sim multiplies its tick by this (0..1).
+export function pineGrowthPace() {
+  return pendingPineRefresh.pace();
 }
 // Chunk keys ("cx_cz") built while the halo was suspended (still-hold bridge
 // stroke): the geometry is current but the tint is missing. Drained by the
@@ -1482,9 +1776,8 @@ export function takeSuspendedBuilt() {
   return out;
 }
 export function queueRefreshKeys(keys) {
-  for (const ck of keys) pendingRefresh.add(ck);
-}
-// Chunk range touched by an edit's baked halo: sources up to haloRadius()
+  for (const ck of keys) { dropPending(ck); pendingRefresh.add(ck); }
+}// Chunk range touched by an edit's baked halo: sources up to haloRadius()
 // away re-tint this chunk's border cells, so every chunk intersecting the R
 // square around (x, z) rebuilds. R < CHUNK keeps this at 1..4 chunks.
 // Unioned with the old adjacent-chunk exposure rule, so border edits keep
@@ -1500,25 +1793,44 @@ function haloKeys(x, z) {
   for (const ck of columnKeys(x, z)) if (!out.includes(ck)) out.push(ck);
   return out;
 }
-function drainPendingRefresh(px, eyeY, pz, budgetMs) {
-  if (!pendingRefresh.size) return;
-  const deadline = performance.now() + budgetMs * frameBudgetScale();
+function drainPendingRefresh(px, eyeY, pz, budgetMs, queue = pendingRefresh) {
+  if (!queue.size) return;
+  const t0 = performance.now();
+  const deadline = t0 + budgetMs * frameBudgetScale();
   const scored = [];
-  for (const ck of pendingRefresh) {
+  for (const ck of queue) {
     const [wx, wz] = parseChunkKey(ck);
     scored.push([chunkDist3(px, eyeY, pz, wx, wz), ck, wx, wz]);
   }
   scored.sort((a, b) => a[0] - b[0]);
-  pendingRefresh.clear();
+  queue.clear();
   for (const [, ck, wx, wz] of scored) {
     if (performance.now() > deadline) {
-      pendingRefresh.add(ck); // over budget: back to the queue, order be damned
+      queue.add(ck); // over budget: back to the queue, order be damned
       continue;
     }
-    // Built → rebuild now; queued → the build drain covers it; unknown →
-    // drop (streamChunks re-queues if it enters the window).
-    if (chunkMeshes.has(ck)) rebuildChunk(wx, wz);
+    const lastBuilt = lastRebuildAt.get(ck);
+    // Same-frame dupe: another drain already rebuilt this chunk from the
+    // same post-tick voxels — rebuilding again replays an identical mesh.
+    if (lastBuilt !== undefined && lastBuilt >= t0) continue;
+    // Built → synchronous rebuild; queued → the build drain covers it;
+    // unknown → drop (streamChunks re-queues if it enters the window).
+    // Deliberately NOT time-sliced or throttled here: growth edits and
+    // chain strokes re-touch the same chunks every tick, so a deferred or
+    // coalesced build would lag whole growth stages behind the voxels and
+    // the pine would pop crown-by-crown instead of growing block by block.
+    // Slicing lives only in the window build queue (one-shot initial
+    // builds), where nothing requeues the same chunk every frame.
+    if (!chunkMeshes.has(ck)) continue;
+    rebuildChunk(wx, wz);
   }
+}
+
+// Pine drain: same mechanics over the pine queue, own budget (see
+// PINE_REMESH_BUDGET_MS). Runs before the shared drain — growth cells are
+// the freshest voxels on screen.
+export function drainPineRefresh(px, eyeY, pz, budgetMs) {
+  drainPendingRefresh(px, eyeY, pz, budgetMs, pendingPineRefresh);
 }
 
 export function chunkCount() {

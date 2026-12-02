@@ -117,6 +117,19 @@ export function keyXYZ(k) {
 
 export const colTopIdx = (x, z) => (x + KEY_OFF) * KEY_MZ + (z + KEY_OFF);
 
+// Neighbor-key strides for hot loops (mesher walk, exposure tests): adding
+// these to a block key reaches the neighbor without re-encoding x/y/z
+// (two multiplies + call overhead saved per read). Exact: keys stay well
+// under 2^53, so small-offset addition never loses integer precision.
+export const KEY_STRIDE_X = KEY_XSTRIDE;
+export const KEY_STRIDE_Y = KEY_YSTRIDE;
+export const KEY_STRIDE_Z = 1;
+// Read by precomputed key: same result as getBlock(x, y, z), without the
+// key() call. Pair with the strides above for neighbor scans.
+export function getBlockByKey(k) {
+  return world.get(k) || AIR;
+}
+
 function makeColTops() {
   // Sparse: infinite dimensions roam far past any fixed array, and even the
   // overworld only fills 37k of 16M typed-array slots. Missing entry = 0.
@@ -198,6 +211,16 @@ function makeColOcc() {
   return new Map();
 }
 export const colOcc = fromKeys(() => makeColOcc());
+// Transparent occupancy: colTopIdx -> Set of y whose cell is NOT a known
+// opaque block (glass, liquids, leaves, unknown ids). The mesher walk skips
+// cells whose six neighbors are all occupied and opaque — exposure needs an
+// air or transparent neighbor, so those cells draw nothing (exact, no
+// visual change). Maintained beside colOcc by every writer below.
+export const colTransp = fromKeys(() => new Map());
+function isTranspCell(id) {
+  const info = BLOCK_INFO[id];
+  return !info || !info.opaque;
+}
 export const colLiqTop = fromKeys(() => new Map());
 const protectedCells = fromKeys(() => new Set());
 
@@ -205,6 +228,26 @@ export let dim = "over";
 export let world = worlds.over;
 // Invalidates read-only geometry caches after writes, resets and dimension switches.
 export let worldRevision = 0;
+// Bulk-write guard: inside a begin/endBulkWrite pair, per-cell revision
+// bumps collapse into a single bump at the end (consumers only test
+// revision equality, never the delta, so one bump per tick reads exactly
+// like N bumps from the same tick). Tick loops that write dozens of cells
+// per frame (pine growths) use it to stop invalidating every revision-keyed
+// cache on every cell.
+let revHold = 0;
+let revDirty = false;
+function noteWrite() {
+  if (revHold > 0) { revDirty = true; return; }
+  worldRevision++;
+}
+export function beginBulkWrite() {
+  revHold++;
+}
+export function endBulkWrite() {
+  if (revHold <= 0) return;
+  revHold--;
+  if (revHold === 0 && revDirty) { revDirty = false; worldRevision++; }
+}
 
 export function setDimension(name) {
   worldRevision++;
@@ -217,6 +260,7 @@ export function resetWorld(name) {
   worlds[name].clear();
   colTops[name].clear();
   colOcc[name].clear();
+  colTransp[name].clear();
   colLiqTop[name].clear();
   protectedCells[name].clear();
   if (dim === name) world = worlds[name];
@@ -283,15 +327,27 @@ export function getBlockIn(name, x, y, z) {
 export function setBlock(x, y, z, id) {
   const k = key(x, y, z);
   if (id === AIR && protectedCells[dim].has(k)) return false;
-  worldRevision++;
+  noteWrite();
   const ci = colTopIdx(x, z);
   const tops = colTops[dim];
   const occ = colOcc[dim];
+  const transp = colTransp[dim];
   if (id !== AIR) {
     world.set(k, id);
     let set = occ.get(ci);
     if (!set) { set = new Set(); occ.set(ci, set); }
     set.add(y);
+    if (isTranspCell(id)) {
+      let tset = transp.get(ci);
+      if (!tset) { tset = new Set(); transp.set(ci, tset); }
+      tset.add(y);
+    } else {
+      const tset = transp.get(ci);
+      if (tset) {
+        tset.delete(y);
+        if (!tset.size) transp.delete(ci);
+      }
+    }
     if (y > (tops.get(ci) ?? 0)) tops.set(ci, y);
     if (isLiquid(id)) {
       const lt = colLiqTop[dim];
@@ -305,6 +361,11 @@ export function setBlock(x, y, z, id) {
   if (set) {
     set.delete(y);
     if (!set.size) occ.delete(ci);
+  }
+  const tset = transp.get(ci);
+  if (tset) {
+    tset.delete(y);
+    if (!tset.size) transp.delete(ci);
   }
   if (y >= (tops.get(ci) ?? 0)) {
     let m = -KEY_OFF - 1;
@@ -339,10 +400,17 @@ export function fillColumn(x, z, y0, y1, id) {
   let set = occ.get(ci);
   if (!set) { set = new Set(); occ.set(ci, set); }
   const base = (x + KEY_OFF) * KEY_XSTRIDE + (z + KEY_OFF);
+  const transp = colTransp[dim];
+  const tc = isTranspCell(id);
+  let tset = transp.get(ci);
+  if (tc && !tset) { tset = new Set(); transp.set(ci, tset); }
   for (let y = y0; y <= y1; y++) {
     world.set(base + (y + KEY_OFF) * KEY_YSTRIDE, id);
     set.add(y);
+    if (tc) tset.add(y);
+    else if (tset) tset.delete(y);
   }
+  if (tset && !tset.size) transp.delete(ci);
   const tops = colTops[dim];
   if (y1 > (tops.get(ci) ?? 0)) tops.set(ci, y1);
   if (isLiquid(id)) {

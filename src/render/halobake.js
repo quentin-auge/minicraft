@@ -15,7 +15,7 @@
 // { key, radius, gain, max, positions, colorOf } and nothing else changes.
 // Three-free (plain maps and hex math) so worldgen and the headless harness
 // can use it; the mesher owns the THREE.Color scratch and the setColorAt loop.
-import { keyXYZ } from "../core/store.js";
+import { key, keyXYZ } from "../core/store.js";
 
 export const HALO_SOURCES = [];
 
@@ -74,12 +74,12 @@ function rgbOf(hex) {
   return t;
 }
 
-// Tint multipliers for the opaque cells of one chunk column, keyed
-// "x,y,z" like the mesher's instance lists. Null when no source reaches the
-// chunk (the mesher then skips instance colors entirely). yLo/yHi bound the
-// chunk's own instances; sources are read R past them in every axis. The
-// quadratic falloff mirrors the dynamic pool's decay 2, so baked and live
-// light read as one gradient.
+// Tint multipliers for the opaque cells of one chunk column, keyed by the
+// store voxel key (integer, no per-cell string garbage on either side).
+// Null when no source reaches the chunk (the mesher then skips instance
+// colors entirely). yLo/yHi bound the chunk's own instances; sources are
+// read R past them in every axis. The quadratic falloff mirrors the
+// dynamic pool's decay 2, so baked and live light read as one gradient.
 export function bakeHaloTint(name, x0, x1, z0, z1, yLo, yHi) {
   let out = null;
   let clamp = 0;
@@ -108,7 +108,7 @@ export function bakeHaloTint(name, x0, x1, z0, z1, yLo, yHi) {
             const d = Math.sqrt(d2);
             const w = (1 - d / R1) * (1 - d / R1) * spec.gain;
             if (!out) out = new Map();
-            const ck = x + "," + y + "," + z;
+            const ck = key(x, y, z);
             let t = out.get(ck);
             if (!t) { t = [1, 1, 1]; out.set(ck, t); }
             t[0] += w * cr; t[1] += w * cg; t[2] += w * cb;

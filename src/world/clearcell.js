@@ -28,8 +28,17 @@ export function setCellClearTntHook(fn) {
 // — the maps are keyed by cell, not by content, so order is free. Never
 // writes voxels and never touches the renderer: callers own the write and
 // the chunk refresh (halo tint and pool lamps follow from those).
+// Counts cleared glowstones for the pool-lamp fast path (see
+// takeGlowstoneClears): a growth tick that clears no glowstone needs no
+// lamp resync.
+let glowstoneClears = 0;
+export function takeGlowstoneClears() {
+  const n = glowstoneClears;
+  glowstoneClears = 0;
+  return n;
+}
 export function clearCellState(x, y, z, oldId, hook = tntHook) {
-  if (oldId === GLOWSTONE) clearGlowstoneAt(x, y, z);
+  if (oldId === GLOWSTONE) { clearGlowstoneAt(x, y, z); glowstoneClears++; }
   else if (oldId === FLOWER) clearFlowerAt(x, y, z);
   if (hook && typeof hook === "function") hook(x, y, z, oldId);
   clearReactionAt(x, y, z);

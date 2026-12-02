@@ -4,7 +4,7 @@
 // detonates it immediately.
 import * as THREE from "three";
 import { AIR, BLOCK_INFO, FLOWER, GLOWSTONE, TNT, isLiquid, isTntLike } from "../core/blocks.js";
-import { dim, dimInfinite, getBlock, setBlock, outOfWorld, isCellProtected, chunkOf, worldRevision } from "../core/store.js";
+import { dim, dimInfinite, getBlock, setBlock, outOfWorld, isCellProtected, chunkOf, worldRevision, beginBulkWrite, endBulkWrite } from "../core/store.js";
 import { pinTntCellAt } from "../world/tntstream.js";
 import { dimFloorY, dimTntTiersUnlocked, dimHasMoon } from "../world/dimensions.js";
 import { isTntTierUnlocked } from "../world/tntunlock.js";
@@ -185,14 +185,17 @@ function intersectsMob(bx, by, bz, opts) {
 // the writes.
 import { findFloatingLiquids, createStrokeUnion, noteStrokeCells, takeStrokeUnion } from "../core/liquid.js";
 
-export function purgeFloatingLiquidsAround(coords) {
+export function purgeFloatingLiquidsAround(coords, quiet) {
   const purged = [];
   for (const [x, y, z] of findFloatingLiquids(getBlock, coords)) {
     setBlock(x, y, z, AIR);
     if (y >= MOON_MIN_Y) markMoonDirty();
-    notePortalEdit(x, y, z);
     purged.push([x, y, z]);
   }
+  // One coalesced fill refresh for the whole purge (greedy R=12 covering
+  // inside notePortalEdits) instead of a singular scan per purged cell.
+  // Callers that already notify the purged cells themselves pass quiet.
+  if (purged.length && !quiet) notePortalEdits(purged);
   return purged;
 }
 
@@ -303,6 +306,14 @@ export function tryPlace(id, px, py, pz, opts) {
     return null;
   }
   setBlock(px, py, pz, id);
+  // Every further voxel write below (drunk air, purge) shares one revision
+  // bump (same equality-only contract as the pine bulk guard): a pour that
+  // drinks plus purges no longer invalidates every revision-keyed cache per
+  // written cell. (drunk stays function-scoped: the returns below read it
+  // after the guarded section.)
+  let drunk = null;
+  beginBulkWrite();
+  try {
   if (py >= MOON_MIN_Y) markMoonDirty();
   // Player-touched bodies stay meshed at any range (the LOD keeps their real
   // voxels instead of the proxy): note every successful celestial place.
@@ -321,13 +332,15 @@ export function tryPlace(id, px, py, pz, opts) {
   // reacting base is drunk at once — before portal/purge/narrow-liquid
   // bookkeeping sees it as liquid, so the drunk cell returns to air with a
   // single purge and never enters the liquid-transition set.
-  let drunk = null;
   if (isLiquid(id)) {
     const arm = armReaction(px, py - 1, pz, id);
     if (arm && arm.consumed) {
       setBlock(px, py, pz, AIR);
       drunk = [[px, py, pz], ...purgeFloatingLiquidsAround([[px, py, pz]])];
     }
+  }
+  } finally {
+    endBulkWrite();
   }
   if (batched && isLiquid(id) && !drunk) pendingLiquidCells.push([px, py, pz]);
   notePoolEdit();
@@ -395,11 +408,12 @@ export function flushChainBatch(cells) {
 // Stroke release: the single liquid purge over the whole stroke union.
 // Floating water painted mid-stroke stays until now, then returns to air
 // at once; anchored strokes purge nothing. Returns the purged cells so the
-// caller can refresh and notify them like a discrete edit would.
+// caller can refresh and notify them like a discrete edit would (the caller
+// owns the portal notify, so purge stays quiet).
 export function endChainStroke() {
   const union = takeStrokeUnion(strokeUnion);
   if (!union.length) return [];
-  return purgeFloatingLiquidsAround(union);
+  return purgeFloatingLiquidsAround(union, true);
 }
 
 // World reset mid-hold: the voxels are rebuilt anyway, so the pending

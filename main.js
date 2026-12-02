@@ -35,16 +35,16 @@ import {
 } from "./src/world/planets.js";
 import { tickLod, resetLod, prewarmProxies } from "./src/render/lod.js";
 import { findPenOverwatch } from "./src/world/spawn.js";
-import { AIR, WATER, FLOWER, GLOWSTONE, MOON_WATER, PLANET_WATERS, LAVA, TNT, BLOCK_INFO, shouldShowHighlight } from "./src/core/blocks.js";
+import { AIR, WATER, FLOWER, GLOWSTONE, MOON_WATER, PLANET_WATERS, LAVA, TNT, BLOCK_INFO, shouldShowHighlight, isLiquid } from "./src/core/blocks.js";
 import { resetGlowstoneMemory, clearGlowstoneDim, setGlowSeed } from "./src/world/glowstone.js";
 import { resetFlowerMemory, clearFlowerDim, setFlowerSeed } from "./src/world/flowers.js";
 import { tickReactions, resetReactionMemory, clearReactionsDim } from "./src/world/reactions.js";
 import { tickPineGrowths, clearPinesDim, resetPines, takeCompletedPines } from "./src/world/pines.js";
-import { registerDress, tickDress, takeDressDirty, clearDressDim, resetDress, setDressSeed, refreshDressStars } from "./src/world/dress.js";
-import { initDress, rebuildDressMeshes, tickDressStars, clearDressMeshes } from "./src/render/dress.js";
-import { initReactionFx, tickReactionFx, clearReactionFx } from "./src/render/reactions.js";
+import { registerDress, tickDress, takeDressDirtySoils, clearDressDim, resetDress, setDressSeed } from "./src/world/dress.js";
+import { initDress, rebuildDressMeshes, tickDressStars, clearDressMeshes, prewarmDress, clearDressPrewarm } from "./src/render/dress.js";
+import { initReactionFx, tickReactionFx, clearReactionFx, prewarmReactionMaterials, clearReactionPrewarm } from "./src/render/reactions.js";
 import { initPoolLights, tickPoolLights, resetPoolLightMemory, notePoolEdit } from "./src/render/poollights.js";
-import { initRenderer, rebuildAll, maybeStream, streamChunks, drainChunkQueue, drainCelestial, isChunkMeshed, beginDispose, disposeSome, refreshBlocks, queueRefreshBlocks, queueRefreshKeys, queueCelestialChunks, refreshBuiltQueueCelestial, queueBuiltRefresh, takeSuspendedBuilt, setRegionFade, setRegionLiquidFog, setSkyFree, nearestMissingDist, tickChunkFades, pinChunks, isChunkBuilt, chunkVersion, UNLOAD_MARGIN, FADE_CHUNKS, FADE_CHUNKS_FAST, celestialPendingSize, hasPendingChunks, CELESTIAL_DRAIN_MAX } from "./src/render/mesher.js";
+import { initRenderer, rebuildAll, maybeStream, streamChunks, drainChunkQueue, drainCelestial, isChunkMeshed, beginDispose, disposeSome, refreshBlocks, queueRefreshBlocks, queuePineRefresh, pineGrowthPace, queueRefreshKeys, queueCelestialChunks, refreshBuiltQueueCelestial, queueBuiltRefresh, takeSuspendedBuilt, setRegionFade, setRegionLiquidFog, setSkyFree, nearestMissingDist, tickChunkFades, pinChunks, isChunkBuilt, chunkVersion, UNLOAD_MARGIN, FADE_CHUNKS, FADE_CHUNKS_FAST, celestialPendingSize, hasPendingChunks, CELESTIAL_DRAIN_MAX } from "./src/render/mesher.js";
 import { setHaloSuspended } from "./src/render/halobake.js";
 import { initChainProxy, proxyNote, proxyCull, proxyClear } from "./src/render/chainproxy.js";
 import { applyRegions } from "./src/render/regions.js";
@@ -82,7 +82,7 @@ const GLOW_SUSPENDED = new Set(["glowstone"]);
 let wasBridgeHeld = false;
 let wasChainHeld = false;
 const bridgeTouchedUnion = [];
-import { CHUNK, renderDist, dim, setDimension, setBlock, getBlock, isSolid, outOfWorld, skyFreeY, worlds, chunkOf, noteFrameBudget, frameBudgetScale } from "./src/core/store.js";
+import { CHUNK, renderDist, dim, setDimension, setBlock, getBlock, isSolid, outOfWorld, skyFreeY, worlds, chunkOf, noteFrameBudget, frameBudgetScale, beginBulkWrite, endBulkWrite } from "./src/core/store.js";
 import { dimEnv, dimSpec, dimHasMoon, dimHotbar } from "./src/world/dimensions.js";
 import { EYE, setFlyStepAllow, updateFreeSwim } from "./src/player/physics.js";
 import { setExtraSolid } from "./src/player/physics.js";
@@ -108,8 +108,8 @@ import { anyModalOpen, anyMenuOpen, anyPanelOpen, routeMenuKey, routeMenuKeyUp }
 import {
   initTargetDebug, targetDebugKeyDown, targetDebugKeyUp, tickTargetDebug, resetTargetDebug,
 } from "./src/mobs/targets-debug.js";
-import { noteSoakSettled, tickSoak, clearSoakDim, resetSoak, SOAK_FRAME_MS, debugUnsoakBlock } from "./src/mobs/soak.js";
-import { setCellClearTntHook } from "./src/world/clearcell.js";
+import { noteSoakSettled, tickSoak, clearSoakDim, resetSoak, SOAK_FRAME_MS } from "./src/mobs/soak.js";
+import { setCellClearTntHook, takeGlowstoneClears } from "./src/world/clearcell.js";
 import { initSoakDebug, tickSoakDebug, resetSoakDebug } from "./src/mobs/soak-debug.js";
 import { heldMob, tickHeld, severCarry, isCarried, mobReleaseSpot, releasePeerFree, settleReleased } from "./src/mobs/carry.js";
 import { endPortalFrameKeys, resetEndDimension, setEndCleared } from "./src/world/end.js";
@@ -1009,7 +1009,11 @@ async function warmupFx(token) {
   if (token !== buildToken || !worldReady) return;
   prewarmDenseFx();
   prewarmBursts();
+  prewarmReactionMaterials(scene);
+  prewarmDress();
   renderer.compile(scene, camera);
+  clearReactionPrewarm(scene);
+  clearDressPrewarm();
   compiledDims.add(dim);
   shadersCompiled = true;
   resetTNTMemory();
@@ -1288,7 +1292,13 @@ document.addEventListener("mousedown", (e) => {
     const base = currentBlock ? [currentBlock.x, currentBlock.y, currentBlock.z] : null;
     const changed = placeAtSelection(id, camera.position.y);
     if (changed) {
-      refreshBlocks(changed);
+      // Liquid pours queue their remesh: the reaction visuals (sinking
+      // trigger cube + drips) already answer the pour on this frame, and
+      // the settled tint follows one frame later — invisible, while a sync
+      // dense-chunk rebuild on the pour frame is a visible hitch. Solid
+      // placements keep the sync path (the block must be there at once).
+      if (isLiquid(id)) queueRefreshBlocks(changed);
+      else refreshBlocks(changed);
       notifyEndermanVoxelChange(changed, camera, dim);
       if (face && base) chainNotePressPlace(chain, base[0] + face[0], base[1] + face[1], base[2] + face[2]);
       else for (const c of changed) chainAnchorPush(chain, c[0], c[1], c[2]);
@@ -1423,38 +1433,6 @@ document.addEventListener("keydown", (e) => {
   // again on a mob sends it there. C while a mob walks cancels the target.
   if (isTargetDebugCode(e.code) && !e.repeat && started && !anyModalOpen() && isLocked() && !building && isCheat()) {
     targetDebugKeyDown(camera);
-    e.preventDefault();
-    return;
-  }
-  // DEBUG-ONLY (throwaway, requires ?cheat=1): E unsoaks the aimed block
-  // exactly as a mob handling would (crowded/pine-refused blink or pine
-  // growth, column mates drying silently with it). Delete with this commit.
-  if (e.code === "KeyE" && !e.repeat && started && !anyModalOpen() && isLocked() && !building && isCheat()) {
-    camera.getWorldDirection(_hookDir);
-    const hit = pickBlock(camera.position, _hookDir, true);
-    if (!hit) {
-      toast("No soaked block");
-    } else {
-      const r = debugUnsoakBlock(dim, hit.x, hit.y, hit.z);
-      if (!r.ok) {
-        toast("No soaked block");
-      } else {
-        if (r.outcome === "crowded") toast("Crowded — unsoaked");
-        else if (r.outcome === "pine-refused") toast("Refused — unsoaked");
-        else if (r.outcome === "pine-started") toast("Pine started");
-        else toast("Unsoaked");
-        const touched = r.touched.map((c) => [c.x, c.y, c.z]);
-        // A debug stump writes LOG like a dwell-end one: shove first.
-        shoveBodiesOutOfCells(touched, shoveBodies());
-        if (bandActive()) {
-          notePortalFramesOnly(touched);
-          queueBlastRefresh(touched);
-        } else {
-          notePortalEdits(touched);
-          refreshBlocks(touched);
-        }
-      }
-    }
     e.preventDefault();
     return;
   }
@@ -1811,16 +1789,25 @@ function loop(now) {
     const react = tickReactions(sdt);
     if (react.settled.length || react.released.length) {
       const touched = [];
+      // Settle writes (absorbed liquid above, floating-liquid purge) share
+      // one revision bump: per-cell bumps invalidate every revision-keyed
+      // cache right before the soak dispatch assigns on the same frame.
+      beginBulkWrite();
+      try {
       for (const s of react.settled) {
         touched.push([s.x, s.y, s.z]);
         if (s.absorb) {
           setBlock(s.x, s.y + 1, s.z, AIR);
           touched.push([s.x, s.y + 1, s.z]);
-          for (const p of purgeFloatingLiquidsAround([[s.x, s.y + 1, s.z]])) touched.push(p);
+          // Quiet: the union refresh below covers the purged cells too.
+          for (const p of purgeFloatingLiquidsAround([[s.x, s.y + 1, s.z]], true)) touched.push(p);
         }
         for (const c of s.touched) touched.push(c);
       }
       for (const c of react.released) touched.push(c);
+      } finally {
+        endBulkWrite();
+      }
       // Newly settled soak blocks enter the mob dispatch (soak.js).
       for (const s of react.settled) {
         if (s.key === "soak_dirt") noteSoakSettled(dim, s.x, s.y, s.z);
@@ -1830,10 +1817,14 @@ function loop(now) {
         queueBlastRefresh(touched);
       } else {
         notePortalEdits(touched);
-        refreshBlocks(touched);
+        queueRefreshBlocks(touched);
       }
       if (touched.length) notifyEndermanVoxelChange(touched, camera, dim);
     }
+    // Bodies for the shove below are listed once per tick: soak drying and
+    // pine growth share the same list instead of rebuilding it per pass.
+    let shoveList = null;
+    const getShoveList = () => shoveList ?? (shoveList = shoveBodies());
     // Soak dispatch (mobs/soak.js): owners walk, dwell 1.5 s, handled blocks
     // dry back to plain dirt — or start a pine growth (world/pines.js) when
     // the crown fits. Dried cells refresh for their plain look.
@@ -1845,43 +1836,58 @@ function loop(now) {
       const touched = soakDone.map((c) => [c.x, c.y, c.z]);
       // Stump writes land here (pineStartGrowth inside the dwell): bodies a
       // fresh trunk embedded get lifted before the refresh below.
-      shoveBodiesOutOfCells(touched, shoveBodies());
+      shoveBodiesOutOfCells(touched, getShoveList());
       if (bandActive()) {
         notePortalFramesOnly(touched);
         queueBlastRefresh(touched);
       } else {
         notePortalEdits(touched);
-        refreshBlocks(touched);
+        queueRefreshBlocks(touched);
       }
     }
     // Pine growths (world/pines.js): progressive stump-to-crown builds on
-    // sim time, same split refresh as the soak path above. Overwritten
-    // glowstones regroup the dynamic pool lamps (their index cleared with
-    // the block — see world/clearcell.js).
-    const pineTouched = tickPineGrowths(sdt);
+    // sim time. Overwritten glowstones regroup the dynamic pool lamps
+    // (their index cleared with the block — see world/clearcell.js).
+    // Mesh refresh rides the dedicated pine queue (mesher.js drainPineRefresh,
+    // own 4/8 ms budget drained first): a growth trickles a few cells per
+    // frame for seconds, and rebuilding 1-4 dense chunks per frame already
+    // saturates the shared 2 ms slice — the queue would grow while voxels
+    // run ahead, then publish everything in one late pop-in. The sim
+    // multiplies its tick by the queue-paced rate instead: a saturated
+    // remesher reads as a smoothly slower growth, never as ghost blocks
+    // followed by a whole-pine boom. Same split discipline as the soak path
+    // above.
+    const pineTouched = tickPineGrowths(sdt * pineGrowthPace());
+    // A growth tick that cleared no glowstone regroups no lamp: skip the
+    // forced pool resync (the cadence sync covers everything else). The
+    // same flag narrows the remesh fan-out: without added/crushed halo
+    // sources the tint is unchanged, so the old adjacent-chunk rule
+    // (columnKeys) refreshes exactly like the halo fan-out.
+    const pineGlow = takeGlowstoneClears() > 0;
+    if (pineGlow) notePoolEdit();
     if (pineTouched.length) {
-      notePoolEdit();
       // Trunk lifts bodies up with the growth, foliage shoves them out to
       // fall — nobody stays embedded in a fresh crown.
-      shoveBodiesOutOfCells(pineTouched, shoveBodies());
+      shoveBodiesOutOfCells(pineTouched, getShoveList());
       if (bandActive()) {
         notePortalFramesOnly(pineTouched);
         queueBlastRefresh(pineTouched);
       } else {
         notePortalEdits(pineTouched);
-        refreshBlocks(pineTouched);
       }
+      if (!bandActive()) queuePineRefresh(pineTouched, pineGlow);
     }
     // Dressed pines (world/dress.js + render/dress.js): finished crowns
     // above the lunar surface register their garlands here, then the
-    // sim-time reveal ticks and dirty meshes rebuild — same split refresh
-    // discipline as the pine pass above. Stars spin every sim tick.
+    // sim-time reveal ticks and dirty meshes rebuild — same queued refresh
+    // discipline as the pine pass above. The star presence cache fuses
+    // into the mesh rebuild off the same per-entry data (no second
+    // path+trim pass). Stars spin every sim tick.
     for (const c of takeCompletedPines(dim)) registerDress(dim, c.x, c.y, c.z, c.m, c.e);
     tickDress(sdt, dim);
-    if (takeDressDirty(dim)) {
-      notePoolEdit();
-      refreshDressStars(dim);
-      rebuildDressMeshes(dim);
+    const dressChanged = takeDressDirtySoils(dim);
+    if (dressChanged.all || dressChanged.soils.length || dressChanged.progress.length) {
+      rebuildDressMeshes(dim, dressChanged);
     }
     tickDressStars(sdt, true, dim);
     // GPU relief while a wipe, dense mega, or sliced carve runs (master's

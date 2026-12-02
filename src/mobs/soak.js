@@ -46,7 +46,7 @@
 import { DIRT, isSolidId, isLiquid } from "../core/blocks.js";
 import { dim, getBlock, worldRevision } from "../core/store.js";
 import { variantAt, clearReactionAt, activeRunsIn, noteSoakCrowded, notePineRefused } from "../world/reactions.js";
-import { pineEligible, pineStartGrowth } from "../world/pines.js";
+import { pineEligible, pineRefit, pineStartGrowth } from "../world/pines.js";
 import { mobXZLimit } from "../world/level.js";
 import { allMobs, mobType } from "./registry.js";
 import { isCarried } from "./carry.js";
@@ -679,44 +679,6 @@ function deactivateColumn(dimName, anchor, mobs, done) {
     done.push(mt);
   }
   return mates;
-}
-
-// DEBUG-ONLY (throwaway): unsoak the aimed block exactly as a mob handling
-// would — crowded check (column-exempt) first, then the overworld pine
-// attempt, drying otherwise. Column mates dry silently with it (no blink,
-// only the anchor may grow a pine). Returns {ok, outcome, touched} for the
-// caller to refresh + toast. Not covered by the headless suite.
-export function debugUnsoakBlock(dimName, x, y, z, mobs = allMobs()) {
-  const anchor = { x, y, z };
-  if (!soakLive(anchor)) return { ok: false, reason: "not-soaked", touched: [] };
-  const done = [{ x, y, z }];
-  const st = stateFor(dimName);
-  const dropAnchor = () => {
-    clearReactionAt(x, y, z);
-    st.pending.delete(cellKey(x, y, z));
-    stripQueuePineDims(dimName, x, y, z, mobs);
-  };
-  if (soakCrowded(dimName, anchor, mobs)) {
-    noteSoakCrowded(dimName, x, y, z);
-    dropAnchor();
-    deactivateColumn(dimName, anchor, mobs, done);
-    return { ok: true, outcome: "crowded", touched: done };
-  }
-  if (dimName === "over") {
-    const elig = pineEligible(dimName, x, y, z);
-    if (!elig.ok || !pineStartGrowth(dimName, x, y, z, elig.dims)) {
-      notePineRefused(dimName, x, y, z);
-      dropAnchor();
-      deactivateColumn(dimName, anchor, mobs, done);
-      return { ok: true, outcome: "pine-refused", touched: done };
-    }
-    dropAnchor();
-    deactivateColumn(dimName, anchor, mobs, done);
-    return { ok: true, outcome: "pine-started", touched: done };
-  }
-  dropAnchor();
-  deactivateColumn(dimName, anchor, mobs, done);
-  return { ok: true, outcome: "dried", touched: done };
 }
 
 // Pin the dwell: same frozen hold, already facing from the face phase.
@@ -1790,8 +1752,11 @@ export function tickSoak(dt, mobs = allMobs(), budgetMs = null) {
         }
         if (head._pineDims && !crowdedNow && variantAt(head.x, head.y, head.z) != null) {
           // Re-check: the world may have filled the crown during the
-          // dwell. Refusal blinks and dries with no growth.
-          const re = pineEligible(dimName, head.x, head.y, head.z);
+          // dwell. Refusal blinks and dries with no growth. The stored
+          // draw revalidates with a single fit; only a changed crown pays
+          // the full cascade again.
+          const dims = pineRefit(dimName, head.x, head.y, head.z, head._pineDims);
+          const re = dims ? { ok: true, dims } : pineEligible(dimName, head.x, head.y, head.z);
           if (!re.ok || !pineStartGrowth(dimName, head.x, head.y, head.z, re.dims)) {
             notePineRefused(dimName, head.x, head.y, head.z);
           }

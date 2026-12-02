@@ -99,14 +99,76 @@ function trackFrame(x, y, z, id) {
   const set = frameSets[dim];
   if (isFrameBlock(id)) set.add(k);
   else set.delete(k);
+  // Frame membership changed: this block's own gather is stale.
+  gatherCacheFor(dim).delete(k);
+}
+
+// Window-candidate cache: gatherFrom evaluates dozens of anchors × ~25
+// voxel reads per frame block, and growth/settle ticks re-ran the whole
+// R=12 neighborhood every frame (~10 ms) while neither frames nor nearby
+// voxels changed. One frame block's candidates only read voxels within
+// GATHER_REACH of it, so results cache until an edit lands inside that
+// reach (frame membership itself is tracked above).
+const GATHER_REACH = 5; // max anchor/window extent from the frame block + 1
+const gatherCache = new Map(); // dimName -> Map<frameKey, { pos, cands }>
+function gatherCacheFor(name) {
+  let m = gatherCache.get(name);
+  if (!m) { m = new Map(); gatherCache.set(name, m); }
+  return m;
+}
+// Voxel edits invalidate only frames whose evaluated cells could include
+// them; everything else reuses its candidates verbatim. One bbox over the
+// edit set keeps this O(coords + frames) even for carve-size unions.
+function invalidateGatherNear(name, coords) {
+  const cache = gatherCache.get(name);
+  if (!cache || !cache.size || !coords || !coords.length) return;
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (const [x, y, z] of coords) {
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+  for (const [k, entry] of cache) {
+    const p = entry.pos;
+    if (p[0] >= minX - GATHER_REACH && p[0] <= maxX + GATHER_REACH &&
+        p[1] >= minY - GATHER_REACH && p[1] <= maxY + GATHER_REACH &&
+        p[2] >= minZ - GATHER_REACH && p[2] <= maxZ + GATHER_REACH) cache.delete(k);
+  }
+}
+function gatherCached(name, px, py, pz) {
+  const cache = gatherCacheFor(name);
+  const k = key(px, py, pz);
+  let entry = cache.get(k);
+  if (!entry) {
+    // Fresh seen per frame: the concat paths dedupe across frames, so one
+    // frame's list stays complete no matter which neighbors invalidate.
+    const cands = [];
+    gatherFrom(px, py, pz, new Set(), cands);
+    entry = { pos: [px, py, pz], cands };
+    cache.set(k, entry);
+  }
+  return entry.cands;
 }
 
 export function notePortalEdit(x, y, z) {
   trackFrame(x, y, z, getBlock(x, y, z));
   portalDirty = true;
   // Same-frame pop at any distance: placement reach is unlimited, so the
-  // player-centered scan would miss a far window until approached.
-  refreshPortalFills(x, y, z);
+  // player-centered scan would miss a far window until approached. Fills
+  // only exist next to frames, so skip the R=12 gather/eval/sync when no
+  // frame is within range — the 0.5 s scanner heals the rest.
+  if (hasFrameNear(x, y, z, 12)) refreshPortalFills(x, y, z);
+}
+
+// Frame proximity without any fill work: same Chebyshev metric as
+// forEachFrameBlockNear, so "no frame near" guarantees empty gather/eval.
+function hasFrameNear(bx, by, bz, R) {
+  for (const pk of frameSets[dim]) {
+    const [px, py, pz] = keyXYZ(pk);
+    if (Math.abs(px - bx) <= R && Math.abs(py - by) <= R && Math.abs(pz - bz) <= R) return true;
+  }
+  return false;
 }
 
 // Band-wipe fast path: track frames exactly like notePortalEdits but skip
@@ -115,18 +177,50 @@ export function notePortalEdit(x, y, z) {
 export function notePortalFramesOnly(coords) {
   if (!coords) return;
   for (const [x, y, z] of coords) trackFrame(x, y, z, getBlock(x, y, z));
+  // No fill refresh on this path, but voxels changed: nearby frames'
+  // cached candidates go stale the same way.
+  invalidateGatherNear(dim, coords);
   portalDirty = true;
 }
 
 export function notePortalEdits(coords) {
   if (!coords) return;
   const seen = new Set();
+  const fresh = [];
+  // Voxel writes invalidate nearby frames' cached candidates up front;
+  // the refresh loop below then re-evaluates only what could have changed.
+  invalidateGatherNear(dim, coords);
   for (const [x, y, z] of coords) {
+    // A removed frame drops out of the index below: check nearness both
+    // before (a destroyed portal's fill must clear at once) and after
+    // (a new portal's fill must pop at once) the trackFrame update.
+    const wasFrame = isFrameBlock(getBlock(x, y, z));
     trackFrame(x, y, z, getBlock(x, y, z));
     const k = x + "," + y + "," + z;
     if (seen.has(k)) continue;
     seen.add(k);
-    refreshPortalFills(x, y, z);
+    fresh.push([x, y, z, wasFrame]);
+  }
+  // One R=12 fill refresh covers a clustered edit set (pine crowns, blasts,
+  // sweep strokes): greedily absorb cells within 12 of each refresh center
+  // instead of re-scanning the frame index per cell. Cells with no frame
+  // within R skip the refresh entirely — fills only exist next to frames,
+  // so their windows cannot change there; trackFrame above already recorded
+  // the index change and the 0.5 s scanner heals the rest.
+  const R = 12;
+  // Cover only the cells a fill refresh can actually change: one refresh
+  // per greedy ball over frame-near cells, nothing for the rest.
+  const near = [];
+  for (const c of fresh) if (c[3] || hasFrameNear(c[0], c[1], c[2], R)) near.push(c);
+  while (near.length) {
+    const [cx, cy, cz] = near.shift();
+    refreshPortalFills(cx, cy, cz);
+    for (let i = near.length - 1; i >= 0; i--) {
+      const c = near[i];
+      if (Math.abs(c[0] - cx) <= R && Math.abs(c[1] - cy) <= R && Math.abs(c[2] - cz) <= R) {
+        near.splice(i, 1);
+      }
+    }
   }
   portalDirty = true;
 }
@@ -162,6 +256,7 @@ registerHaloSource({
 export function resetFrameSet(keys) {
   frameSets[dim].clear();
   for (const k of keys) frameSets[dim].add(k);
+  gatherCache.get(dim)?.clear();
   portalDirty = true;
   // A fresh world releases any in-flight travel lock with it.
   portalBusy = false;
@@ -454,16 +549,32 @@ function gatherFrom(px, py, pz, seen, out) {
 function gatherNear(bx, by, bz, R) {
   const out = [];
   const seen = new Set();
-  forEachFrameBlockNear(bx, by, bz, R, (px, py, pz) => gatherFrom(px, py, pz, seen, out));
+  forEachFrameBlockNear(bx, by, bz, R, (px, py, pz) => {
+    for (const c of gatherCached(dim, px, py, pz)) {
+      if (seen.has(c.key)) continue;
+      seen.add(c.key);
+      out.push(c);
+    }
+  });
   return out;
 }
 
 function gatherAll() {
+  // Full rescan (travel, new world, portal edit far from the player):
+  // re-evaluate every frame and repopulate the cache in one pass.
   const out = [];
   const seen = new Set();
+  const cache = gatherCacheFor(dim);
   for (const pk of frameSets[dim]) {
     const [x, y, z] = keyXYZ(pk);
-    gatherFrom(x, y, z, seen, out);
+    const cands = [];
+    gatherFrom(x, y, z, new Set(), cands);
+    cache.set(pk, { pos: [x, y, z], cands });
+    for (const c of cands) {
+      if (seen.has(c.key)) continue;
+      seen.add(c.key);
+      out.push(c);
+    }
   }
   return out;
 }
@@ -867,7 +978,8 @@ function refreshPortalFills(bx, by, bz) {
   if (!sceneRef) return;
   // Support partners always intersect, so an R=12 set covers cascades.
   const R = 12;
-  syncFills(resolveWindows(gatherNear(bx, by, bz, R)), bx, by, bz, R);
+  const cands = resolveWindows(gatherNear(bx, by, bz, R));
+  syncFills(cands, bx, by, bz, R);
 }
 
 export function scanWorldPortals() {

@@ -54,6 +54,43 @@ export function shellGeometry() {
   return shellGeo;
 }
 
+function failBlinkMaterial() {
+  if (!failBlinkMat) {
+    failBlinkMat = new THREE.MeshBasicMaterial({
+      color: 0xff2222, transparent: true, opacity: 0.55, depthWrite: false,
+    });
+  }
+  return failBlinkMat;
+}
+
+// Boot warmup: compile the variant/shell/cube/fail-blink shaders behind the
+// menu so the first reaction does not stall on program creation. The group
+// is far below the world, added only for the renderer.compile pass, then
+// dropped; the shared materials stay cached for gameplay.
+let prewarmGroup = null;
+let prewarmGeo = null;
+export function prewarmReactionMaterials(scene) {
+  if (prewarmGroup) return;
+  prewarmGroup = new THREE.Group();
+  prewarmGeo = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+  for (const variant of Object.keys(VARIANT_LOOKS)) {
+    const mats = variantMaterials(variant);
+    for (const m of Array.isArray(mats) ? mats : [mats]) prewarmGroup.add(new THREE.Mesh(prewarmGeo, m));
+    prewarmGroup.add(new THREE.Mesh(shellGeometry(), shellMaterial(variant)));
+    prewarmGroup.add(new THREE.Mesh(cubeGeo, cubeMaterial(variant)));
+  }
+  prewarmGroup.add(new THREE.Mesh(shellGeometry(), failBlinkMaterial()));
+  prewarmGroup.position.set(0, -10000, 0);
+  scene.add(prewarmGroup);
+}
+export function clearReactionPrewarm(scene) {
+  if (!prewarmGroup) return;
+  scene.remove(prewarmGroup);
+  prewarmGroup = null;
+  prewarmGeo.dispose();
+  prewarmGeo = null;
+}
+
 // Breathing shell: the opacity swells and fades on sim time (the pause
 // contract — no wall clock in a tick path).
 let lastSimTime = 0;
@@ -181,12 +218,7 @@ function startFailBlink(x, y, z, dimName) {
   const prev = failBlinks.get(k);
   // A fresh refusal restarts the blink instead of stacking a twin.
   if (prev) { prev.t = 0; return; }
-  if (!failBlinkMat) {
-    failBlinkMat = new THREE.MeshBasicMaterial({
-      color: 0xff2222, transparent: true, opacity: 0.55, depthWrite: false,
-    });
-  }
-  const mesh = new THREE.Mesh(shellGeometry(), failBlinkMat);
+  const mesh = new THREE.Mesh(shellGeometry(), failBlinkMaterial());
   mesh.position.set(x + 0.5, y + 0.5, z + 0.5);
   sceneRef.add(mesh);
   failBlinks.set(k, { x, y, z, dim: dimName, t: 0, mesh });

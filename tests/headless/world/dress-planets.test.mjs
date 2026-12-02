@@ -14,7 +14,7 @@ import {
   pineGrowthsPending, takeCompletedPines, PINE_BODY_MAX_M,
 } from "../../../src/world/pines.js";
 import {
-  registerDress, tickDress, takeDressDirty, resetDress, setDressSeed,
+  registerDress, tickDress, takeDressDirtySoils, resetDress, setDressSeed,
   refreshDressStars, starBodies, hasMoonStar,
 } from "../../../src/world/dress.js";
 import {
@@ -95,7 +95,7 @@ assert.equal(takeCompletedPines("over").length, 1, "one planet crown drained");
 const entry = registerDress("over", SX, SY, SZ, dims.m, dims.e);
 assert.ok(entry, "planet pine dresses");
 assert.equal(entry.body, spec.key, "entry records its planet");
-assert.equal(takeDressDirty("over"), true, "register dirties");
+assert.equal(takeDressDirtySoils("over").all, true, "register dirties");
 tickDress(2, "over");
 refreshDressStars("over");
 assert.equal(entry.star, true, "planet star shows");

@@ -9,6 +9,7 @@ import {
   dressEntries, garlandPathFor, trimDress, countUpperVisible,
   noteStarPlatforms,
 } from "../world/dress.js";
+import { pineSoilKey } from "../world/pines.js";
 
 export const GARLAND_MAX = 40000;
 export const STAR_MAX = 40000;
@@ -38,6 +39,11 @@ const tmpColor = new THREE.Color();
 
 export function initDress(scene) {
   sceneRef = scene;
+  // Preallocate both families at boot: the first dressed pine then pays
+  // only its path+trim plus instance writes, never the ~15 MB buffer
+  // and geometry build on its creation frame.
+  ensureGarlandMesh();
+  ensureStarMesh();
 }
 
 function ensureGarlandMesh() {
@@ -62,6 +68,36 @@ function ensureStarMesh() {
   starMesh.visible = false;
   starMesh.count = 0;
   sceneRef.add(starMesh);
+}
+
+// Boot warmup: both meshes exist from initDress but stay hidden until the
+// first dressed pine. Show one far-below instance for renderer.compile so
+// the first garland/star pays no shader build; restore the empty state after.
+let dressPrewarm = false;
+export function prewarmDress() {
+  ensureGarlandMesh();
+  ensureStarMesh();
+  dummy.position.set(0, -10000, 0);
+  dummy.updateMatrix();
+  for (const mesh of [garlandMesh, starMesh]) {
+    mesh.visible = true;
+    mesh.count = 1;
+    mesh.setMatrixAt(0, dummy.matrix);
+    mesh.instanceMatrix.needsUpdate = true;
+    if (!mesh.instanceColor) {
+      mesh.setColorAt(0, tmpColor.setRGB(1, 1, 1));
+      mesh.instanceColor.needsUpdate = true;
+    }
+  }
+  dressPrewarm = true;
+}
+export function clearDressPrewarm() {
+  if (!dressPrewarm) return;
+  for (const mesh of [garlandMesh, starMesh]) {
+    mesh.visible = false;
+    mesh.count = 0;
+  }
+  dressPrewarm = false;
 }
 
 function shadeColor(shade, out) {
@@ -118,12 +154,45 @@ function buildStarShape() {
 
 let starShape = null;
 
+// Per-entry computed dress data (dimName -> soilKey -> {pts, hide, upper}):
+// paths and trims only change on structural edits, so counting entries
+// reuse them across reveal frames while the buffer rewrite and the star
+// gates still run every dirty frame — pixels match the full recompute
+// exactly. Newcomers and structural soils recompute (see the `changed`
+// sets), stale soils drop on reconcile.
+const dressCache = new Map(); // dimName -> Map<soil, data>
+
 // Rebuild both meshes for one dimension. Birth reveal wraps bottom-up over
 // the first second; the star spawns once the wrap lands (starT) and only
-// while at least one top spire chunk still shows (upper).
-export function rebuildDressMeshes(dimName) {
+// while at least one top spire chunk still shows (upper). changed is the
+// drained {all, soils, progress} set from world/dress.js (null/undefined =
+// recompute everything, e.g. dimension travel). The star presence cache
+// (refreshDressStars' gate) fuses into this pass off the same per-entry
+// data, so paths and trims compute once instead of twice.
+export function rebuildDressMeshes(dimName, changed) {
   ensureGarlandMesh();
   ensureStarMesh();
+  const entries = [...dressEntries(dimName)];
+  const live = new Set();
+  for (const e of entries) live.add(pineSoilKey(dimName, e.x, e.y, e.z));
+  let cache = dressCache.get(dimName);
+  if (!cache) { cache = new Map(); dressCache.set(dimName, cache); }
+  for (const k of [...cache.keys()]) if (!live.has(k)) cache.delete(k);
+  const full = !changed || changed.all === true;
+  const wanted = full || !changed ? null : new Set(changed.soils);
+  const dataOf = (entry) => {
+    const soil = pineSoilKey(dimName, entry.x, entry.y, entry.z);
+    let d = cache.get(soil);
+    if (!d || (wanted && wanted.has(soil))) {
+      const grown = garlandPathFor(entry);
+      const pts = grown.length > GARLAND_PER_PINE ? grown.slice(0, GARLAND_PER_PINE) : grown;
+      const hide = trimDress(entry, pts);
+      const upper = countUpperVisible(entry, pts, hide);
+      d = { pts, hide, upper };
+      cache.set(soil, d);
+    }
+    return d;
+  };
   let n = 0;
   let starTotal = 0;
   const platforms = [];
@@ -134,10 +203,12 @@ export function rebuildDressMeshes(dimName) {
   const grid = new Map();
   const gridKey = (x, y, z) => Math.floor(x / 0.5) + "," + Math.floor(y / 0.5) + "," + Math.floor(z / 0.5);
   for (const entry of dressEntries(dimName)) {
-    const pts = garlandPathFor(entry);
-    if (pts.length > GARLAND_PER_PINE) pts.length = GARLAND_PER_PINE;
-    const hide = trimDress(entry, pts);
-    const upper = countUpperVisible(entry, pts, hide);
+    const { pts, hide, upper } = dataOf(entry);
+    // Star presence cache, same gate as the render below (countdown
+    // elapsed + at least one top spire chunk visible) — read by the
+    // moon-snow gate. Countdown/break transitions always run a rebuild,
+    // so the fused flag never goes stale.
+    entry.star = entry.starT <= 0 && upper.some((cc) => cc > 0);
     const elapsed = 1.15 - entry.reveal;
     const rt = elapsed / 1;
     const revealY = rt >= 1 ? Infinity : (entry.y + entry.e + 1) + (entry.summit + 4.5 - (entry.y + entry.e + 1)) * Math.max(0, rt);
@@ -191,9 +262,12 @@ export function rebuildDressMeshes(dimName) {
   starMesh.count = starCount;
   starMesh.instanceMatrix.needsUpdate = true;
   if (starMesh.instanceColor) starMesh.instanceColor.needsUpdate = true;
-  // Base colors for the pulse (master's starBase/starPhase).
-  starBase = new Float32Array(Math.max(1, starCount * 3));
-  starPhase = new Float32Array(Math.max(1, starCount));
+  // Base colors for the pulse (master's starBase/starPhase), preallocated
+  // once: a rebuild formerly reallocated both arrays every dirty frame.
+  if (!starBase || starBase.length < STAR_MAX * 3) {
+    starBase = new Float32Array(STAR_MAX * 3);
+    starPhase = new Float32Array(STAR_MAX);
+  }
   for (let i = 0; i < starRecs.length; i++) {
     const rec = starRecs[i];
     let k = 0;
@@ -213,11 +287,13 @@ export function rebuildDressMeshes(dimName) {
 }
 
 // World reset / dimension travel: drop the meshes with the state (the
-// dirty flags clear with it, so nothing would rebuild them away).
+// dirty flags clear with it, so nothing would rebuild them away) plus the
+// per-entry computed cache, which the next rebuild reconciles anyway.
 export function clearDressMeshes() {
   starRecs = [];
   garlandCount = 0;
   starCount = 0;
+  dressCache.clear();
   if (garlandMesh) { garlandMesh.count = 0; garlandMesh.visible = false; }
   if (starMesh) { starMesh.count = 0; starMesh.visible = false; }
 }
