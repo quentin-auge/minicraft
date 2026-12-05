@@ -88,9 +88,18 @@ const LANDING_SETTLE = 0.6;
 // below mirror it instead of hardcoding it twice. Mirror with main.js
 // `camTrauma` decay if that ever changes.
 const TRAUMA_DECAY = 1.4;
+// Burn/exhaust tick cadence behind the countdown tremor and the landing
+// rumble: the shake tracks decay x this cadence so the camera follows the
+// ramp instead of pinning at the cap early.
+const EXHAUST_CADENCE = 0.12;
+// Smoke tick cadence, every second exhaust tick: the overlapping hullShell
+// clouds are the fill-rate peak on integrated GPUs, so the smoke emits
+// half as often while the burn and the tremor keep the full feel. Same
+// look per puff, half the live clouds at the liftoff peak.
+const SMOKE_CADENCE = EXHAUST_CADENCE * 2;
 // The tremor adds trauma at the tracking rate (decay x tick cadence) so
 // the camera follows the ramp instead of pinning at the cap early.
-const TREMOR_TRACK = TRAUMA_DECAY * 0.12;
+const TREMOR_TRACK = TRAUMA_DECAY * EXHAUST_CADENCE;
 const ACCEL = 26;
 // Opposition brake rate (1/s): extra thrust when pushing against the motion
 // (Up while falling, Down while climbing), linear to the base envelope and
@@ -182,6 +191,7 @@ let siteVersion = -1;
 let countdown = 0;
 let landingT = 0;
 let exhaustT = 0;
+let smokeT = 0;
 // The touchdown factor of the last landing: the fade replays the takeoff's
 // smoke and tremor scaled by it, so the landing always lands as hard as it
 // hit.
@@ -293,6 +303,7 @@ export function resetRocket() {
   brakeLevel = 0;
   launchBurn = 0;
   plumeT = 0;
+  smokeT = 0;
   takeoffArmed = true;
   takeoffQueued = false;
   chordWas = false;
@@ -318,8 +329,8 @@ const SHAKE_GAIN = { tremor: 3, liftoff: 1, touchdown: 3, fade: 1 };
 
 // A tracked add: the equilibrium follows the landing-curve value through
 // the decay, so the camera rides the ramp instead of pinning at the cap.
-// Tick form (decay x cadence) for the 0.12 s loops, frame form (decay x
-// dt) for per-frame adds, thump form for one-shots.
+// Tick form (decay x cadence) for the exhaust-cadence loops, frame form
+// (decay x dt) for per-frame adds, thump form for one-shots.
 function shakeTick(factor, knob) {
   shake((fxScale("landing", factor).shake ?? 0) * TREMOR_TRACK * SHAKE_GAIN[knob]);
 }
@@ -456,6 +467,18 @@ export function rocketEditingBlocked() {
 
 export function rocketFlying() {
   return piloting && phase === "flight";
+}
+
+// Dense-smoke flag for the renderer's DPR dip: the countdown spool, the
+// liftoff burn and the landing fade all hold a handful of overlapping
+// hullShell smoke clouds alive at once, so the fill-rate peak lands at the
+// end of the spool — same relief as the mega DPR dip, restored the frame
+// the smoke stops.
+export function rocketSmokeActive() {
+  if (phase === "countdown") return true;
+  if (phase === "flight" && launchBurn > 0) return true;
+  if (phase === "landing" && landingT < LANDING_FADE) return true;
+  return false;
 }
 
 // Hull speed in blocks/s (current velocity magnitude), for the debug HUD.
@@ -1029,6 +1052,7 @@ function startCountdown(offer) {
   // forever, sinking them through the floor while the rocket leaves.
   carryRiders();
   exhaustT = 0;
+  smokeT = 0;
   thrustLevel = 0;
   brakeLevel = 0;
   launchBurn = 0;
@@ -1051,6 +1075,7 @@ function cancelCountdown() {
   piloting = false;
   countdown = 0;
   exhaustT = 0;
+  smokeT = 0;
   thrustLevel = 0;
   brakeLevel = 0;
   launchBurn = 0;
@@ -1077,10 +1102,14 @@ function tickCountdown(dt) {
   const progress = Math.min(1, 1 - Math.max(0, countdown) / COUNTDOWN);
   exhaustT -= dt;
   if (exhaustT <= 0) {
-    exhaustT = 0.12;
+    exhaustT = EXHAUST_CADENCE;
     spawnExhaust();
-    spawnCountdownSmoke(progress);
     shakeTick(countdownFactor(progress), "tremor");
+  }
+  smokeT -= dt;
+  if (smokeT <= 0) {
+    smokeT = SMOKE_CADENCE;
+    spawnCountdownSmoke(progress);
   }
   if (countdown <= 0) {
     releaseDockedProtection();
@@ -1759,6 +1788,7 @@ function startLanding() {
   brakeLevel = 0;
   landingT = 0;
   exhaustT = 0;
+  smokeT = 0;
   takeoffQueued = false;
   // One shake scaled by the touchdown speed and the live peak knob:
   // linear up to the non-boost cap, full takeoff violence at FLY x 3 and
@@ -1800,21 +1830,25 @@ function tickLanding(dt) {
   if (landingT < LANDING_FADE) {
     exhaustT -= dt;
     if (exhaustT <= 0) {
-      exhaustT = 0.12;
+      exhaustT = EXHAUST_CADENCE;
       spawnExhaust();
-      // The touchdown rumble: the landing fade replays the landing smoke,
-      // scaled by the touchdown and decaying with the fade — the countdown
-      // in reverse, so the landing lasts as long as it hits instead of
-      // dying on the impact frame. Ticks are tracked (decay x cadence, like
-      // the countdown tremor) so a max drop swells without pinning the
-      // lens.
+      // The touchdown rumble: its tremor tracks decay x cadence like the
+      // countdown, so a max drop swells without pinning the lens.
+      const fadeK = Math.max(0, 1 - landingT / LANDING_FADE);
+      if (landingT0 > 0) shakeTick(shakeT0 * fadeK, "fade");
+    }
+    smokeT -= dt;
+    if (smokeT <= 0) {
+      smokeT = SMOKE_CADENCE;
+      // The landing fade replays the landing smoke, scaled by the touchdown
+      // and decaying with the fade — the countdown in reverse, so the
+      // landing lasts as long as it hits instead of dying on impact.
       const fadeK = Math.max(0, 1 - landingT / LANDING_FADE);
       if (landingT0 > 0) {
         playFx("landing", {
           ...vesselSmoke(),
           factor: landingT0 * fadeK,
         });
-        shakeTick(shakeT0 * fadeK, "fade");
       }
     }
   }

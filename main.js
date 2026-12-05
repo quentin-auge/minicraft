@@ -95,7 +95,7 @@ import {
 import { setMobExtraSolid, shoveBodiesOutOfCells } from "./src/mobs/step.js";
 import {
   initRocket, resetRocket, tickRocket, rocketTakesOver, mobFadeOp,
-  rocketEditingBlocked, rocketSolidAt, rocketFlying, rocketSpeed, rocketVelocity, rocketThrustF, rocketBrakeF, carryRiders,
+  rocketEditingBlocked, rocketSolidAt, rocketFlying, rocketSpeed, rocketVelocity, rocketThrustF, rocketBrakeF, carryRiders, rocketSmokeActive,
 } from "./src/vehicles/rocket.js";
 import { initHomingTnt, fireHomingTnt, tickHomingTnt, clearHomingTnt } from "./src/mobs/homing.js";
 import { enterEndMobs, clearEndMobs, clearEndermenDim, tickEndMobs, notifyEndermanVoxelChange, teleportBlastEndermen, dragonHealth, setDragonVictoryHook, setMobSeed } from "./src/mobs/end.js";
@@ -1937,9 +1937,12 @@ function loop(now) {
     // GPU relief while a wipe, dense mega, or sliced carve runs (master's
     // quality-tier dip): full resolution restores the frame the queues
     // empty. fxDip latches early (imminent fuse) or in onExplode so the
-    // blast frame itself already renders cheap.
+    // blast frame itself already renders cheap. The rocket spool joins in:
+    // its overlapping liftoff smoke is the same fill-rate peak on an
+    // integrated GPU, so DPR stays at 1 while the smoke flag holds.
     const denseNow = denseFxActive() || megaFxActive() || megaCarveActive();
-    const bandNow = fxDip || bandActive() || denseNow;
+    const rocketNow = rocketSmokeActive();
+    const bandNow = fxDip || bandActive() || denseNow || rocketNow;
     if (!bandActive() && !denseNow) fxDip = false;
     if (bandNow !== bandDpr) {
       bandDpr = bandNow;

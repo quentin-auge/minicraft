@@ -161,7 +161,7 @@ export function spawnBurst(o) {
     else if (foreground) pts.renderOrder = 998;
   }
   sceneRef.add(pts);
-  bursts.push({ pts, vel, life, max: life, gravity, poolSig: sig, poolCap: positions.length / 3 });
+  bursts.push({ pts, vel, life, max: life, gravity, poolSig: sig, poolCap: positions.length / 3, n: count, phase: bursts.length & 1, acc: 0 });
 }
 
 // Dead-burst freelist for spawnBurst (see above): bounded, scene-agnostic,
@@ -185,8 +185,41 @@ function takePooledBurst(count, sig) {
   };
 }
 function returnBurstToPool(b) {
+  if (b.batch) return false;
   if (burstPool.length >= BURST_POOL_MAX) return false;
   burstPool.push({
+    geo: b.pts.geometry, mat: b.pts.material, pts: b.pts, vel: b.vel,
+    cap: b.poolCap, sig: b.poolSig,
+  });
+  return true;
+}
+
+// Dead-batch freelist for spawnBurstBatch (same rule): bounded, reused only
+// on matching capacity + material signature. Batch clouds run big (up to
+// BURST_BATCH_MAX) so they keep their own pool instead of mixing with the
+// small single-center bursts above.
+const BURST_BATCH_POOL_MAX = 24;
+const batchPool = [];
+function takePooledBatch(count, sig) {
+  let best = -1;
+  for (let i = 0; i < batchPool.length; i++) {
+    const e = batchPool[i];
+    if (e.sig !== sig || e.cap < count) continue;
+    if (best < 0 || e.cap < batchPool[best].cap) best = i;
+  }
+  if (best < 0) return null;
+  const [e] = batchPool.splice(best, 1);
+  return {
+    positions: e.geo.attributes.position.array,
+    colors: e.geo.attributes.color.array,
+    vel: e.vel,
+    geo: e.geo, mat: e.mat, pts: e.pts,
+  };
+}
+function returnBatchToPool(b) {
+  if (!b.batch) return false;
+  if (batchPool.length >= BURST_BATCH_POOL_MAX) return false;
+  batchPool.push({
     geo: b.pts.geometry, mat: b.pts.material, pts: b.pts, vel: b.vel,
     cap: b.poolCap, sig: b.poolSig,
   });
@@ -230,9 +263,11 @@ export function spawnBurstBatch(o) {
   } = o;
   const n = Math.min(centers.length * count, BURST_BATCH_MAX);
   if (n <= 0) return;
-  const positions = new Float32Array(n * 3);
-  const colors = new Float32Array(n * 3);
-  const vel = new Float32Array(n * 3);
+  const sig = size + "|" + (additive ? 1 : 0) + "|" + (foreground ? 1 : 0);
+  const pooled = takePooledBatch(n, sig);
+  const positions = pooled ? pooled.positions : new Float32Array(n * 3);
+  const colors = pooled ? pooled.colors : new Float32Array(n * 3);
+  const vel = pooled ? pooled.vel : new Float32Array(n * 3);
   // Per-center cone basis, built once so the inner loop never re-derives it.
   let axes = null;
   if (directions && directions.length) {
@@ -301,20 +336,28 @@ export function spawnBurstBatch(o) {
         colors[i * 3 + j] = Math.min(1, Math.max(0, color[j] + Math.random() * variance[j]));
     }
   }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-  const mat = new THREE.PointsMaterial({
+  const geo = pooled ? pooled.geo : new THREE.BufferGeometry();
+  if (pooled) {
+    geo.setDrawRange(0, n);
+    geo.attributes.position.needsUpdate = true;
+    geo.attributes.color.needsUpdate = true;
+  } else {
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  }
+  const mat = pooled ? pooled.mat : new THREE.PointsMaterial({
     size, vertexColors: true, transparent: true, depthWrite: false,
     depthTest: !foreground,
     blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
   });
-  const pts = new THREE.Points(geo, mat);
+  const pts = pooled ? pooled.pts : new THREE.Points(geo, mat);
   pts.frustumCulled = false;
-  if (renderOrder !== undefined) pts.renderOrder = renderOrder;
-  else if (foreground) pts.renderOrder = 998;
+  if (!pooled) {
+    if (renderOrder !== undefined) pts.renderOrder = renderOrder;
+    else if (foreground) pts.renderOrder = 998;
+  }
   sceneRef.add(pts);
-  bursts.push({ pts, vel, life, max: life, gravity });
+  bursts.push({ pts, vel, life, max: life, gravity, batch: true, poolSig: sig, poolCap: geo.attributes.position.array.length / 3, n, phase: bursts.length & 1, acc: 0 });
 }
 
 // Persistent band-wipe shell (master's ultraShell recipe): one Points cloud
@@ -1311,32 +1354,44 @@ export function spawnFlashBatch(o) {
   flashes.push({ mesh, life, max: life, size, growth, instanced: true, centers, dummy, vel: [bv[0] ?? 0, bv[1] ?? 0, bv[2] ?? 0] });
 }
 
+// Frame parity for the staggered burst integration below: halves the live
+// bursts uploading per frame (see tickFx).
+let fxTickParity = 0;
 export function tickFx(dt) {
+  fxTickParity ^= 1;
   for (let i = bursts.length - 1; i >= 0; i--) {
     const b = bursts[i];
     b.life -= dt;
     if (b.life <= 0) {
       sceneRef.remove(b.pts);
-      if (!returnBurstToPool(b)) {
+      if (!returnBurstToPool(b) && !returnBatchToPool(b)) {
         b.pts.geometry.dispose();
         b.pts.material.dispose();
       }
       bursts.splice(i, 1);
       continue;
     }
-    const p = b.pts.geometry.attributes.position.array;
-    for (let j = 0; j < b.vel.length; j += 3) {
-      b.vel[j + 1] -= b.gravity * dt;
-      p[j] += b.vel[j] * dt;
-      p[j + 1] += b.vel[j + 1] * dt;
-      p[j + 2] += b.vel[j + 2] * dt;
-    }
-    b.pts.geometry.attributes.position.needsUpdate = true;
-    // Attack + release envelope: a fresh cloud fades in instead of popping
-    // at full opacity, then fades out with its remaining life — no hard
-    // on/off edge when a spawner emits on a steady cadence.
+    // Staggered integration: life + opacity stay per-frame (smooth fades),
+    // positions integrate every second frame with the accumulated dt. Slow
+    // smoke (the liftoff cloud) cannot show the coarser step; fast embers
+    // keep the same total displacement, just in 2x steps. Per frame this
+    // halves both the JS integration and the position buffer uploads.
+    b.acc = (b.acc || 0) + dt;
     const age = b.max - b.life;
     b.pts.material.opacity = Math.min(1, age / FX_ATTACK, b.life / b.max);
+    if (b.phase === undefined) b.phase = fxTickParity;
+    if (b.phase !== fxTickParity) continue;
+    const step = b.acc;
+    b.acc = 0;
+    const p = b.pts.geometry.attributes.position.array;
+    const lim = Math.min((b.n ?? b.vel.length / 3) * 3, b.vel.length, p.length);
+    for (let j = 0; j < lim; j += 3) {
+      b.vel[j + 1] -= b.gravity * step;
+      p[j] += b.vel[j] * step;
+      p[j + 1] += b.vel[j + 1] * step;
+      p[j + 2] += b.vel[j + 2] * step;
+    }
+    b.pts.geometry.attributes.position.needsUpdate = true;
   }
   for (let i = flashes.length - 1; i >= 0; i--) {
     const f = flashes[i];

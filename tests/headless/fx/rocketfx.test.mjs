@@ -134,8 +134,8 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   // The tuned smoke envelope: height tunes span/drift, density the
   // count, both before the landing-curve scaling — never the lifetime.
   // The engine passes the baked envelope outright (height 0.2, density
-  // 1.5, lifetime x0.8).
-  const Y = { height: 0.2, density: 1.5 };
+  // 1.2, lifetime x0.6).
+  const Y = { height: 0.2, density: 1.2 };
   assert.equal(countdownFactor(0), 0, "the countdown starts smokeless");
   assert.ok(near(countdownFactor(1), 1.0), "a finished countdown plays factor 1");
   assert.ok(near(countdownFactor(0.5), 0.5), "the tremble scales linearly into liftoff");
@@ -233,7 +233,7 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(impactSrc.includes("spreadK: coneSpreadK(diameter.spreadMul)"), "the aim slope is read once");
   assert.ok(impactSrc.includes("baseK: coneBaseMul(diameter.spreadMul)"), "the base slope is read once");
   assert.ok(impactSrc.includes("lifeMul: depth.lifeMul"), "the depth drives the jet lifetime");
-  assert.ok(impactSrc.includes("smokeLife: 0.8"), "the smoke lifetime is baked");
+  assert.ok(impactSrc.includes("smokeLife: 0.6"), "the smoke lifetime is baked");
   assert.ok(impactSrc.includes("baseRadius = props.baseRadius * live.baseK"), "the setup widens the spawn disc");
   assert.ok(impactSrc.includes("fillRadius = props.fillRadius * live.baseK"), "the setup widens the spawn volume");
   assert.ok(impactSrc.includes("const SUB = 8"), "the disc samples eight points per nozzle");
@@ -267,25 +267,25 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   const landing = ROCKET_FX_EFFECTS.landing.layers;
   const envelope = landing.find((l) => l.place === "hullShell");
   assert.ok(envelope, "the landing wraps the hull");
-  assert.ok(envelope.rows >= 5, "the landing climbs the hull in rows");
+  assert.ok(envelope.rows >= 4, "the landing climbs the hull in rows");
   assert.ok(envelope.fillRadius >= 1.5, "the landing spawns blobs, not points");
-  assert.ok(envelope.steps >= 24, "the landing rings the hull finely enough");
+  assert.ok(envelope.steps >= 20, "the landing rings the hull finely enough");
   assert.ok(envelope.span <= 0.6, "the envelope stays low even at full strength");
   assert.deepEqual(envelope.scale, { count: "count", size: "size", span: "height", life: "duration", up: "height" },
     "the envelope scales by count, grain, span, life and drift");
   // A soft kiss collapses the envelope to the ground and kills the drift
   // and the lifetime; a max-speed drop blooms it to the knob-tuned height
   // (the lifetime stands alone, never the height's).
-  const Y = { height: 0.2, density: 1.5 };
+  const Y = { height: 0.2, density: 1.2 };
   const softProps = resolveLayer(envelope, { scale: fxScale("landing", 0), smokeY: Y });
   assert.equal(softProps.span, 0, "a soft kiss never climbs the hull");
   assert.equal(softProps.up, 0, "and never lifts off the ground");
-  assert.ok(near(softProps.life, 2.2 * 0.4), "but outlives a spawn tick");
+  assert.ok(near(softProps.life, 1.8 * 0.4), "but outlives a spawn tick");
   const hardProps = resolveLayer(envelope, { scale: fxScale("landing", 1), smokeY: Y });
   assert.ok(near(hardProps.span, 0.6 * Y.height), "a max-speed drop stays low");
   assert.ok(near(hardProps.up, 0.7 * Y.height), "and drifts up gently");
-  assert.ok(near(hardProps.life, 2.2), "and the cloud hangs briefly");
-  assert.ok(near(hardProps.count, Math.round(7 * Y.density * 1.5)), "and the density follows the knob");
+  assert.ok(near(hardProps.life, 1.8), "and the cloud hangs briefly");
+  assert.ok(near(hardProps.count, Math.round(5 * Y.density * 1.5)), "and the density follows the knob");
   assert.ok(!landing.some((l) => l.place === "footprintRing"), "the landing has no flat sheet left");
   assert.ok(ROCKET_FX_EFFECTS.landing.halo, "the landing plays a smoke halo");
 
@@ -321,7 +321,10 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(rocketSrc.includes("landingDust(BOOST_SPEED)"), "liftoff wires the max landing cloud");
   assert.ok(!rocketSrc.includes("cycleHalo"), "no halo cycling survives");
   assert.ok(rocketSrc.includes("TRAUMA_DECAY = 1.4"), "the decay rate is named once");
-  assert.ok(rocketSrc.includes("TREMOR_TRACK = TRAUMA_DECAY * 0.12"), "the tremor tracks decay x cadence");
+  assert.ok(rocketSrc.includes("const EXHAUST_CADENCE = 0.12"), "the exhaust cadence is named once");
+  assert.ok(rocketSrc.includes("SMOKE_CADENCE = EXHAUST_CADENCE * 2"), "the smoke runs every second exhaust tick");
+  assert.ok(rocketSrc.includes("TREMOR_TRACK = TRAUMA_DECAY * EXHAUST_CADENCE"), "the tremor tracks decay x cadence");
+  assert.ok(rocketSrc.includes("smokeT = SMOKE_CADENCE"), "the smoke emits on its own cadence");
   assert.ok(rocketSrc.includes("function shakeTick(factor, knob)"), "tracked ticks share one helper");
   assert.ok(rocketSrc.includes("function shakeFrame(factor, knob, dt)"), "per-frame adds share one helper");
   assert.ok(rocketSrc.includes("function shakeThump(factor, knob)"), "one-shots share one helper");

@@ -271,8 +271,8 @@ export function playFx(key, ctx = {}) {
   const diameter = ROCKET_FX_REACTOR_DIAMETERS[ctx.diameter] ?? ROCKET_FX_REACTOR_DIAMETERS[ROCKET_FX_DEFAULT_DIAMETER] ?? { spreadMul: 1 };
   const depth = ROCKET_FX_REACTOR_DEPTHS[ctx.depth] ?? ROCKET_FX_REACTOR_DEPTHS[ROCKET_FX_DEFAULT_DEPTH] ?? { lifeMul: 1 };
   const live = {
-    smokeY: { height: 0.2, density: 1.5 },
-    smokeLife: 0.8,
+    smokeY: { height: 0.2, density: 1.2 },
+    smokeLife: 0.6,
     spreadK: coneSpreadK(diameter.spreadMul),
     baseK: coneBaseMul(diameter.spreadMul),
     spreadMul: diameter.spreadMul,
