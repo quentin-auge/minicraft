@@ -674,6 +674,56 @@ export function assignNav(mob, target, opts = {}, preplanned = null) {
   return plan;
 }
 
+// Within reach of the route's end: the body centre is within its half
+// width plus one snout of the final goal cell, at the goal level.
+const END_REACH = 0.75;
+function reachedEnd(mob, nav) {
+  const g = nav.path[nav.path.length - 1];
+  if (!g) return false;
+  if (nav.index < nav.path.length - 2) return false;
+  if (Math.abs(mob.pos.y - goalRefY(g)) > 0.5) return false;
+  const reach = (mob.hw ?? 0.3) + END_REACH;
+  const dx = mob.pos.x - (g.x + 0.5), dz = mob.pos.z - (g.z + 0.5);
+  return dx * dx + dz * dz <= reach * reach;
+}
+
+// Unstick escalation for a planned mob (unstick.js calls it when the body
+// made no progress at all): at the end of the route it has arrived; else
+// the next planned cell is the one the body cannot enter (the planner sees
+// a fitting cell, the snout or a peer says otherwise) — route around it.
+// A third trip, or no route around, gives the plan up: the mob is never
+// held on a route it cannot walk. True when the plan handled the trip.
+export const NAV_UNSTICK_MAX = 2;
+export function navUnstick(mob, peers = null) {
+  const nav = mob.nav;
+  if (!nav) return false;
+  if (reachedEnd(mob, nav)) { clearNav(mob); return true; }
+  nav.unstuck = (nav.unstuck ?? 0) + 1;
+  if (nav.unstuck > NAV_UNSTICK_MAX) { clearNav(mob); return false; }
+  const next = nav.path[Math.min(nav.path.length - 1, nav.index + 1)];
+  if (next) nav.avoid = [...(nav.avoid ?? []), { x: next.x + 0.5, z: next.z + 0.5, r: 0.45 }];
+  const caps = { capabilities: nav.capabilities, ...(nav.caps ?? {}) };
+  const obstacles = [...peerObstacles(peers, mob), ...(nav.avoid ?? [])];
+  const plan = planPath(mob, nav.target, { ...caps, obstacles }) ??
+    planPath(mob, nav.target, { ...caps, obstacles: nav.avoid });
+  if (!plan) { clearNav(mob); return false; }
+  const route = routeOf(plan.cells);
+  nav.path = plan.cells;
+  nav.points = route.points;
+  nav.cum = route.cum;
+  nav.goalCells = plan.goalCells;
+  nav.tier = plan.tier ?? 0;
+  nav.moves3D = !!plan.moves3D;
+  nav.index = 0;
+  nav.steer = null;
+  nav.dev = 0;
+  nav.lastRem = null;
+  nav.pressT = 0;
+  nav.stillT = 0;
+  nav.wedged = false;
+  return true;
+}
+
 export function clearNav(mob) {
   if (!mob) return;
   mob.nav = null;
@@ -1115,6 +1165,14 @@ export function navTick(mob, dt, supported, floating, peers = null) {
     clearNav(mob);
     return false;
   }
+  // Wedged at the end of the route: the body stands still within reach of
+  // the final goal and the same route was already retried — it is as close
+  // as its body (snout included) can get, so it has arrived. A long snout
+  // facing a wall beside the goal cell would otherwise press forever.
+  if (nav.wedged && nav.stillT >= NAV_BLOCKED_T && reachedEnd(mob, nav)) {
+    clearNav(mob);
+    return false;
+  }
   // Wedged: decide now. The replan reads the live mobs as obstacles (a
   // moving one exactly like a parked one), so the route goes around them
   // instead of pushing through; with no route around, the plain plan
@@ -1133,8 +1191,8 @@ export function navTick(mob, dt, supported, floating, peers = null) {
     // abandon a reachable route on a timeout): a replan far from the
     // goal uses the same budget the head plan used instead of failing
     // under the shipped defaults.
-    const caps = { capabilities: nav.capabilities, ...(nav.caps ?? {}) };
-    const obstacles = peerObstacles(peers, mob);
+    const caps = { capabilities: nav.capabilities, ...(nav.caps ?? {}), obstacles: nav.avoid ?? undefined };
+    const obstacles = [...peerObstacles(peers, mob), ...(nav.avoid ?? [])];
     let plan = obstacles.length ? planPath(mob, nav.target, { ...caps, obstacles }) : null;
     if (!plan) plan = planPath(mob, nav.target, caps);
     if (!plan) {

@@ -10,6 +10,7 @@ import { getBlock, isSolid, colLiqTop, colTopIdx, dim } from "../core/store.js";
 import { dimSpec, dimHasMoon } from "../world/dimensions.js";
 import { MOON_MIN_Y } from "../world/moon.js";
 import { anyBodyAlive } from "../world/planets.js";
+const noBodyAlive = () => !anyBodyAlive();
 import { STAR_PLATFORM_R, starRidePin, starRevolve } from "../world/dress.js";
 
 export const PLAYER_HW = 0.3;
@@ -436,7 +437,7 @@ export function updatePlayer(dt) {
   // One sky, one gravity: the low-g rule near the Moon and above is shared
   // with mobs (core/launch.js gravityAt). Dies with the last body: no
   // celestial blocks left anywhere, no low-g.
-  const G = gravityAt(dimHasMoon(dim), !anyBodyAlive(), pos.y, MOON_MIN_Y);
+  const G = gravityAt(dimHasMoon(dim), noBodyAlive, pos.y, MOON_MIN_Y);
   readKeysMove(false);
   const sprintKey = isSprint(keys);
 

@@ -63,9 +63,14 @@ export function knockCutoff(peak) {
 
 // Gravity scale shared by every body: low gravity near the Moon and above
 // (no lunar blocks left, no low-g). Takes dimName + feet Y so mobs read the
-// same sky as the player — one sky, one gravity.
+// same sky as the player — one sky, one gravity. `moonGone` may be a
+// function: it is then only called when it can change the answer (in a
+// moon dimension, above moonMinY) — the gone read can cost a full sky scan
+// after a sky edit, and a body falling at ground level must never pay it.
 export function gravityAt(dimHasMoon, moonGone, y, moonMinY) {
-  return dimHasMoon && !moonGone && y >= moonMinY ? GRAVITY * 0.5 : GRAVITY;
+  if (!dimHasMoon || y < moonMinY) return GRAVITY;
+  const gone = typeof moonGone === "function" ? moonGone() : moonGone;
+  return gone ? GRAVITY : GRAVITY * 0.5;
 }
 
 // One gravity line, shared by every vertical chain (mover blast flight,

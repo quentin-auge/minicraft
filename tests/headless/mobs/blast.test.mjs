@@ -320,6 +320,14 @@ function flyUntilLanded(m, maxTicks = 480) {
   assert.equal(gravityAt(true, false, 50, 100), GRAVITY, 'below the moon: full-g');
   assert.equal(gravityAt(false, false, 200, 100), GRAVITY, 'moonless dim: full-g');
   assert.equal(gravityAt(true, true, 200, 100), GRAVITY, 'dead moon: full-g');
+  // Lazy gone read: a function is only called where it can change the
+  // answer (moon dimension, above the moon floor) — a body falling at
+  // ground level never pays the sky scan.
+  const boom = () => { throw new Error('gone read at ground level'); };
+  assert.equal(gravityAt(true, boom, 50, 100), GRAVITY, 'lazy: below the moon, never read');
+  assert.equal(gravityAt(false, boom, 200, 100), GRAVITY, 'lazy: moonless dim, never read');
+  assert.equal(gravityAt(true, () => false, 200, 100), GRAVITY * 0.5, 'lazy: live moon read');
+  assert.equal(gravityAt(true, () => true, 200, 100), GRAVITY, 'lazy: dead moon read');
   console.log('moon: shared low-g ok');
 }
 

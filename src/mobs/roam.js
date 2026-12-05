@@ -985,7 +985,7 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   if (c.detour) {
     const [fax, faz] = dirVec(c.axis);
     yawGoal = Math.atan2(c.target.x - fax - mob.pos.x, c.target.z - faz - mob.pos.z);
-  } else if (forceHeading != null && !c.smooth && !isStepCommit(mob) && !(mob._turnAway > 0)) {
+  } else if (forceHeading != null && !c.smooth && !c.escape && !isStepCommit(mob) && !(mob._turnAway > 0)) {
     // Group-plan override (forecast.js): the latched evasion heading wins
     // over the point re-aim for the tick. Slot-gated entry dodges steer
     // here (hole-ward by construction); smooth crossings ignore it
@@ -1035,8 +1035,13 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   const move = diagonal
     ? (m, nx, nz, ok) => { if (moveVector(m, nx, nz, ok) === 0) moveClamped(m, nx, nz, ok); }
     : moveClamped;
+  // Free strides (roam, plan, escape, detour, planner sidesteps) walk the
+  // continuous turn curve: no halt mid-motion for a turn. Precision commits
+  // keep the legacy gate (entries into mouths, staircases, locked
+  // crossings, soak pins, holds, the startle snap).
+  const curve = !c.entry && !isStepCommit(mob) && !c.smooth && !c.soak && !c.hold && !maneuver;
   const { err, dist } = driveToward(mob, dt, yawGoal, makeCommit, move,
-    { turnOk: turnGate, rate: maneuver ? TURN_RATE * 5 : undefined });
+    { turnOk: turnGate, rate: maneuver ? TURN_RATE * 5 : undefined, curve });
   // Step stall release: faced but going nowhere means the drop is blocked
   // (a peer parked on the tread) — drop the commit so decide re-aims
   // (a fresh 50/50 may re-commit once the tread clears). Turning in place
@@ -1191,8 +1196,38 @@ function decide(mob, dt, supported, floating, rand = Math.random, pickTarget, bl
       }
     }
   }
-  const target = strideTarget(mob, heading, rand) ?? pickTarget(mob, rand);
+  const full = strideTarget(mob, heading, rand) ?? pickTarget(mob, rand);
+  const short = full ? null : shortStride(mob, supported, floating, heading, blocked);
+  const target = full ?? short?.target;
   if (!target) return;
   if (cooled && mobHeadsToCooledMouth(mob, target.x, target.z)) return;
-  latchCommit(mob, heading, target, rand, prev);
+  latchCommit(mob, short ? short.heading : heading, target, rand, prev);
+}
+
+// Short-stride fallback: no 4-10 m stride walks from here (a maze corner,
+// a crowded trough nook, a pond corner) — commit the longest walkable run
+// instead of standing with no commit forever (nothing else would drive the
+// mob: the fallback chase needs a target). Body and nose are probed at
+// each heading (the commit drive uses the nose too, so the run is
+// reachable), the chosen open heading first, then the facing and the
+// 8 winds; peers cut a run where the step gate would refuse. Deterministic,
+// no rand draw.
+export const SHORT_MIN = 0.5;
+const SHORT_MAX = 3.0;
+function shortStride(mob, supported, floating, first, blocked = null) {
+  let best = null, bestD = SHORT_MIN;
+  for (const h of [first, mob.yaw, ...WINDS8]) {
+    if (h == null) continue;
+    const ok = makeStepOk(mob, supported, floating, mob.nose.along, h);
+    const sx = Math.sin(h), sz = Math.cos(h);
+    let d = rayDist(mob.pos.x, mob.pos.z, sx, sz, (x, z) => !ok(x, z), SHORT_MAX + 0.1, 0.1) - 0.1;
+    if (blocked && d > 0) {
+      for (let t = 0.25; t <= d + 1e-9; t += 0.25) {
+        if (blocked(mob.pos.x + sx * t, mob.pos.z + sz * t)) { d = t - 0.25; break; }
+      }
+    }
+    if (d > bestD + 1e-6) { best = h; bestD = d; }
+  }
+  if (best == null) return null;
+  return { heading: best, target: { x: mob.pos.x + Math.sin(best) * bestD, z: mob.pos.z + Math.cos(best) * bestD } };
 }

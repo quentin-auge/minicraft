@@ -11,6 +11,7 @@ MiniCraft — a Minecraft-style game that runs in the browser.
 - Serve statically: `python3 -m http.server 8383` (no backend; any static host works, e.g. GitHub Pages).
 - Syntax-check JS: copy the file to `/tmp/*.mjs` first when it uses ESM `import`, then `node --check`.
 - Headless world-gen check: copy `src/core/*` + `src/world/*` to a temp dir with `{"type":"module"}` and run the seed/houses assertions there (three-free modules only).
+- Mob locomotion audit (headless, real farm tick on adversarial scenes): `node tests/headless/mobs/audit/run.mjs [--scene maze,crowd-pen] [--seconds 60] [--seeds 1,2,3] [--detail]`; follow one mob tick by tick with `tests/headless/mobs/audit/trace.mjs --scene <name> --mob <i> --from <s> --to <s>`.
 
 ## Conventions
 

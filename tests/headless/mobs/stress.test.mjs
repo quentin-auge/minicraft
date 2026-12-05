@@ -1,0 +1,33 @@
+// Locomotion stress regression (three-free, node direct): the audit
+// harness (audit/harness.mjs — the real farm tick, metrics every tick) on
+// the adversarial scenes, short runs. Guards the engine-wide guarantees:
+// no mob stays blocked (stuck episodes stay short), nobody paces or spins
+// in place, no snap (teleport-like stride), no body cut into rock, and no
+// two cores merge. The full catalogue and the stutter metrics live in the
+// audit CLI (audit/run.mjs); this suite stays fast on purpose.
+import assert from "node:assert/strict";
+import { SCENES } from "./audit/scenes.mjs";
+import { runScene } from "./audit/harness.mjs";
+
+const RUNS = [
+  { name: "maze", seconds: 15, maxStuck: 4 },
+  { name: "crowd-pen", seconds: 15, maxStuck: 4 },
+  { name: "rugged", seconds: 15, maxStuck: 4 },
+  { name: "nav-rugged", seconds: 15, maxStuck: 4 },
+  { name: "1wide-into-water", seconds: 15, maxStuck: 4 },
+];
+const CORE_MAX = 0.45; // real core-core overlap: crossing pairs overlap, bodies never merge
+
+for (const run of RUNS) {
+  const scene = SCENES.find((s) => s.name === run.name);
+  const r = runScene(scene, { seconds: run.seconds, seed: 1 });
+  const tag = `${run.name}#1`;
+  assert.ok(r.stuck.maxS < run.maxStuck, `${tag}: no stall past ${run.maxStuck}s (max ${r.stuck.maxS}s ${JSON.stringify(r.stuckEps[0] ?? null)})`);
+  assert.equal(r.pace.count, 0, `${tag}: nobody paces in place (${JSON.stringify(r.paceEps[0] ?? null)})`);
+  assert.equal(r.spin.count, 0, `${tag}: nobody spins in place (${JSON.stringify(r.spinEps[0] ?? null)})`);
+  assert.equal(r.perMobMin.snaps, 0, `${tag}: no snap`);
+  assert.equal(r.wallTicks, 0, `${tag}: no body in rock`);
+  assert.ok(r.peer.coreMax < CORE_MAX, `${tag}: cores never merge (max ${r.peer.coreMax})`);
+  console.log(`PASS ${tag} (hiccups ${r.perMobMin.hiccups}/min, max stall ${r.stuck.maxS}s, ${r.cost.usPerMobTick}us/mob)`);
+}
+console.log("stress.test.mjs: ALL PASS");

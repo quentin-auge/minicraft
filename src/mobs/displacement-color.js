@@ -16,6 +16,7 @@
 // and the `userData` paint fields to `{ kind, legs, tailGroup }`.
 import * as THREE from "three";
 import { setModePaint } from "./paint.js";
+import { mobMode } from "./modes.js";
 
 // Single shared opaque mats, applied to the paintable body meshes and
 // restored after.
@@ -25,25 +26,21 @@ const tunnelPurpleMat = new THREE.MeshStandardMaterial({ color: 0x9933ff, roughn
 const passageOrangeMat = new THREE.MeshStandardMaterial({ color: 0xff8800, roughness: 0.9 });
 const stepYellowMat = new THREE.MeshStandardMaterial({ color: 0xffdd22, roughness: 0.9 });
 
-// The modes and their order, strongest first: the violet entry commit,
-// the orange 2-wide thread, the red 1-wide rail, the yellow staircase
-// (the step phase), the blue wall ride. One list, so a new mode is one
-// entry — the mover's flags are the only inputs (headless rigs assert
-// the flags, never the paint).
-const MODE_ORDER = [
-  { flag: "tunnelPass", mat: tunnelPurpleMat },
-  { flag: "inPassage", mat: passageOrangeMat },
-  { flag: "oneWide", mat: laneRedMat },
-  { flag: "stepping", mat: stepYellowMat },
-  { flag: "wallFollow", mat: wallBlueMat },
-];
+// The colour per displacement mode. The mode itself comes from the one
+// classifier (modes.js: strongest owner first — the audit harness reads
+// the same list), so the tint and the audit never disagree; modes with no
+// entry here keep the natural coat.
+const MODE_MATS = {
+  entry: tunnelPurpleMat,
+  passage: passageOrangeMat,
+  rail: laneRedMat,
+  step: stepYellowMat,
+  ride: wallBlueMat,
+};
 
-// The colour the mob's displacement mode asks for (null: the natural
-// coat). Red and blue never hold together (a lane is one or the other),
-// so the order between them is behaviour-neutral.
+// The colour the mob's displacement mode asks for (null: the natural coat).
 function modeColor(mob) {
-  for (const mode of MODE_ORDER) if (mob[mode.flag]) return mode.mat;
-  return null;
+  return MODE_MATS[mobMode(mob)] ?? null;
 }
 
 // The paint owner applies it (and gates it on ?color=1).

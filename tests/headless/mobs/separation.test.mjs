@@ -307,7 +307,10 @@ function headOn(coop) {
   assert.ok(contacts <= 30, `long crossing: ${contacts} contact ticks, want <= 30 (brushes, not grinds)`);
   assert.ok(maxPre < 0.15, `long crossing: max pen ${maxPre.toFixed(3)}, want < 0.15 (crossing-budget brushes only)`);
   assert.ok(maxStreak <= 30, `long crossing: ${maxStreak}-tick streak, want <= 30 (one pass-through, no grinding)`);
-  assert.ok(maxDev < 1.2, `long crossing: wandered ${maxDev.toFixed(2)}m off straight lines, want < 1.2 (one frank sidestep at most)`);
+  // One frank sidestep at most. The bound carries the turn curve (step.js
+  // turnWalk): the dodge and the return to the line walk short arcs instead
+  // of halting to pivot, which widens the excursion by about a decimetre.
+  assert.ok(maxDev < 1.35, `long crossing: wandered ${maxDev.toFixed(2)}m off straight lines, want < 1.35 (one frank sidestep at most)`);
   assert.equal(postViol, 0, "long crossing: post-separation violations");
   console.log(`PASS long-crossing (dev ${maxDev.toFixed(2)}m, arrived @${arrivedAt})`);
 }

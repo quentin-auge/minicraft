@@ -1,0 +1,339 @@
+// Mob locomotion audit harness (three-free, headless): runs the REAL farm
+// tick (planGroup → tickFarmMob × N → separateFarmMobs, exactly the order of
+// farm.js tickFarmMobs) on scripted scenes and instruments every mob every
+// tick: stutter (stop-go hiccups, yaw wobble, back-and-forth jitter, snaps),
+// blocking (stuck, pacing, spinning episodes), collisions (wall and peer
+// penetration), mode transitions (matrix + flaps) and tick cost.
+import { registerMobType } from "../../../../src/mobs/registry.js";
+import { LIVESTOCK_SPECS, specCircles } from "../../../../src/mobs/livestock.js";
+import {
+  FARM_WALK, PICK_COMFORT, tickFarmMob, separateFarmMobs, mobBlockedAt, worstPairPen,
+} from "../../../../src/mobs/mover.js";
+import { planGroup } from "../../../../src/mobs/forecast.js";
+import { buildMobGrid } from "../../../../src/mobs/grid.js";
+import { clearEntryClaims } from "../../../../src/mobs/entry.js";
+import { strideTarget, aabbIntersectsSolid, hasSupport, liquidSurface } from "../../../../src/mobs/step.js";
+import { normYaw } from "../../../../src/mobs/corridor.js";
+import { worstPairPenAt, SEP_GAP } from "../../../../src/mobs/collide.js";
+import { mobMode } from "../../../../src/mobs/modes.js";
+
+for (const kind of ["pig", "cow"]) {
+  registerMobType({ key: kind, capabilities: { walk: true, float: true, grabbable: true } });
+}
+
+export function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Same picker as farm.js (mob-aware retries when peers are known).
+export function pickTarget(mob, rand = Math.random, peers = null, grid = null) {
+  if (!peers) return strideTarget(mob, null, rand);
+  const blocked = (x, z) => mobBlockedAt(mob, x, z, mob.pos.y, peers, PICK_COMFORT, grid);
+  for (let t = 0; t < 4; t++) {
+    const s = strideTarget(mob, null, rand);
+    if (!s) return null;
+    if (!blocked(s.x, s.z)) return s;
+  }
+  return strideTarget(mob, null, rand);
+}
+
+// Same shape as farm.js makeFarmMob, minus the THREE root.
+export function makeFarmMob(kind, x, y, z, yaw, seed) {
+  const spec = LIVESTOCK_SPECS[kind];
+  const shape = specCircles(spec);
+  const rand = mulberry32(seed);
+  const mob = {
+    type: kind, dim: "over", pos: { x, y, z }, vel: { x: 0, y: 0, z: 0 },
+    hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
+    grabR: shape.grabR, grabH: shape.grabH,
+    grabSide: shape.grabSide, grabFront: shape.grabFront, grabBack: shape.grabBack,
+    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
+    yaw, yawTarget: yaw, target: null, wanderT: 1 + rand() * 3,
+    legPhase: rand() * Math.PI * 2, speed: FARM_WALK, rand,
+    stuckT: 0, lastX: x, lastZ: z, fallFrom: y, lane: null, servoStall: 0,
+    blendFrom: null, blendT: 0, roam: null, followLine: null, followCool: 0,
+    turnHold: 0,
+    entryScanT: 0, jrng: null, stepRng: null, stepping: false,
+    wallFollow: false, oneWide: false, tunnelPass: false, inPassage: false, passage: null,
+    entryCoolT: 0, entryCoolKey: null,
+  };
+  mob.target = pickTarget(mob, rand);
+  return mob;
+}
+
+// One farm tick, farm.js order: blast flyers solo, the rest with peers,
+// then the separation backstop.
+export function farmTick(mobs, dt, hooks = null) {
+  const buf = [], flyers = [];
+  for (const m of mobs) {
+    if (!m.alive) continue;
+    if (m._blast) { flyers.push(m); continue; }
+    m._peerIdx = buf.length;
+    buf.push(m);
+  }
+  const grid = buildMobGrid(buf, 3);
+  planGroup(buf, dt, grid);
+  for (const m of flyers) tickFarmMob(m, dt, pickTarget, m.rand);
+  for (const m of buf) {
+    hooks?.before?.(m);
+    tickFarmMob(m, dt, pickTarget, m.rand, buf, grid);
+  }
+  if (buf.length > 1) separateFarmMobs(buf, grid);
+}
+
+// --- metrics -------------------------------------------------------------
+
+const MOVE_FRAC = 0.5;    // moving: > 50% of the nominal stride
+const STOP_FRAC = 0.1;    // stopped: < 10% of the nominal stride
+const HICCUP_MAX = 0.25;  // a stop shorter than this between two runs is a hiccup
+const WOBBLE_RATE = 0.6;  // rad/s: yaw rate counted as a real turn
+const WOBBLE_GAP = 0.4;   // s: two turn reversals closer than this wobble
+const WOBBLE_AMP = 0.12;  // rad: ...when the swing between them is visible (~7°)
+const STUCK_WIN = 1.5;    // s: window for the stuck test
+const STUCK_NET = 0.15;   // m: net displacement under this over the window
+const STUCK_PATH = 0.6;   // m: path length under this over the window
+const PACE_WIN = 3.0;     // s: window for the pacing (back-and-forth) test
+const PACE_PATH = 1.5;    // m: walked at least this much...
+const PACE_NET = 0.35;    // m: ...but ended this close to the start
+const SPIN_WIN = 2.0;     // s
+const SPIN_TURN = 2 * Math.PI;
+const FLAP_MAX = 0.25;    // s: A→B→A with B shorter than this is a flap
+const WALL_TOL = 0.12;    // m: body overlap with rock tolerated (WALL_ALLOW graze rights + epsilon)
+const CORE_TOL = 0.05;    // m: real core-core overlap tolerated (bodies merging)
+const PART_TOL = 0.2;     // m: real overlap of any part pair tolerated (heads, tails)
+
+function newTrack(mob) {
+  return {
+    mob, t: 0,
+    hist: [],               // ring of {t, x, z, yaw, path, turn}
+    path: 0, turn: 0,
+    moving: null, stopRun: 0, lastRun: null,
+    hiccups: 0, wobbles: 0, lastRev: -1, lastRate: 0, flips: 0, lastD: null,
+    snaps: 0, vsnaps: 0,
+    stuck: null, stuckEps: [], pace: null, paceEps: [], spin: null, spinEps: [],
+    mode: null, modeT: 0, prevMode: null, prevModeDur: 0, modeTime: {},
+    wallTicks: 0, wallMax: 0,
+  };
+}
+
+export function createAudit(name, mobs, opts = {}) {
+  return {
+    name, mobs, dt: opts.dt ?? 1 / 60,
+    tracks: mobs.map(newTrack),
+    trans: new Map(), flaps: new Map(), byMode: {},
+    coreTicks: 0, coreMax: 0, partTicks: 0, partMax: 0,
+    ticks: 0, ms: 0, frameMax: 0,
+    events: [],
+  };
+}
+
+function bump(map, key, n = 1) { map.set(key, (map.get(key) ?? 0) + n); }
+function tally(audit, kind, mode) {
+  const m = audit.byMode[kind] ?? (audit.byMode[kind] = new Map());
+  bump(m, mode);
+}
+
+function windowStart(hist, tNow, win) {
+  // Oldest sample at or after tNow - win (hist is time-ordered).
+  let i = hist.length - 1;
+  while (i > 0 && hist[i - 1].t >= tNow - win) i--;
+  return hist[i];
+}
+
+function episode(track, key, active, t, info) {
+  const cur = track[key];
+  if (active) {
+    if (!cur) track[key] = { t0: t, info };
+    else cur.info = info;
+  } else if (cur) {
+    track[key + "Eps"].push({ t0: cur.t0, dur: t - cur.t0, ...cur.info });
+    track[key] = null;
+  }
+}
+
+function sampleTrack(audit, tr, dt) {
+  const m = tr.mob;
+  tr.t += dt;
+  const t = tr.t;
+  const prev = tr.hist[tr.hist.length - 1];
+  const x = m.pos.x, z = m.pos.z;
+  const nominal = FARM_WALK * dt;
+  const mode = mobMode(m);
+  tr.modeTime[mode] = (tr.modeTime[mode] ?? 0) + dt;
+  if (mode !== tr.mode) {
+    if (tr.mode != null) {
+      bump(audit.trans, `${tr.mode} -> ${mode}`);
+      // Flap: back to the mode left less than FLAP_MAX ago.
+      if (mode === tr.prevMode && tr.modeT < FLAP_MAX) bump(audit.flaps, `${tr.prevMode} <-> ${tr.mode}`);
+      tr.prevMode = tr.mode;
+    }
+    tr.mode = mode; tr.modeT = 0;
+  } else tr.modeT += dt;
+  if (!prev) {
+    tr.hist.push({ t, x, z, yaw: m.yaw, path: 0, turn: 0 });
+    return;
+  }
+  const dx = x - prev.x, dz = z - prev.z;
+  const d = Math.hypot(dx, dz);
+  const dyaw = normYaw(m.yaw - prev.yaw);
+  tr.path += d;
+  tr.turn += Math.abs(dyaw);
+  const exempt = m._blast || m.hop || mode === "air";
+  // Snaps: horizontal teleports and upward pops (falls and hops exempt).
+  if (!exempt && d > nominal * 3) {
+    tr.snaps++;
+    tally(audit, "snap", mode);
+    audit.events.push({ kind: "snap", mob: audit.tracks.indexOf(tr), t: +t.toFixed(2), mode, x, z, d: +d.toFixed(3) });
+  }
+  // Stop-go hiccups: a short stop between two moving runs.
+  const st = d > nominal * MOVE_FRAC ? "move" : d < nominal * STOP_FRAC ? "stop" : tr.moving;
+  if (st === "stop") { if (tr.stopRun === 0) tr.stopMode = mode; tr.stopRun += dt; }
+  if (st === "move") {
+    if (tr.moving === "stop" && tr.lastRun === "move" && tr.stopRun > 0 && tr.stopRun < HICCUP_MAX && !exempt) {
+      tr.hiccups++;
+      tally(audit, "hiccup", tr.stopMode ?? mode);
+      if (tr.hiccups <= 3) audit.events.push({ kind: "hiccup", mob: audit.tracks.indexOf(tr), t: +t.toFixed(2), mode, x: +x.toFixed(2), z: +z.toFixed(2), stop: +tr.stopRun.toFixed(3) });
+    }
+    tr.stopRun = 0;
+    tr.lastRun = "move";
+  }
+  if (st != null) tr.moving = st;
+  // Yaw wobble: turn reversals in quick succession (left-right-left).
+  const rate = dyaw / dt;
+  if (Math.abs(rate) > WOBBLE_RATE) {
+    if (tr.lastRate !== 0 && Math.sign(rate) !== Math.sign(tr.lastRate)) {
+      const swing = Math.abs(normYaw(m.yaw - (tr.revYaw ?? m.yaw)));
+      if (tr.lastRev >= 0 && t - tr.lastRev < WOBBLE_GAP && swing >= WOBBLE_AMP) { tr.wobbles++; tally(audit, "wobble", mode); }
+      tr.lastRev = t;
+      tr.revYaw = m.yaw;
+    }
+    tr.lastRate = rate;
+  }
+  // Direction flips: the body reverses its motion between ticks.
+  if (d > nominal * 0.3) {
+    if (tr.lastD && (dx * tr.lastD[0] + dz * tr.lastD[1]) < -0.3 * d * Math.hypot(tr.lastD[0], tr.lastD[1])) { tr.flips++; tally(audit, "flip", mode); }
+    tr.lastD = [dx, dz];
+  }
+  tr.hist.push({ t, x, z, yaw: m.yaw, path: tr.path, turn: tr.turn });
+  while (tr.hist.length > 2 && tr.hist[0].t < t - Math.max(STUCK_WIN, PACE_WIN, SPIN_WIN) - 0.1) tr.hist.shift();
+  const where = { mode, x: +x.toFixed(2), y: +m.pos.y.toFixed(2), z: +z.toFixed(2) };
+  // Stuck: barely any motion over the window (turning in place included).
+  if (t >= STUCK_WIN) {
+    const a = windowStart(tr.hist, t, STUCK_WIN);
+    const net = Math.hypot(x - a.x, z - a.z);
+    episode(tr, "stuck", net < STUCK_NET && tr.path - a.path < STUCK_PATH && !m._soakDwell, t, where);
+  }
+  // Pacing: walking a lot while going nowhere (back and forth).
+  if (t >= PACE_WIN) {
+    const a = windowStart(tr.hist, t, PACE_WIN);
+    const net = Math.hypot(x - a.x, z - a.z);
+    episode(tr, "pace", tr.path - a.path > PACE_PATH && net < PACE_NET, t, where);
+  }
+  // Spinning: a full turn or more in place.
+  if (t >= SPIN_WIN) {
+    const a = windowStart(tr.hist, t, SPIN_WIN);
+    const net = Math.hypot(x - a.x, z - a.z);
+    episode(tr, "spin", tr.turn - a.turn > SPIN_TURN && net < 0.5, t, where);
+  }
+  // Wall penetration (beyond graze tolerance), body box and nose disc.
+  const hw = Math.max(0.05, m.hw - WALL_TOL);
+  const inWall = aabbIntersectsSolid(x, m.pos.y + 0.02, z, hw, m.h - 0.04);
+  if (inWall) {
+    tr.wallTicks++;
+    tally(audit, "wall", mode);
+    if (tr.wallTicks <= 2) audit.events.push({ kind: "wall", mob: audit.tracks.indexOf(tr), t: +t.toFixed(2), ...where });
+  }
+}
+
+export function auditTick(audit, hooks = null) {
+  const t0 = performance.now();
+  farmTick(audit.mobs, audit.dt, hooks);
+  const ms = performance.now() - t0;
+  audit.ms += ms;
+  audit.frameMax = Math.max(audit.frameMax, ms);
+  audit.ticks++;
+  for (const tr of audit.tracks) if (tr.mob.alive) sampleTrack(audit, tr, audit.dt);
+  // Peer overlap after the backstop: real overlap (the comfort gap
+  // removed), cores merging apart from heads/tails crossing.
+  const ms2 = audit.mobs;
+  let core = 0, part = 0, coreMode = null;
+  const parts = new Float64Array(9);
+  for (let i = 0; i < ms2.length; i++) {
+    for (let j = i + 1; j < ms2.length; j++) {
+      const a = ms2[i], b = ms2[j];
+      if (!a.alive || !b.alive) continue;
+      if (Math.abs(a.pos.x - b.pos.x) > 3 || Math.abs(a.pos.z - b.pos.z) > 3 || Math.abs(a.pos.y - b.pos.y) > 1.2) continue;
+      parts.fill(0);
+      const w = worstPairPenAt(a.pos.x, a.pos.z, Math.sin(a.yaw), Math.cos(a.yaw), a.hw, a.nose, a.tail, b, i, j, parts);
+      if (!w) continue;
+      const c = parts[0] - SEP_GAP;
+      if (c > core) { core = c; coreMode = `${mobMode(a)}/${mobMode(b)}`; }
+      part = Math.max(part, w.pen - SEP_GAP);
+    }
+  }
+  if (core > CORE_TOL) { audit.coreTicks++; tally(audit, "core", coreMode); }
+  if (part > PART_TOL) audit.partTicks++;
+  audit.coreMax = Math.max(audit.coreMax, core);
+  audit.partMax = Math.max(audit.partMax, part);
+}
+
+export function finishAudit(audit) {
+  for (const tr of audit.tracks) {
+    for (const k of ["stuck", "pace", "spin"]) episode(tr, k, false, tr.t, null);
+  }
+  const mobMin = audit.tracks.reduce((s, tr) => s + tr.t, 0) / 60;
+  const sum = (f) => audit.tracks.reduce((s, tr) => s + f(tr), 0);
+  const eps = (k, min) => audit.tracks.flatMap((tr, i) => tr[k + "Eps"].filter((e) => e.dur >= min).map((e) => ({ mob: i, ...e })));
+  const modeTime = {};
+  for (const tr of audit.tracks) for (const [k, v] of Object.entries(tr.modeTime)) modeTime[k] = (modeTime[k] ?? 0) + v;
+  const totalT = Object.values(modeTime).reduce((a, b) => a + b, 0) || 1;
+  const modeShare = Object.fromEntries(Object.entries(modeTime).sort((a, b) => b[1] - a[1]).map(([k, v]) => [k, +(100 * v / totalT).toFixed(1)]));
+  const stuck = eps("stuck", STUCK_WIN);
+  const stuckLong = stuck.filter((e) => e.dur >= 4);
+  return {
+    name: audit.name,
+    mobs: audit.mobs.length,
+    seconds: +(audit.ticks * audit.dt).toFixed(1),
+    perMobMin: {
+      hiccups: +(sum((tr) => tr.hiccups) / mobMin).toFixed(2),
+      wobbles: +(sum((tr) => tr.wobbles) / mobMin).toFixed(2),
+      flips: +(sum((tr) => tr.flips) / mobMin).toFixed(2),
+      snaps: +(sum((tr) => tr.snaps) / mobMin).toFixed(2),
+      flaps: +([...audit.flaps.values()].reduce((a, b) => a + b, 0) / mobMin).toFixed(2),
+    },
+    stuck: { count: stuck.length, long: stuckLong.length, maxS: +Math.max(0, ...stuck.map((e) => e.dur)).toFixed(1) },
+    pace: { count: eps("pace", PACE_WIN).length },
+    spin: { count: eps("spin", SPIN_WIN).length },
+    wallTicks: sum((tr) => tr.wallTicks),
+    peer: { coreTicks: audit.coreTicks, coreMax: +audit.coreMax.toFixed(3), partTicks: audit.partTicks, partMax: +audit.partMax.toFixed(3) },
+    byMode: Object.fromEntries(Object.entries(audit.byMode).map(([k, m]) => [k, Object.fromEntries([...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6))])),
+    cost: { usPerMobTick: +((audit.ms * 1000) / (audit.ticks * Math.max(1, audit.mobs.length))).toFixed(1), frameMaxMs: +audit.frameMax.toFixed(2) },
+    modeShare,
+    topTrans: [...audit.trans.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12),
+    topFlaps: [...audit.flaps.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+    stuckEps: stuck.sort((a, b) => b.dur - a.dur).slice(0, 8),
+    paceEps: eps("pace", PACE_WIN).sort((a, b) => b.dur - a.dur).slice(0, 5),
+    spinEps: eps("spin", SPIN_WIN).sort((a, b) => b.dur - a.dur).slice(0, 5),
+    events: audit.events.slice(0, 12),
+  };
+}
+
+export function runScene(scene, { seconds = 60, dt = 1 / 60, seed = 1, jitter = false } = {}) {
+  clearEntryClaims();
+  const built = scene.build(seed);
+  const mobs = built.mobs;
+  const audit = createAudit(scene.name, mobs, { dt });
+  const rnd = mulberry32(seed * 977 + 13);
+  const ticks = Math.round(seconds / dt);
+  for (let i = 0; i < ticks; i++) {
+    if (jitter) audit.dt = dt * (0.5 + rnd() * 1.5);
+    built.beforeTick?.(i, audit);
+    auditTick(audit);
+  }
+  return finishAudit(audit);
+}
