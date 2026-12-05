@@ -21,6 +21,17 @@ clearEntryClaims();
 const built = scene.build(seed);
 const audit = createAudit(name, built.mobs);
 const f = (v) => (v == null ? "-" : (+v).toFixed(2));
+// 1-wide rule state (onewide.js): closed flag, each meeting (peer, kind,
+// gap, still clock, swap) and a running yield.
+const idx = (o) => `#${built.mobs.indexOf(o)}`;
+function onewideState(m) {
+  const ow = m._onewide;
+  if (!ow) return "";
+  const meets = [...ow.meetings].map(([o, mt]) =>
+    `${idx(o)}:${mt.active ? (mt.crossing ? "X" : "F") : "-"}${mt.swapped ? "s" : ""} g=${f(mt.gap)} st=${f(mt.stillT)}`);
+  const y = ow.yieldT > 0 && ow.yieldFrom ? ` YIELD<${idx(ow.yieldFrom)} ${f(ow.yieldT)}` : "";
+  return `ow=${ow.closed ? "closed" : "open"}[${meets.join(" ")}]${y}`;
+}
 const ticks = Math.round(to / audit.dt);
 for (let i = 0; i < ticks; i++) {
   built.beforeTick?.(i, audit);
@@ -45,6 +56,7 @@ for (let i = 0; i < ticks; i++) {
     m._liquidCapY != null ? `cap=${f(m._liquidCapY)}` : "", m._liquidConfined ? "confined" : "",
     m._liquidRearmT > 0 ? `rearm=${f(m._liquidRearmT)}` : "", m._liquidQueued ? "queued" : "",
     m.hop ? "HOP" : "", `vy=${f(m.vel?.y)}`,
+    onewideState(m),
     `near=${built.mobs.filter((o) => o !== m && Math.hypot(o.pos.x - m.pos.x, o.pos.z - m.pos.z) < 1.6 && Math.abs(o.pos.y - m.pos.y) < 1.5).map((o) => `#${built.mobs.indexOf(o)}(${f(o.pos.x)},${f(o.pos.y)},${f(o.pos.z)}${o.liquid ? "" : " dry"})`).join(" ")}`,
   ].filter(Boolean).join(" "));
 }

@@ -78,6 +78,38 @@ function corridorX(x0, x1, cz, fy) {
   }
 }
 
+// 1-wide shapes as cell lists (x, z), carved into a solid block 2 high.
+export const ONEWIDE_SHAPES = {
+  straight: Array.from({ length: 14 }, (_, i) => [i, 0]),
+  zigzag: Array.from({ length: 16 }, (_, i) => [i >> 1, (i + 1) >> 1]),
+  turn: [...Array.from({ length: 9 }, (_, i) => [i, 0]), ...Array.from({ length: 8 }, (_, i) => [8, i + 1])],
+  deadend: [...Array.from({ length: 7 }, (_, i) => [i, 0]), [6, 1], [6, 2], ...Array.from({ length: 7 }, (_, i) => [6 - i, 3])],
+};
+
+// Carve a 1-wide shape at an offset (floor y = 0, walls y = 1..2 around it).
+function carveShape(cells, ox, oz) {
+  const xs = cells.map((c) => c[0]), zs = cells.map((c) => c[1]);
+  fill(ox + Math.min(...xs) - 1, 0, oz + Math.min(...zs) - 1, ox + Math.max(...xs) + 1, 2, oz + Math.max(...zs) + 1, STONE);
+  for (const [x, z] of cells) fill(ox + x, 1, oz + z, ox + x, 2, oz + z, AIR);
+}
+
+// n mobs spread along a shape (two cells apart at least), facing along it.
+export function placeOnShape(cells, ox, oz, n, seed, mobs = []) {
+  const rnd = mulberry32(seed * 13 + 5);
+  const used = [];
+  let tries = 0;
+  const start = mobs.length;
+  while (mobs.length - start < n && tries++ < 4000) {
+    const i = Math.floor(rnd() * cells.length);
+    if (used.some((u) => Math.abs(u - i) < 2)) continue;
+    used.push(i);
+    const [x, z] = cells[i], nb = cells[i + 1] ?? cells[i - 1];
+    const yaw = Math.atan2(nb[0] - x, nb[1] - z) + (rnd() < 0.5 ? Math.PI : 0);
+    mobs.push(makeFarmMob(mobs.length % 2 ? "cow" : "pig", ox + x + 0.5, 1, oz + z + 0.5, yaw, seed * 101 + mobs.length));
+  }
+  return mobs;
+}
+
 // Tall water column crossed back and forth by a herd: 2x2 water, 10 high
 // (surface top 11), an optional 1x1 pillar against one face (top level with
 // the water unless stated) and an optional 2x2 lid. Every mob is pinned to
@@ -371,6 +403,28 @@ export const SCENES = [
     name: "lidded-column-south",
     note: "same column, flush lid, pillar on the south face",
     build: liddedColumn({ lid: 11, pillar: [0, -1] }),
+  },
+  {
+    name: "onewide-shapes",
+    note: "closed 1-wide straight / zigzag / turn / dead-end rails, 4 mobs each, plus an open corridor with 6",
+    build(seed) {
+      fresh();
+      const mobs = [];
+      const at = [["straight", 0, 0], ["zigzag", 20, 0], ["turn", 0, 10], ["deadend", 20, 10]];
+      for (const [k, ox, oz] of at) {
+        carveShape(ONEWIDE_SHAPES[k], ox, oz);
+        placeOnShape(ONEWIDE_SHAPES[k], ox, oz, 4, seed + ox + oz, mobs);
+      }
+      // Open: two fenced fields joined by a 12-long corridor.
+      field(-14, 24, -3, 34);
+      field(16, 24, 27, 34);
+      fill(-3, 1, 29, -3, 2, 29, AIR);
+      fill(16, 1, 29, 16, 2, 29, AIR);
+      corridorX(-2, 15, 29, 0);
+      const open = Array.from({ length: 18 }, (_, i) => [i - 2, 0]);
+      placeOnShape(open, 0, 29, 6, seed + 7, mobs);
+      return { mobs };
+    },
   },
   {
     name: "column-pillar",

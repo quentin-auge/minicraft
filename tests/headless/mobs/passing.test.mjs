@@ -127,7 +127,9 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
     // two metres are proximity, not contact — the offset must lead this.
     if (R.touchAt < 0 && mp > 0.1) R.touchAt = t;
     for (const m of list) {
-      if ((m._passPreT ?? 0) > 0 && R.preAt < 0) R.preAt = t;
+      // The sidestep starts: an anticipation window, or the offset itself
+      // leaving the centre line (a 1-wide meeting erects it directly).
+      if (((m._passPreT ?? 0) > 0 || Math.abs(m._lineOff ?? 0) > 0.02) && R.preAt < 0) R.preAt = t;
       const off = m._lineOff ?? 0;
       if (prevOff.has(m)) R.maxJump = Math.max(R.maxJump, Math.abs(off - prevOff.get(m)));
       prevOff.set(m, off);
@@ -377,7 +379,9 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
   const [A1, A2, B1, B2] = r.final;
   console.log(`passing-files-corner: crossed ${r.crossed}@${r.ticks} maxPen ${r.maxPen.toFixed(3)} bothStalledWorst ${r.bothStalledWorst} passTicks ${r.passTicks} pre@${r.preAt} touch@${r.touchAt} maxJump ${r.maxJump.toFixed(3)} staleOff ${r.staleOff} wallDeep ${r.wallDeep}`);
   assert.ok(r.crossed, "opposed files must walk through the corner");
-  assert.ok(r.maxPen <= PASS_BUDGET, `corner file overlap stays inside the budget (maxPen ${r.maxPen.toFixed(3)})`);
+  // The leaders' apex is the tight-L T-bone (one head across the other's
+  // flank at the corner): budget plus one simultaneous step, as there.
+  assert.ok(r.maxPen <= 0.6, `corner file overlap stays inside budget plus one simultaneous step (maxPen ${r.maxPen.toFixed(3)})`);
   assert.ok(r.bothStalledWorst <= 15, `no joint stall episode in the corner (worst ${r.bothStalledWorst} ticks)`);
   assert.ok(A1.x > A2.x - 1.0 && B1.z < B2.z + 1.0, "files keep their order through the corner");
   assert.ok(r.maxJump <= 0.16, `the offset slides, never hops (engagement step included; max jump ${r.maxJump.toFixed(3)})`);

@@ -41,6 +41,11 @@ for (const scene of scenes) {
       for (const e of r.paceEps) console.log("   pace   ", JSON.stringify(e));
       for (const e of r.spinEps) console.log("   spin   ", JSON.stringify(e));
       for (const e of r.events) console.log("   event  ", JSON.stringify(e));
+      if (r.onewide) {
+        const { worst, ...ow } = r.onewide;
+        console.log("   1-wide ", JSON.stringify(ow));
+        for (const w of worst) console.log("   meeting", JSON.stringify(w));
+      }
     }
   }
 }

@@ -101,8 +101,14 @@ export function escapeHeading(mob, supported, floating, peerBlocked = null, avoi
   // else every heading reads blocked from the first sample.
   const shrink = inGrazeBand(mob) ? WALL_ALLOW : 0;
   let best = null, bestScore = -Infinity;
-  for (let i = 0; i < HEADINGS; i++) {
-    const h = normYaw(mob.yaw + (i * 2 * Math.PI) / HEADINGS);
+  // The winds start at the facing; a dry body falls back on the four grid
+  // axes (in a one-cell corridor facing a few degrees off its axis every
+  // wind reads into the side walls, yet the corridor itself is open). A
+  // boxed floater keeps "no heading": its way out is the shore hop.
+  const axes = floating ? 0 : 4;
+  for (let i = 0; i < HEADINGS + axes; i++) {
+    if (i === HEADINGS && best) break;
+    const h = i < HEADINGS ? normYaw(mob.yaw + (i * 2 * Math.PI) / HEADINGS) : normYaw((i - HEADINGS) * Math.PI / 2);
     const ok = makeStepOk(mob, supported, floating, mob.nose.along, h, null, shrink);
     const sx = Math.sin(h), sz = Math.cos(h);
     let d = rayDist(mob.pos.x, mob.pos.z, sx, sz, (x, z) => !ok(x, z), ESCAPE_MAX + RAY_STEP, RAY_STEP) - RAY_STEP;

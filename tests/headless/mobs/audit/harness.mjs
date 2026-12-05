@@ -129,6 +129,67 @@ export function createAudit(name, mobs, opts = {}) {
     coreTicks: 0, coreMax: 0, partTicks: 0, partMax: 0,
     ticks: 0, ms: 0, frameMax: 0,
     events: [],
+    // 1-wide rule meetings (onewide.js): live meeting objects and the
+    // finished ones' records.
+    ow: { live: new Set(), done: [], yields: 0, cascades: 0 },
+  };
+}
+
+// 1-wide meetings: every meeting object any mob holds this tick; a meeting
+// that stops being live (cleared, or dropped with its pair) is recorded
+// with its kind, duration, swap and the R8 activity it saw.
+function sampleOnewide(audit) {
+  const ow = audit.ow;
+  const now = new Set();
+  for (const m of audit.mobs) {
+    const ctx = m._onewide;
+    if (!ctx) continue;
+    for (const mt of ctx.meetings.values()) if (mt.active) now.add(mt);
+  }
+  for (const mt of now) {
+    if (!ow.live.has(mt)) { mt._audit = { t: 0, crossing: false, swapped: false, still: 0, impossible: 0, yields: mt.yields ?? 0, cascades: mt.cascades ?? 0 }; }
+    const a = mt._audit;
+    a.t += audit.dt;
+    a.crossing = a.crossing || mt.crossing;
+    a.swapped = a.swapped || mt.swapped;
+    a.still = Math.max(a.still, mt.stillT ?? 0);
+    a.impossible = mt.impossibleT ?? 0;
+    a.x = (mt.a.pos.x + mt.b.pos.x) / 2; a.z = (mt.a.pos.z + mt.b.pos.z) / 2;
+    a.mobs = [audit.mobs.indexOf(mt.a), audit.mobs.indexOf(mt.b)];
+  }
+  for (const mt of ow.live) {
+    if (now.has(mt)) continue;
+    const a = mt._audit;
+    a.yields = (mt.yields ?? 0) - a.yields; a.cascades = (mt.cascades ?? 0) - a.cascades;
+    ow.done.push(a);
+  }
+  ow.live = now;
+}
+
+function onewideReport(audit) {
+  const ow = audit.ow;
+  for (const mt of ow.live) {
+    const a = mt._audit;
+    a.yields = (mt.yields ?? 0) - a.yields; a.cascades = (mt.cascades ?? 0) - a.cascades; a.open = true;
+    ow.done.push(a);
+  }
+  ow.live = new Set();
+  const d = ow.done;
+  if (!d.length) return null;
+  const r2 = (v) => +v.toFixed(2);
+  return {
+    meetings: d.length,
+    crossings: d.filter((a) => a.crossing && a.swapped).length,
+    files: d.filter((a) => !a.crossing).length,
+    yields: d.reduce((s, a) => s + a.yields, 0),
+    cascades: d.reduce((s, a) => s + a.cascades, 0),
+    meanS: r2(d.reduce((s, a) => s + a.t, 0) / d.length),
+    maxS: r2(Math.max(...d.map((a) => a.t))),
+    impossibleS: r2(Math.max(0, ...d.map((a) => a.impossible))),
+    worst: d.sort((a, b) => b.t - a.t).slice(0, 5).map((a) => ({
+      t: r2(a.t), mobs: a.mobs, x: r2(a.x), z: r2(a.z), kind: a.crossing ? "cross" : "file",
+      swapped: a.swapped, still: r2(a.still), yields: a.yields, cascades: a.cascades, open: !!a.open,
+    })),
   };
 }
 
@@ -260,6 +321,7 @@ export function auditTick(audit, hooks = null) {
   audit.frameMax = Math.max(audit.frameMax, ms);
   audit.ticks++;
   for (const tr of audit.tracks) if (tr.mob.alive) sampleTrack(audit, tr, audit.dt);
+  sampleOnewide(audit);
   // Peer overlap after the backstop: real overlap (the comfort gap
   // removed), cores merging apart from heads/tails crossing.
   const ms2 = audit.mobs;
@@ -322,6 +384,7 @@ export function finishAudit(audit) {
     paceEps: eps("pace", PACE_WIN).sort((a, b) => b.dur - a.dur).slice(0, 5),
     spinEps: eps("spin", SPIN_WIN).sort((a, b) => b.dur - a.dur).slice(0, 5),
     events: audit.events.slice(0, 12),
+    onewide: onewideReport(audit),
   };
 }
 
