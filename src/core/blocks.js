@@ -178,6 +178,17 @@ export function isTntLike(id) {
   return id === TNT || id === MEGA_TNT || id === ULTRA_TNT;
 }
 
+// Sweep policy for the rocket carve (and any future box sweep): one table
+// so new block families extend by adding an entry, never a fork.
+// `skip` leaves the cell (liquids, protected handled by the caller guards),
+// `detonate` collects it for the blast, `clear` removes it outright.
+export function carvePolicy(id) {
+  if (id == null || id === AIR) return "skip";
+  if (isTntLike(id)) return "detonate";
+  if (isLiquid(id)) return "skip";
+  return "clear";
+}
+
 // Highlight gate: the aim box reflects voxels only, never geometry. A
 // geometric celestial pick (id AIR on a body cylinder, possibly outside the
 // voxel volume entirely) stays fully actionable — remote place, grapple,

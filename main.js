@@ -26,7 +26,7 @@ import { fireHookTarget, fireSkyHook, grapplePick, mobGrabTarget, mobReleaseTarg
 import { initRope } from "./src/player/rope.js";
 import { tickTNT, initTNTFx, resetTNTMemory, clearRegularTntDim, clearTntCell, onExplode, onMegaPool, onCrater, onLiquidPurge, shakeSpecFor, bandActive, drainBlastRemesh, queueBlastRefresh, megaImminent, megaCarveActive, megaFxActive, MEGA_BLAST_T, MEGA_BLAST_TIME_SCALE, ultraFxSpec, useBodyTnt } from "./src/fx/tnt.js";
 import { initFx, tickFx, tickDenseFx, denseFxActive, prewarmDenseFx, prewarmBursts, spawnDense, flushDense, noteDenseSpawn, emitDebris } from "./src/fx/particles.js";
-import { resetDebrisFrame, drainBreaks, clearBreaks } from "./src/fx/debris.js";
+import { resetDebrisFrame, drainBreaks, clearBreaks, carveRecedeVel, carveLifeScale } from "./src/fx/debris.js";
 import { initPrecip, tickSnow } from "./src/fx/precip.js";
 import { MOON_MIN_Y, MOON_SURFACE_Y, MOON_R, generateMoon, generateMoonUnderRows, restoreBodyLakeWells, joinMoonLakeWater, markMoonBuilt, moonReady, moonChunkCenters, generateBody, generateBodySurface, generateBodySurfaceRows, generateBodyUnderRows, joinBodyLakeWaterStart, joinBodyLakeWaterSlice, bodyChunkCenters, bodyChunkKeys, findMoonSpawn, takeBodyFill, purgeUnsupportedKeeps, skyConverged } from "./src/world/moon.js";
 import {
@@ -95,7 +95,7 @@ import {
 import { setMobExtraSolid, shoveBodiesOutOfCells } from "./src/mobs/step.js";
 import {
   initRocket, resetRocket, tickRocket, rocketTakesOver, mobFadeOp,
-  rocketEditingBlocked, rocketSolidAt, rocketFlying, rocketSpeed, rocketThrustF, rocketBrakeF, carryRiders,
+  rocketEditingBlocked, rocketSolidAt, rocketFlying, rocketSpeed, rocketVelocity, rocketThrustF, rocketBrakeF, carryRiders,
 } from "./src/vehicles/rocket.js";
 import { initHomingTnt, fireHomingTnt, tickHomingTnt, clearHomingTnt } from "./src/mobs/homing.js";
 import { enterEndMobs, clearEndMobs, clearEndermenDim, tickEndMobs, notifyEndermanVoxelChange, teleportBlastEndermen, dragonHealth, setDragonVictoryHook, setMobSeed } from "./src/mobs/end.js";
@@ -1572,8 +1572,10 @@ let simTime = 0;
 
 // One debris flush per sim frame: drain every cause's journal and emit each
 // lot with its own shaping — hand breaks throw back along the aim axis, pine
-// overwrites puff upward, carve faces ride the vessel at true face centers
-// with the measured texel colors, blasts spread uniformly.
+// overwrites puff upward, carve faces gush off the wall at their true face
+// centers with the measured texel colors and ride the vessel frame at a
+// fixed local recede, so the same 60 b/s look reads at any flight speed —
+// blasts spread uniformly.
 function flushBreaks() {
   const lots = drainBreaks();
   if (!lots) return;
@@ -1585,8 +1587,11 @@ function flushBreaks() {
     } else if (lot.cause === "pine") {
       o.bias = [0, 6, 0];
     } else if (lot.cause === "carve") {
-      o.follow = true;
       o.measure = averageBlockColor;
+      const rv = rocketVelocity();
+      o.bias = carveRecedeVel(rv);
+      o.lifeScale = carveLifeScale(rv);
+      o.follow = true;
     }
     emitDebris(lot.cells, o);
   }

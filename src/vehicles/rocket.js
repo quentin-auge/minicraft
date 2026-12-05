@@ -15,6 +15,7 @@
 import * as THREE from "three";
 import {
   AIR, GLASS, GLOWSTONE, FLOWER, THRUSTER, BLOCK_INFO, isLiquid, isSolidId, isTntLike,
+  carvePolicy,
 } from "../core/blocks.js";
 import {
   dim, getBlock, setBlock, isSolid, isCellProtected, protectCell,
@@ -35,7 +36,9 @@ import { spaceSpeedMul, spaceFactorFromDist, landingDistBox, SPACE_BUFFER } from
 import { clearFlowerAt, noteFlowerPlace, noteFlowerPlaceShared, flowerVariantAt, flowerAngleAt, flowerPetalColors } from "../world/flowers.js";
 import { FLOWER_GEOS, flightFlowerMat } from "../render/flowers.js";
 import { clearReactionAt } from "../world/reactions.js";
-import { clearTNTBox } from "../fx/tnt.js";
+import { clearTNTBox, detonateVesselTnts, setTntKnockbackMuted } from "../fx/tnt.js";
+import { clearCellState } from "../world/clearcell.js";
+import { dressNoteBreak } from "../world/dress.js";
 import { notePortalEdits, ridingFillsFor, flightFillMat, noteStampedRides, toast } from "../world/portals.js";
 import { rideSigFromKey } from "../world/portalfills.js";
 import { severHook } from "../player/hook.js";
@@ -43,7 +46,7 @@ import { refreshBlocks, queueRefreshBlocks } from "../render/mesher.js";
 import { ORDERS } from "../render/orders.js";
 import { exposedFaces, speedFactor, countdownFactor, fxScale, CARVE_IMPACT_VARIANT_DEFAULT } from "../fx/rocketfx.js";
 import { playFx } from "../fx/rocketimpact.js";
-import { shiftFollowDebris } from "../fx/particles.js";
+import { setDebrisVesselBox, shiftFollowDebris } from "../fx/particles.js";
 import { recordBreak } from "../fx/debris.js";
 import { REACTOR_SETUP, mergeReactors } from "./reactors.js";
 import { dimTntTiersUnlocked, dimFloorY } from "../world/dimensions.js";
@@ -119,6 +122,11 @@ const CARVE_MAX = 2400;
 // below turns it into cubes.
 const CARVE_FACE_BUDGET = 24;
 const CARVE_FACE_FRAME_CAP = 192;
+// Cube faces per frame: the sustained trickle (see the carve token bucket in
+// fx/debris.js) lands on the hull-nearest walls only, so the pilot sees a
+// continuous gush instead of one cube per wall along the shaft. Fire and
+// ring still play over the whole frame cap.
+const CARVE_FACE_CUBE_CAP = 64;
 // Fixed impact look: the carve always plays the shipped tagged layers
 // (fire + cubes + ring) at the base cruise wall, at any flight speed.
 const CARVE_FX_FACTOR = 1;
@@ -229,7 +237,7 @@ let takeoffFrame = 0;
 const origin = new THREE.Vector3();
 const rvel = new THREE.Vector3();
 // Vessel pose at the previous flight tick: live carve debris rides the
-// per-tick delta, so the cloud stays glued to the ship under accel.
+// per-tick delta, so the cloud stays in the vessel frame at any speed.
 const shiftPrev = new THREE.Vector3();
 let shiftInit = false;
 // Pilot offset captured at boarding (pos - origin): the pin keeps the pilot
@@ -452,6 +460,11 @@ export function rocketFlying() {
 // Hull speed in blocks/s (current velocity magnitude), for the debug HUD.
 export function rocketSpeed() {
   return rvel.length();
+}
+
+// Hull velocity as a plain triple, for the carve vessel-frame recede.
+export function rocketVelocity() {
+  return [rvel.x, rvel.y, rvel.z];
 }
 
 // Gliding command pushes 0..2 (nominal 1, boosted 2 — ramped instead of
@@ -798,17 +811,22 @@ export function tickRocket(dt) {
     updateCountdown();
     // Leaving the dimension drops any pending wall impacts.
     carveFaces.length = 0;
+    setTntKnockbackMuted(false);
     chordWas = chordHeld();
     return;
   }
   if (!syncSite()) {
     setPrompt("");
     updateCountdown();
+    setTntKnockbackMuted(false);
     carveFaces.length = 0;
     chordWas = chordHeld();
     return;
   }
   if (moving?.group) moving.group.visible = phase !== "parked";
+  // The pilot (and the frozen landing crew) never takes the velocity shove:
+  // the pin would fight it and lose. The camera shake still carries it.
+  setTntKnockbackMuted(phase !== "parked");
   // The launch chord re-arms the moment it is released (see takeoffArmed).
   if (!chordHeld()) takeoffArmed = true;
   if (phase === "parked") {
@@ -841,16 +859,14 @@ export function tickRocket(dt) {
   applyHullFade();
   updatePrompt();
   updateCountdown();
+  updateDebrisVesselBox();
   flushCarveFaces();
 }
 
-// One batched blast per frame over the walls the ascent tore open, at the
-// true face positions (bbox–obstacle intersections — never rebased). Every
-// frame with a carve emits: fire + ring through the impact effect, cubes
-// through the unified debris emitter (same per-face budget as before, so a
-// fast tick reads as dense as a slow one). The live bursts ride the vessel
-// delta (see shiftFollowDebris), so the cloud stays visible at any speed or
-// accel instead of lagging down the shaft the fast ticks bore.
+// One batched blast per frame over the walls the ascent tore open. Faces
+// are stored relative to the carve origin, then rebased on the current
+// origin here: the gush rides the vessel frame, so a fast tick reads as
+// dense as a slow one and the cloud never spreads along the swept shaft.
 function flushCarveFaces() {
   const debrisFaces = carveFaces;
   carveFaces = [];
@@ -859,16 +875,41 @@ function flushCarveFaces() {
   let faces = debrisFaces;
   while (faces.length > CARVE_FACE_FRAME_CAP) faces = faces.filter((_, i) => i % 2 === 0);
   // Fixed cruise look at any speed: the same carve look standing still,
-  // cruising, or boosted. Fire, ring and debris all anchor on the same tick
-  // of shaft; the cloud rides the vessel delta, so it never diverges from
-  // the ship under accel.
-  playFx("impact", { faces, factor: CARVE_FX_FACTOR, vel: [rvel.x, rvel.y, rvel.z], variant: CARVE_IMPACT_VARIANT_DEFAULT });
+  // cruising, or boosted. Fire, ring, and debris all anchor on the current
+  // vessel frame instead of the world path the hull swept this tick.
+  const local = faces.map((f) => ({
+    ...f,
+    x: origin.x + f.rel[0],
+    y: origin.y + f.rel[1],
+    z: origin.z + f.rel[2],
+  }));
+  playFx("impact", { faces: local, factor: CARVE_FX_FACTOR, vel: [rvel.x, rvel.y, rvel.z], variant: CARVE_IMPACT_VARIANT_DEFAULT });
   // Every face records its own cleared wall (a glowstone's captured variant
   // color wins over its id lookup), so the burst covers the whole surface in
-  // its true colors once the main loop drains the journal this frame.
-  for (const f of faces) {
-    recordBreak(f.x, f.y, f.z, f.id ?? null, { c: [f.x, f.y, f.z], color: f.color ?? null, colors: f.colors ?? null, cause: "carve" });
+  // its true colors once the main loop drains the journal this frame. The
+  // contact normal rides along: the emitter gushes each cube off its wall.
+  // Cubes take only the 64 hull-nearest faces (|rel| is the exact vessel-frame
+  // distance from the current origin): the sustained trickle lands where the
+  // pilot looks instead of scattering one cube per wall along the shaft.
+  const near = local
+    .map((f) => [f.rel[0] * f.rel[0] + f.rel[1] * f.rel[1] + f.rel[2] * f.rel[2], f])
+    .sort((a, b) => a[0] - b[0])
+    .map(([, f]) => f);
+  for (const f of near.slice(0, CARVE_FACE_CUBE_CAP)) {
+    recordBreak(f.x, f.y, f.z, f.id ?? null, { c: [f.x, f.y, f.z], n: [f.nx, f.ny, f.nz], color: f.color ?? null, colors: f.colors ?? null, cause: "carve" });
   }
+}
+
+// World-space float box of the hull (margin included): carve cubes spawn
+// and drift outside it, never inside it. Null parked — no box to avoid.
+function updateDebrisVesselBox() {
+  if (!vesselBox || phase === "parked") { setDebrisVesselBox(null); return; }
+  const m = 0.3;
+  setDebrisVesselBox({
+    x0: origin.x + vesselBox.x0 - m, x1: origin.x + vesselBox.x1 + 1 + m,
+    y0: origin.y + vesselBox.y0 - m, y1: origin.y + vesselBox.y1 + 1 + m,
+    z0: origin.z + vesselBox.z0 - m, z1: origin.z + vesselBox.z1 + 1 + m,
+  });
 }
 
 function startCountdown(offer) {
@@ -1111,7 +1152,7 @@ function snapshot(shipCells) {
   // the climb carve handles everything higher on the way up).
   {
     const keepFrames = new Set(villageFrames);
-    let tntUp = false;
+    const upTnt = [];
     const upCleared = [];
     const vesselH = vesselBox.y1 - vesselBox.y0 + 1;
     for (let y = oy + box.y1 + 1; y <= oy + box.y1 + vesselH; y++)
@@ -1122,16 +1163,16 @@ function snapshot(shipCells) {
           if (isLiquid(id)) continue;
           if (isCellProtected(x, y, z)) continue;
           if (keepFrames.has(key(x, y, z))) continue;
-          if (isTntLike(id)) tntUp = true;
+          if (carvePolicy(id) === "detonate") { upTnt.push([x, y, z]); continue; }
           const glowSrgb = id === GLOWSTONE ? glowVariantColor(glowVariantAt(x, y, z)) : null;
           const bloomHues = id === FLOWER ? flowerPetalColors(x, y, z) : null;
           clearVesselCell(x, y, z, id);
           upCleared.push([x, y, z, id, glowSrgb, bloomHues]);
         }
-    if (tntUp) clearTNTBox(ox + box.x0, oy + box.y1 + 1, oz + box.z0, ox + box.x1, oy + box.y1 + vesselH, oz + box.z1);
     for (const c of upCleared) cleared.push(c);
     // The column torn open above the hull at liftoff: its walls burst too.
-    collectCarveFaces(upCleared);
+    collectCarveFaces(upCleared, { x: ox, y: oy, z: oz });
+    if (upTnt.length) detonateVesselTnts(upTnt, queueRefreshBlocks);
   }
   if (cleared.length) {
     notePortalEdits(cleared);
@@ -1549,13 +1590,14 @@ function tickFlight(dt) {
   if (carvedAny) refreshAllVessels(getBlock, shipExclusions());
 
   // Rigid debris follow: live carve bursts ride the vessel's per-tick delta,
-  // so the cloud stays glued to the ship instead of diverging from it under
-  // accel. Zero-delta ticks skip (parked, held, countdown).
+  // so the cloud stays in the vessel frame at any speed. The first tick only
+  // records the pose; zero-delta ticks skip inside the shift.
   if (!shiftInit) { shiftPrev.copy(origin); shiftInit = true; }
   else {
     shiftFollowDebris(origin.x - shiftPrev.x, origin.y - shiftPrev.y, origin.z - shiftPrev.z);
     shiftPrev.copy(origin);
   }
+
   if (moving?.group) moving.group.position.copy(origin);
   // The exhaust jet under the nozzles, streaming while the engines push —
   // up-burn and braking alike, always downward.
@@ -1706,16 +1748,16 @@ function finalizeLanding() {
   takeoffQueued = false;
 }
 
-// Clear one world cell with vessel index cleanup (glowstone/flower/
-// reaction indexes, moon dirty flag). Every vessel write path (liftoff
-// column, systematic sweep, landing stamp) clears through here, so index
+// Clear one world cell through the unified per-cell cleanup (glowstone/
+// flower/reaction/TNT indexes via `clearCellState`, pine garland trim via
+// `dressNoteBreak`), then the voxel write. Every vessel write path
+// (liftoff column, systematic sweep, landing stamp) shares it, so index
 // handling cannot drift between them. Callers own the guards (liquids,
-// protected cells, worldgen frames) and the TNT bookkeeping — this owns
-// only the removal.
+// protected cells, worldgen frames); obstacle TNT never reaches here —
+// the sweep collects it for post-pass detonation instead.
 function clearVesselCell(x, y, z, id) {
-  if (id === GLOWSTONE) clearGlowstoneAt(x, y, z);
-  else if (id === FLOWER) clearFlowerAt(x, y, z);
-  clearReactionAt(x, y, z);
+  dressNoteBreak(dim, x, y, z, id);
+  clearCellState(x, y, z, id);
   setBlock(x, y, z, AIR);
   if (y >= MOON_MIN_Y) markMoonDirty();
 }
@@ -1733,7 +1775,7 @@ function carveBoxAt(o, b) {
   const { x0, y0, z0, x1, y1, z1 } = b;
   const floor = dimFloorY();
   const cleared = [];
-  let tntHit = false;
+  const tntHits = [];
   let budget = CARVE_MAX;
   let exhausted = false;
   outer:
@@ -1747,7 +1789,9 @@ function carveBoxAt(o, b) {
         // The unbreakable floor level never carves: the hull crosses the
         // world floor without breaking the slab that seals the void.
         if (floor != null && y === floor) continue;
-        if (isTntLike(id)) tntHit = true;
+        // Obstacle TNT is second-click behavior: skip the clear, collect
+        // for post-pass detonation (a fuse would die with the block).
+        if (carvePolicy(id) === "detonate") { tntHits.push([x, y, z]); continue; }
         // Read a stone's own color before the clear drops its variant map.
         const glowSrgb = id === GLOWSTONE ? glowVariantColor(glowVariantAt(x, y, z)) : null;
         // A bloom carries its petal hues — same read-before-clear.
@@ -1756,13 +1800,16 @@ function carveBoxAt(o, b) {
         cleared.push([x, y, z, id, glowSrgb, bloomHues]);
         if (--budget <= 0) { rvel.set(0, 0, 0); exhausted = true; break outer; }
       }
-  if (!cleared.length) return { cleared, exhausted };
-  if (tntHit) clearTNTBox(x0, y0, z0, x1, y1, z1);
+  if (!cleared.length && !tntHits.length) return { cleared, exhausted };
   notePortalEdits(cleared);
   queueRefreshBlocks(cleared);
   // The rock this pass tore open: its exposed faces are the walls the
   // rocket just burst through, and they carry the explosive FX.
-  collectCarveFaces(cleared);
+  collectCarveFaces(cleared, o);
+  // Detonate after the sweep (never inside it): the whole collect goes as
+  // one manual-grade blast per kind-group — one pool union, manual chains
+  // for normals, one wipe per ultra volume — at the cost of one hand blast.
+  if (tntHits.length) detonateVesselTnts(tntHits, queueRefreshBlocks);
   return { cleared, exhausted };
 }
 
@@ -1781,7 +1828,7 @@ let carveFaces = [];
 // neighbour is still solid is a face the rocket burst through. Each face
 // carries its cleared cell's block id (3-tuples read null), so the debris
 // tints every face with its own wall.
-function collectCarveFaces(cells) {
+function collectCarveFaces(cells, o) {
   const byCell = new Map();
   const byColor = new Map();
   const byBloomHues = new Map();
@@ -1816,6 +1863,9 @@ function collectCarveFaces(cells) {
       f.colors = hues;
       f.color = hues[0];
     }
+    // Vessel-frame offset: the flush rebases every face on the current
+    // origin, so the gush follows the hull instead of trailing in the world.
+    f.rel = [f.x - o.x, f.y - o.y, f.z - o.z];
     carveFaces.push(f);
   }
 }

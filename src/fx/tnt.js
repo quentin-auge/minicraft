@@ -1250,6 +1250,7 @@ function applyMegaKnockback(cx, cy, cz, kind, R = kind.radius) {
   // Ground branch is the shared launcher (core/launch.js): the mob flight
   // reads the identical arc. Fly branch stays player-only (decaying impulse
   // through knockVel, which mobs never carry).
+  if (knockMuted) return;
   const v = computeMegaLaunch(pos.x, pos.y + 0.9, pos.z, cx, cy, cz, R);
   if (!v) return;
   if (flyOn) {
@@ -1314,6 +1315,13 @@ export function shakeSpecFor(kindKey) {
 
 const lit = new Map(); // "x,y,z" -> { x, y, z, id, fuse, total, kind }
 const sprites = new Map(); // "x,y,z" -> THREE.Sprite countdown
+// Knockback mute while piloting: the pilot is pinned to the vessel, so the
+// velocity shove would fight the pin (and lose); the camera shake still
+// carries the blast. Set by the rocket runtime per tick.
+let knockMuted = false;
+export function setTntKnockbackMuted(v) {
+  knockMuted = !!v;
+}
 // Pause contract: chain dues are sim-time (advanced by tickTNT's dt), never
 // wall-clock, so a pause freezes the cascade instead of firing it on resume.
 let simNow = 0;
@@ -2096,6 +2104,81 @@ function explode(cx, cy, cz, kind, refresh) {
   return touched;
 }
 
+// Vessel-collected obstacle TNT detonated as ONE manual-grade blast per
+// kind-group, immediately in the sweep post-pass: megas merge into a single
+// multi-seed pool union (one closure, one carve, one FX set — the same
+// voxels and the same cost as one manual second click on the chain, never N
+// sequential blasts), normals ride the manual chain machinery, ultras merge
+// per wipe volume. Synchronous like the hand path — there is no pacing queue
+// holding collected cells, so no collected cell can ever be lost to a
+// dropped queue: whatever stays live (pool-owned, protected) simply stands
+// for the next sweep exactly as after a manual blast.
+export function detonateVesselTnts(cells, refresh) {
+  const pools = new Map(); // kindKey -> { kind, seeds }
+  const ultras = [];
+  for (const [x, y, z] of cells) {
+    const id = getBlock(x, y, z);
+    if (!isTntLike(id)) continue;
+    const k = kindOfBlock(id);
+    if (k.band) ultras.push([x, y, z]);
+    else if (k.pool) {
+      let g = pools.get(k.key);
+      if (!g) { g = { kind: k, seeds: [] }; pools.set(k.key, g); }
+      g.seeds.push([x, y, z]);
+    } else queueChained(x, y, z, kindOf("normal"));
+  }
+  for (const { kind, seeds } of pools.values()) detonateVesselPool(seeds, kind, refresh);
+  if (ultras.length) detonateVesselUltras(ultras, refresh);
+}
+// One pooled blast over every collected seed of the kind: the same
+// transitive walk as the manual path, fronted by all live seeds at once, so
+// a whole chain (or field) goes in one union instead of one blast per cell.
+// Seeds owned by a running pool stay out and stay live — the running pool
+// (or the next sweep) owns them, never a dropped no-op.
+function detonateVesselPool(seeds, kind, refresh) {
+  const live = [];
+  for (const [x, y, z] of seeds) {
+    if (getBlock(x, y, z) !== kind.blockId) continue;
+    if (pooling.has(x + "," + y + "," + z)) continue;
+    live.push([x, y, z]);
+  }
+  if (!live.length) return;
+  live.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+  const job = startClusterJobs(live.map(([x, y, z]) => ({ x, y, z })), kind);
+  if (!job) return;
+  advanceClusterJob(job, Infinity);
+  const { members, sized: local } = finishClusterJob(job);
+  if (!members.length) return;
+  // First seed anchors the overlays and the drain ordering like a manual
+  // ignition on the chain.
+  const [ax, ay, az] = live[0];
+  const pooled = poolBlast(ax, ay, az, kind, members, local);
+  purgeBlastLiquids(pooled);
+  notePoolEdit();
+  if (refresh) refresh(pooled);
+}
+// One band wipe per distinct wipe volume: same-band/box/body ultras merge,
+// ignition cubes and sky gaps stay per-cell (their volumes never merge).
+function detonateVesselUltras(seeds, refresh) {
+  const seen = new Set();
+  for (const [x, y, z] of seeds) {
+    const id = getBlock(x, y, z);
+    const kind = isTntLike(id) ? kindOfBlock(id) : null;
+    if (!kind || !kind.band) continue;
+    const key = vesselUltraKey(x, y, z);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    explodeBand(x, y, z, kind, refresh);
+  }
+}
+function vesselUltraKey(x, y, z) {
+  const { vol, band, body } = wipeVolumeAt(x, y, z);
+  if (!vol) return "gap:" + x + "," + y + "," + z;
+  if (body) return "body:" + activeBodySeed() + ":" + (body.key ?? band);
+  if (vol.shape === "ball") return "ball:" + vol.cx + "," + vol.cy + "," + vol.cz + "," + vol.r;
+  return "box:" + vol.x0 + "," + vol.y0 + "," + vol.z0 + "-" + vol.x1 + "," + vol.y1 + "," + vol.z1;
+}
+
 // Neighboring TNT is queued with a short delay instead of detonating
 // synchronously, so chains read as a cascade with one flash/burst per block.
 // The block is left in place until its delayed blast clears it.
@@ -2214,6 +2297,13 @@ function collectMegaCluster(sx, sy, sz, kind, maxMembers = Infinity) {
 // member by member in the exact sync order, so a sliced run reaches bit-for-bit
 // the same fixpoint. Staleness (edit or pool flight) aborts the job.
 function startClusterJob(sx, sy, sz, kind) {
+  return startClusterJobs([{ x: sx, y: sy, z: sz }], kind);
+}
+// Multi-seed closure: the same transitive walk fronted by every seed at
+// once, so one call consumes a whole collected field in one union. Seeds are
+// taken in order (callers sort), growth/linkage unchanged — a single seed
+// reaches bit-for-bit the same fixpoint as the wrapper above.
+function startClusterJobs(seeds, kind) {
   const job = {
     kind, ver: clusterVersion, epoch: poolEpoch, fullSig: null,
     members: [], seen: new Set(),
@@ -2230,7 +2320,9 @@ function startClusterJob(sx, sy, sz, kind) {
     return true;
   };
   job.take = take;
-  if (!take(sx, sy, sz)) return null;
+  let any = false;
+  for (const s of seeds) if (take(s.x, s.y, s.z)) any = true;
+  if (!any) return null;
   // Live candidates, parsed once (stale keys purged once).
   for (const key of megaIndex) {
     const a = key.indexOf(",");
@@ -2356,6 +2448,12 @@ function queuePoolBoundaryChains(inRegion) {
 function explodePool(cx, cy, cz, kind) {
   const { members, sized: local } = detoMegaCluster(cx, cy, cz, kind);
   if (!members.length) return [];
+  return poolBlast(cx, cy, cz, kind, members, local);
+}
+// Shared pooled-blast body over one closure's members: one union carve with
+// one FX set. The manual single-seed path and the vessel multi-seed batch
+// detonate through exactly this, so both cost and voxels match.
+function poolBlast(cx, cy, cz, kind, members, local) {
   beginClusterBatch(); // balanced by finishCarveJob (big path) or the finally below (small path)
   const mult = members.length;
   const radii = local.map((e) => e.r);

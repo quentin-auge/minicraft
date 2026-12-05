@@ -4,7 +4,7 @@
 import * as THREE from "three";
 import { debrisIsUnlit, DEBRIS_TINT } from "../core/blocks.js";
 import { isSolid } from "../core/store.js";
-import { planDebris, takeDebrisBudget, HAND_TICK_MAX, stridePick } from "./debris.js";
+import { planDebris, takeDebrisBudget, takeCarveBudget, HAND_TICK_MAX, stridePick } from "./debris.js";
 
 let sceneRef = null;
 const bursts = [];
@@ -669,10 +669,10 @@ export function flushDense() {
 // Instanced voxel debris: a small pool of bursts, cheap at 384 boxes each.
 // One burst at a time swallowed every blast that landed inside the first
 // one's live window — a rocket carving a shaft frame after frame threw its
-// debris once and then nothing for half a second. The pool keeps six bursts
-// alive at once per family (a full-speed scrape holds ~6 ticks of
-// volume-scaled bursts), so each blast shows its own cubes.
-const DEBRIS_POOL_SIZE = 6;
+// debris once and then nothing for half a second. The pool keeps ten bursts
+// alive at once per family: a full-speed carve turns its short-lived bursts
+// over continuously, so the shaft reads as a jet of shards at any speed.
+const DEBRIS_POOL_SIZE = 10;
 const DEBRIS_BOXES = 384;
 // Two debris pools by source family (one material each, shared across the
 // bursts of a pool). The lit pool shades with the scene like ordinary voxels
@@ -683,7 +683,7 @@ const DEBRIS_BOXES = 384;
 // unlit pool reads like the self-lit sources (moon/planet rock emissive,
 // glowstone) with no fog fade, exactly as they do. Cubes route per block id
 // at spawn.
-let debrisLitPool = []; // [{ mesh, vel, pos, spin, rot, scl, bounce, rest, birth, life, n, active, count, moving, follow }]
+let debrisLitPool = []; // [{ mesh, vel, pos, spin, rot, scl, bounce, rest, birth, life, n, active, count, moving }]
 let debrisUnlitPool = [];
 const allDebrisPools = () => [...debrisLitPool, ...debrisUnlitPool];
 
@@ -736,6 +736,41 @@ const sphereRadii = new Float32Array(SPHERE_TABLE_N);
   }
 }
 
+// Vessel exclusion box (world-space float AABB, margin included by the
+// caller): carve debris never spawns or drifts inside the hull, so the
+// cloud reads around the ship instead of through it. Set per tick by the
+// rocket runtime, null when parked.
+let debrisVesselBox = null; // { x0, x1, y0, y1, z0, z1 } | null
+export function setDebrisVesselBox(box) {
+  debrisVesselBox = box;
+}
+// Push a point out of the vessel box: smallest-penetration face wins, with
+// its outward axis normal. Null outside the box (or with no box set).
+function excludeVessel(px, py, pz) {
+  const b = debrisVesselBox;
+  if (!b) return null;
+  if (px < b.x0 || px > b.x1 || py < b.y0 || py > b.y1 || pz < b.z0 || pz > b.z1) return null;
+  const dx0 = px - b.x0, dx1 = b.x1 - px;
+  const dy0 = py - b.y0, dy1 = b.y1 - py;
+  const dz0 = pz - b.z0, dz1 = b.z1 - pz;
+  const e = 0.02;
+  let m = dx0, nx = -1, ny = 0, nz = 0, x = b.x0 - e, y = py, z = pz;
+  if (dx1 < m) { m = dx1; nx = 1; ny = 0; nz = 0; x = b.x1 + e; y = py; z = pz; }
+  if (dy0 < m) { m = dy0; nx = 0; ny = -1; nz = 0; x = px; y = b.y0 - e; z = pz; }
+  if (dy1 < m) { m = dy1; nx = 0; ny = 1; nz = 0; x = px; y = b.y1 + e; z = pz; }
+  if (dz0 < m) { m = dz0; nx = 0; ny = 0; nz = -1; x = px; y = py; z = b.z0 - e; }
+  if (dz1 < m) { nx = 0; ny = 0; nz = 1; x = px; y = py; z = b.z1 + e; }
+  return { x, y, z, nx, ny, nz };
+}
+// Kill the inward part of a velocity against an outward normal (damped
+// bounce outward), so a pushed-out cube leaves instead of re-entering.
+function outwardFix(vx, vy, vz, nx, ny, nz) {
+  const dot = vx * nx + vy * ny + vz * nz;
+  if (dot >= 0) return [vx, vy, vz];
+  const k = -1.5 * dot;
+  return [vx + k * nx, vy + k * ny, vz + k * nz];
+}
+
 function makeDebrisBurst(unlit) {
   const n = DEBRIS_BOXES;
   const geo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
@@ -754,7 +789,7 @@ function makeDebrisBurst(unlit) {
 
 export function spawnDebris(o) {
   if (!sceneRef) return;
-  const { x, y, z, R, count = 260, life = 1.6, baseVel = null, colors = null, ids = null, centers = null, follow = false, speed = 1, size = 1 } = o;
+  const { x, y, z, R, count = 260, life = 1.6, baseVel = null, colors = null, ids = null, centers = null, dirs = null, kick = 0, up = 14, speed = 1, size = 1, follow = false } = o;
   if (!debrisLitPool.length) {
     for (let i = 0; i < DEBRIS_POOL_SIZE; i++) debrisLitPool.push(makeDebrisBurst(false));
     for (let i = 0; i < DEBRIS_POOL_SIZE; i++) debrisUnlitPool.push(makeDebrisBurst(true));
@@ -792,9 +827,19 @@ export function spawnDebris(o) {
     const tdx = sphereDirs[ti * 3], tdy = sphereDirs[ti * 3 + 1], tdz = sphereDirs[ti * 3 + 2];
     const rr = R * 0.5 * sphereRadii[(Math.random() * SPHERE_TABLE_N) | 0];
     const ox = multi ? centers[ci][0] : x, oy = multi ? centers[ci][1] : y, oz = multi ? centers[ci][2] : z;
+    // Per-center outward normal (carve face normal): the cube gushes along
+    // the wall it broke through, not as a uniform ball.
+    const dn = multi
+      ? (dirs?.length ? dirs[ci % dirs.length] : null)
+      : (dirs?.length ? dirs[i % dirs.length] : null);
     let px = ox + rr * tdx;
     let py = oy + rr * tdy;
     let pz = oz + rr * tdz;
+    // Vessel exclusion first: the hull cells read as air (the ship flew),
+    // so the rock probe below would not catch them — push out of the box
+    // before anything else.
+    const vex = excludeVessel(px, py, pz);
+    if (vex) { px = vex.x; py = vex.y; pz = vex.z; }
     // Spawn containment: a cube born inside rock (a pine overwrite whose
     // cell just turned solid) nudges up out of it, twice; nowhere to go
     // parks off-world instead of sitting embedded and invisible.
@@ -825,12 +870,12 @@ export function spawnDebris(o) {
     debris.bounce[idx] = 0;
     debris.rest[idx] = 0;
     const s = (10 + Math.random() * 22) * speed;
-    const [ivx, ivy, ivz] = applyBaseVel(
-      s * tdx,
-      (Math.abs(s * tdy) + 14 + Math.random() * 10) * speed,
-      s * tdz,
-      baseVel,
-    );
+    let vx = s * tdx + (dn ? dn[0] * kick : 0);
+    let vy = (Math.abs(s * tdy) + up + Math.random() * 10) * speed + (dn ? dn[1] * kick : 0);
+    let vz = s * tdz + (dn ? dn[2] * kick : 0);
+    // A cube pushed out of the hull leaves it: kill any inward remainder.
+    if (vex) [vx, vy, vz] = outwardFix(vx, vy, vz, vex.nx, vex.ny, vex.nz);
+    const [ivx, ivy, ivz] = applyBaseVel(vx, vy, vz, baseVel);
     debris.vel[idx * 3] = ivx;
     debris.vel[idx * 3 + 1] = ivy;
     debris.vel[idx * 3 + 2] = ivz;
@@ -912,8 +957,10 @@ export function debrisFreeCapacity() {
 // never queue, so a mega chain can't snowball the pools across frames.
 // `axis` biases the cloud off the aim (hand/chain debris flies back toward
 // the breaker, out of the broken face); null reads as the backend's
-// uniform sphere (blast, carve). `follow` pins the burst to the vessel
-// (carve only).
+// uniform sphere (blast, carve). Carve debris rides the vessel frame: the
+// flush passes a fixed local recede as `bias` and `follow`, so the shards
+// keep the same 60 b/s gush at any flight speed instead of spreading along
+// the swept shaft.
 export function emitDebris(slots, o = {}) {
   if (!sceneRef || !slots?.length) return 0;
   const plan = planDebris(slots, o);
@@ -925,7 +972,11 @@ export function emitDebris(slots, o = {}) {
   for (const id of plan.ids) if (id != null && debrisIsUnlit(id)) unlitIds++;
   // The hand path emits every tick a stroke is held: cap the request to
   // the sustainable trickle first (a tap never reaches it), then fit.
-  const want = o.cause === "break" ? Math.min(plan.count, HAND_TICK_MAX) : plan.count;
+  // Carve draws from its own token bucket instead: a liftoff column still
+  // bursts whole, but sustained flight sustains 32 a frame — the pool never
+  // saturates into emit-nothing cohorts.
+  let want = o.cause === "break" ? Math.min(plan.count, HAND_TICK_MAX) : plan.count;
+  if (o.cause === "carve") want = Math.min(want, takeCarveBudget(want));
   const unlitNeed = Math.round((want * unlitIds) / nIds);
   const litNeed = want - unlitNeed;
   const free = debrisFreeCapacity();
@@ -937,12 +988,13 @@ export function emitDebris(slots, o = {}) {
   if (count <= 0) return 0;
   // Even spread: fewer cubes than centers still cover the whole broken
   // area (stride) instead of only its head (prefix).
-  let centers = plan.centers, colors = plan.colors, ids = plan.ids;
+  let centers = plan.centers, colors = plan.colors, ids = plan.ids, dirs = plan.dirs;
   const pick = stridePick(centers.length, count);
   if (pick) {
     centers = pick.map((i) => centers[i]);
     colors = pick.map((i) => colors[i]);
     ids = pick.map((i) => ids[i]);
+    if (dirs) dirs = pick.map((i) => dirs[i]);
   }
   const { axis = null, bias = null, follow = false } = o;
   let baseVel = bias;
@@ -953,6 +1005,7 @@ export function emitDebris(slots, o = {}) {
   // Volume-scaled burst: split past one pool burst (384 boxes) so a big
   // event lands whole.
   const single = centers[0];
+  const multiDirs = dirs && dirs.length > 1 ? dirs : null;
   let remaining = count;
   while (remaining > 0) {
     const chunk = Math.min(384, remaining);
@@ -966,16 +1019,20 @@ export function emitDebris(slots, o = {}) {
       colors,
       ids,
       centers: centers.length > 1 ? centers : null,
-      follow,
+      dirs: multiDirs,
+      kick: plan.kick ?? 0,
+      up: plan.up,
       speed: plan.speed,
       size: plan.size ?? 1,
+      follow,
     });
   }
   return count;
 }
+const _dd = new THREE.Object3D();
 // Rigid vessel follow for carve debris: translates every live cube of the
-// follow-flagged bursts by the vessel's per-tick delta, so the cloud rides
-// the ship instead of diverging from it under accel. Zero-delta skips (no
+// follow-flagged bursts by the vessel's per-tick delta, so the cloud stays
+// in the vessel frame at any flight speed. Zero-delta ticks skip (no
 // upload); the integration loop below still owns gravity and spin.
 export function shiftFollowDebris(dx, dy, dz) {
   if (!dx && !dy && !dz) return;
@@ -998,7 +1055,6 @@ export function shiftFollowDebris(dx, dy, dz) {
     debris.mesh.instanceMatrix.needsUpdate = true;
   }
 }
-const _dd = new THREE.Object3D();
 export function tickDenseFx(dt) {
   if (!densePoolsLive && !allDebrisPools().some((d) => d.active)) {
     // Still advance clocks so births stay valid once pools exist.
@@ -1070,6 +1126,15 @@ export function tickDenseFx(dt) {
             vel[i * 3] *= 0.5; vel[i * 3 + 1] *= 0.5; vel[i * 3 + 2] *= -0.3;
           }
         }
+      }
+      // Vessel exclusion: the hull reads as air, so the probe above never
+      // catches it — push live cubes out of the box every frame instead of
+      // letting the ride carry them through the ship.
+      const vex = excludeVessel(nx, ny, nz);
+      if (vex) {
+        nx = vex.x; ny = vex.y; nz = vex.z;
+        const [ox2, oy2, oz2] = outwardFix(vel[i * 3], vel[i * 3 + 1], vel[i * 3 + 2], vex.nx, vex.ny, vex.nz);
+        vel[i * 3] = ox2; vel[i * 3 + 1] = oy2; vel[i * 3 + 2] = oz2;
       }
       pos[i * 3] = nx; pos[i * 3 + 1] = ny; pos[i * 3 + 2] = nz;
       debris.rot[i * 2] += debris.spin[i * 2] * dt;

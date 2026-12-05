@@ -1,11 +1,11 @@
 // Rocket carve debris: per-tick volume-scaled burst at true intersections,
-// rigid vessel follow, fixed shipped look.
+// vessel-frame gush, fixed shipped look.
 // Pure helpers run node-direct; the flush wiring is pinned by source.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-// --- carve debris: true intersections, rigid follow, per-tick volume -----
+// --- carve debris: true intersections, vessel-frame gush, per-tick volume ---
 {
   const { CARVE_DEBRIS_HALF, CARVE_IMPACT_VARIANT_DEFAULT } = await import("../../../src/fx/rocketfx.js");
   assert.equal(CARVE_DEBRIS_HALF, 3, "the debris box ships at 3");
@@ -20,18 +20,60 @@ import { fileURLToPath } from "node:url";
   assert.ok(!src.includes("traverseFaces"), "no traversal sample survives");
   assert.ok(src.includes("CARVE_FACE_FRAME_CAP = 192"), "the frame holds one tick of shaft");
   assert.ok(src.includes("carveFaces = carveFaces.filter((_, i) => i % 2 === 0);"), "past the cap the sample stride-thins");
+  assert.ok(src.includes("CARVE_FACE_CUBE_CAP = 64"), "cubes land on the hull-nearest walls only");
   assert.ok(src.includes('cause: "carve"'), "carve cubes scale with emitted faces through the unified emitter");
-  assert.ok(src.includes("faces, factor: CARVE_FX_FACTOR,"), "fire and ring anchor on the same tick of shaft");
+  assert.ok(src.includes("n: [f.nx, f.ny, f.nz]"), "every carve face carries its contact normal");
+  assert.ok(src.includes('carvePolicy(id) === "detonate"'), "obstacle TNT reads the sweep policy, never a fork");
+  assert.ok(src.includes("if (tntHits.length) detonateVesselTnts(tntHits, queueRefreshBlocks);"), "swept TNT detonates as one batch after the pass");
+  assert.ok(src.includes("if (upTnt.length) detonateVesselTnts(upTnt, queueRefreshBlocks);"), "liftoff TNT detonates as one batch");
+  // No pacing queue anywhere: one manual-grade blast per kind-group,
+  // immediate — there is no collected cell left to lose.
+  assert.ok(!src.includes("pendingVesselBlasts"), "no vessel blast queue survives");
+  assert.ok(!src.includes("drainVesselBlasts"), "no queue drain survives");
+  assert.ok(!src.includes("VESSEL_BLAST_"), "no per-tick blast cap survives");
+  assert.ok(!src.includes("detonateTntCell("), "the sweep never detonates cell by cell");
+  assert.ok(!src.includes("clearTNTBox(x0"), "no box purge survives on the sweep");
+  assert.ok(!src.includes("clearTNTBox(ox"), "no box purge survives at liftoff");
+  // One batch, manual machinery throughout: multi-seed pool union, manual
+  // chains for normals, one wipe per ultra volume — same cost as one hand
+  // blast, so no ghost can survive a consumed chain.
+  const tnt = readFileSync(fileURLToPath(new URL("../../../src/fx/tnt.js", import.meta.url)), "utf8");
+  assert.ok(!tnt.includes("opts.vessel"), "no vessel flag survives: the batch is the manual path");
+  assert.ok(tnt.includes("queueChained(x, y, z, kindOf("), "vessel normals ride the manual chain machinery");
+  assert.ok(tnt.includes("startClusterJobs(live.map("), "vessel megas walk one multi-seed union");
+  assert.ok(tnt.includes("poolBlast(ax, ay, az, kind, members, local);"), "the union detonates through the shared pooled body");
+  assert.ok(tnt.includes("explodeBand(x, y, z, kind, refresh);"), "each distinct ultra volume wipes once");
+  assert.ok(tnt.includes("function vesselUltraKey(x, y, z)"), "ultra volumes group by identity, never per cell");
+  assert.ok(tnt.includes("spawnBlastFx: spawnUltraBlastFx,"), "ultra still owns the inferno recipe");
+  assert.ok(tnt.includes("spawnBlastFx(cx, cy, cz, kind);"), "ultra FX still fires on the vessel path");
+  assert.ok(tnt.includes("poolLight(ax, ay, az, Rfx, styleKey);"), "pooled light still fires on the vessel path");
+  assert.ok(src.includes("dressNoteBreak(dim,"), "the sweep trims garlands like a hand break");
+  assert.ok(src.includes("clearCellState(x, y, z, id)"), "the sweep cleans through the unified clearer");
+  assert.ok(src.includes("updateDebrisVesselBox()"), "every tick refreshes the hull box");
+  assert.ok(src.includes("setDebrisVesselBox(null)"), "parked hulls own no box");
+  assert.ok(src.includes('setTntKnockbackMuted(phase !== "parked")'), "the pin wins over the shove off-park");
+  assert.ok(src.includes("faces: local, factor: CARVE_FX_FACTOR,"), "fire and ring anchor on the current vessel frame");
   assert.ok(!src.includes("faces: anchorFaces"), "no separate anchor faces survive");
   assert.ok(src.includes("recordBreak(f.x, f.y, f.z"), "debris covers the tick of shaft");
+  assert.ok(src.includes("near.slice(0, CARVE_FACE_CUBE_CAP)"), "cubes record the nearest faces, fire and ring keep them all");
+  assert.ok(src.includes("f.rel = [f.x - o.x, f.y - o.y, f.z - o.z]"), "faces store their vessel-frame offset");
+  assert.ok(src.includes("x: origin.x + f.rel[0]"), "the flush rebases faces on the current origin");
   assert.ok(!src.includes("f.x += dx"), "no centroid rebase survives");
   assert.ok(!src.includes('playFx("carve"'), "no hull dust call survives");
   assert.ok(src.includes("variant: CARVE_IMPACT_VARIANT_DEFAULT"), "the flush plays the fixed shipped look");
   assert.ok(src.includes("color: f.color ?? null"), "the flush tints every face with its own wall");
-  assert.ok(src.includes("shiftFollowDebris(origin.x - shiftPrev.x, origin.y - shiftPrev.y, origin.z - shiftPrev.z);"), "every flight tick carries the live debris");
+  assert.ok(src.includes("export function rocketVelocity()"), "the flush can read the vessel velocity");
+  assert.ok(src.includes("return [rvel.x, rvel.y, rvel.z];"), "the velocity reads as a plain triple");
+  assert.ok(src.includes("shiftFollowDebris(origin.x - shiftPrev.x"), "live carve debris ride the vessel delta");
+  assert.ok(src.includes("shiftInit = false"), "the follow state resets with the rocket");
+  assert.ok(src.includes("shiftPrev.copy(origin)"), "the tick records the pose for the next delta");
   const keys = readFileSync(fileURLToPath(new URL("../../../src/player/keys.js", import.meta.url)), "utf8");
   assert.ok(!keys.includes("isImpactVariantCycleCode"), "no variant key survives");
   const main = readFileSync(fileURLToPath(new URL("../../../main.js", import.meta.url)), "utf8");
+  assert.ok(main.includes("emitDebris(lot.cells, o)"), "carve cubes still ride the unified emitter");
+  assert.ok(main.includes("o.bias = carveRecedeVel(rv)"), "the carve flush passes the fixed local recede");
+  assert.ok(main.includes("o.lifeScale = carveLifeScale(rv)"), "the carve flush thins the lingering cloud at low speed");
+  assert.ok(main.includes("o.follow = true"), "the carve flush pins the shards to the vessel frame");
   assert.ok(!main.includes("cycleImpactVariant"), "no variant cursor survives");
   assert.ok(!main.includes("impactVariantName"), "no variant readout survives");
   assert.ok(!main.includes("rocketBoostInfo"), "no boost readout survives");
@@ -65,7 +107,7 @@ import { fileURLToPath } from "node:url";
   assert.ok(main.includes('" | v = " + Math.round(rocketFlying() ? rocketSpeed() : vel.length()))'), "the debug HUD shows the scalar speed");
   assert.ok(!main.includes("debrisHud()"), "no debris tuning readout survives in the HUD");
   // FOV-only: the eye never offsets, one hardcoded law, no key binding.
-  assert.ok(!main.includes('"KeyE"'), "E owns nothing, the feel is hardcoded");
+  assert.ok(!main.includes('"KeyE"'), "E owns nothing, the carve look is baked");
   assert.ok(main.includes("fovFeelOffset(rocketSpeed(), rocketThrustF(), rocketBrakeF())"), "the loop feeds speed and command to the hardcoded feel");
   assert.ok(!main.includes("rocketClampEye"), "no eye offset survives in flight");
   assert.ok(!src.includes("rocketClampEye"), "no dead clamp survives in the runtime");

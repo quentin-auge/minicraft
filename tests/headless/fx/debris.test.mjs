@@ -6,7 +6,9 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   DEBRIS_CAUSES, DEBRIS_EVENT_MAX, DEBRIS_SLOT_MAX, DEBRIS_FRAME_MAX,
-  DEBRIS_SPEC, resetDebrisFrame, takeDebrisBudget,
+  DEBRIS_SPEC, DEBRIS_UP, CARVE_REF_SPEED, carveRecedeVel, carveLifeScale,
+  resetDebrisFrame, takeDebrisBudget, takeCarveBudget,
+  CARVE_SUSTAIN, CARVE_BURST,
   vividLinear, tintFor, faceTints,
   planDebris, recordBreak, drainBreaks, clearBreaks,
 } from "../../../src/fx/debris.js";
@@ -14,6 +16,7 @@ import { srgbToLinear, DEBRIS_TINT } from "../../../src/core/blocks.js";
 import { flowerPetalColors, noteFlowerPlace, FLOWER_VARIANT_COUNT } from "../../../src/world/flowers.js";
 
 const STONE = 3, TNT = 10, MOON = 19, GLOWSTONE = 20, FLOWER = 11;
+const near = (a, b) => Math.abs(a - b) < 1e-9;
 
 // --- shipped spec: one fixed look, no runtime knobs --------------------
 {
@@ -32,6 +35,27 @@ const STONE = 3, TNT = 10, MOON = 19, GLOWSTONE = 20, FLOWER = 11;
   assert.equal(takeDebrisBudget(DEBRIS_FRAME_MAX + 1), DEBRIS_FRAME_MAX, "one frame holds one frame of cubes");
   resetDebrisFrame();
   console.log("PASS debris-budget");
+}
+
+// --- carve token bucket: burst whole, then sustain ----------------------------
+{
+  // Sustained straight flight demands ~768 cubes a frame against ~85 a frame
+  // of turnover on 3840 slots per family (a straight Moon crossing is all
+  // unlit rock): the bucket caps the draw so the pools never saturate into
+  // emit-nothing cohorts.
+  assert.equal(CARVE_SUSTAIN * Math.ceil(1.0 * 1.5 * 1.15 * 60), 3328, "the sustain rate fits one family with margin");
+  assert.ok(CARVE_SUSTAIN * Math.ceil(1.0 * 1.5 * 1.15 * 60) < 3840, "sustained carve never fills a family pool alone");
+  resetDebrisFrame();
+  assert.equal(takeCarveBudget(CARVE_BURST), CARVE_BURST, "a full bucket bursts whole (liftoff column)");
+  assert.equal(takeCarveBudget(1), 0, "an empty bucket pays nothing, never negative");
+  resetDebrisFrame();
+  assert.equal(takeCarveBudget(CARVE_BURST + 1), CARVE_SUSTAIN, "past the burst only the sustain refills");
+  resetDebrisFrame();
+  resetDebrisFrame();
+  assert.equal(takeCarveBudget(CARVE_BURST + 1), CARVE_SUSTAIN * 2, "the sustain accrues per frame up to the burst cap");
+  for (let i = 0; i < 30; i++) resetDebrisFrame();
+  assert.equal(takeCarveBudget(CARVE_BURST + 1), CARVE_BURST, "the bucket never accrues past the burst cap");
+  console.log("PASS debris-carve-bucket");
 }
 
 // --- plan: proportional, capped, per-cause ----------------------------------
@@ -60,15 +84,60 @@ const STONE = 3, TNT = 10, MOON = 19, GLOWSTONE = 20, FLOWER = 11;
   assert.equal(pine.life, DEBRIS_CAUSES.pine.life * DEBRIS_SPEC.life, "pine keeps its own life");
   const carve = planDebris(slots, { cause: "carve" });
   assert.equal(carve.count, DEBRIS_CAUSES.carve.perCube * DEBRIS_SPEC.density, "carve keeps its per-face budget");
-  assert.equal(carve.radius, 2.24, "carve keeps its shipped spread");
+  assert.equal(carve.radius, 1.0, "carve spawns tight to the shaft wall");
+  assert.equal(carve.speed, DEBRIS_CAUSES.carve.spread, "carve gushes at its own spread");
+  assert.equal(carve.size, DEBRIS_CAUSES.carve.size, "carve reads big cubes");
+  assert.equal(carve.kick, DEBRIS_CAUSES.carve.kick, "carve kicks along the face normal");
+  assert.equal(carve.up, DEBRIS_CAUSES.carve.up, "carve keeps its low upward float");
+  assert.ok(carve.up < DEBRIS_UP, "the wall gush rises less than the shipped float");
+  assert.equal(one.up, DEBRIS_UP, "other causes inherit the shipped upward float");
+  assert.deepEqual(carve.dirs, [null], "plain cells carry no normal");
   const unknown = planDebris(slots, { cause: "nope" });
   assert.equal(unknown.count, DEBRIS_CAUSES.break.perCube * DEBRIS_SPEC.density, "unknown causes read the hand shape");
 
-  const custom = [{ x: 1, y: 2, z: 3, id: STONE, c: [1.1, 2.2, 3.3], color: [0.1, 0.2, 0.3] }];
+  const custom = [{ x: 1, y: 2, z: 3, id: STONE, c: [1.1, 2.2, 3.3], n: [0, 1, 0], color: [0.1, 0.2, 0.3] }];
   const p = planDebris(custom, { cause: "carve" });
   assert.deepEqual(p.centers, [[1.1, 2.2, 3.3]], "carve slots keep their true face positions");
+  assert.deepEqual(p.dirs, [[0, 1, 0]], "carve slots keep their face normals");
   assert.deepEqual(p.colors, [[0.1, 0.2, 0.3].map(srgbToLinear)], "per-slot overrides win");
   console.log("PASS debris-plan");
+}
+
+// --- vessel-frame carve recede: the shards fall behind at 60 b/s ------------
+{
+  assert.equal(CARVE_REF_SPEED, 60, "the carve look is tuned at the old boost speed");
+  assert.equal(carveRecedeVel(null), null, "no emitter, no recede");
+  assert.equal(carveRecedeVel([0, 0, 0]), null, "a still emitter has no direction to recede along");
+  assert.equal(carveRecedeVel([NaN, 0, 0]), null, "a NaN emitter is safe");
+  assert.equal(carveRecedeVel([Infinity, 0, 0]), null, "an infinite emitter is safe");
+  const slow = carveRecedeVel([0, 0, -30]);
+  assert.ok(slow && near(slow[0], 0) && near(slow[1], 0) && near(slow[2], 60), "at 30 b/s the local recede is still 60");
+  assert.ok(near(Math.hypot(slow[0], slow[1], slow[2]), 60), "the local recede is the reference speed");
+  const fast = carveRecedeVel([0, 0, -300]);
+  assert.ok(fast && near(fast[0], 0) && near(fast[1], 0) && near(fast[2], 60), "at 300 b/s the local recede is unchanged");
+  assert.ok(near(-300 + fast[2], -240), "the world velocity grows with the vessel, the local one does not");
+  const diag = carveRecedeVel([300, 0, 300]);
+  assert.ok(diag, "a diagonal emitter recedes too");
+  assert.ok(near(Math.hypot(diag[0], diag[1], diag[2]), 60), "the local recede is always 60");
+  assert.equal(carveRecedeVel([0, 0, -300], 0)[2], 0, "a zero reference recedes nothing");
+  console.log("PASS debris-carve-recede");
+}
+
+// --- vessel-frame life ramp: thin cloud slow, full gush fast ----------------
+{
+  assert.equal(carveLifeScale(null), 0.6, "no emitter reads the floor");
+  assert.equal(carveLifeScale([0, 0, 0]), 0.6, "a still emitter reads the floor");
+  assert.equal(carveLifeScale([NaN, 0, 0]), 0.6, "a NaN emitter is safe");
+  assert.equal(carveLifeScale([0, 0, -30]), 0.8, "half the reference reads halfway up the ramp");
+  assert.equal(carveLifeScale([0, 0, -60]), 1.0, "the reference reads the full gush");
+  assert.equal(carveLifeScale([0, 0, -300]), 1.0, "past the reference the ramp clips");
+  assert.equal(carveLifeScale([0, 0, -30], 30), 1.0, "a custom reference rescales the ramp");
+  const slots = [{ x: 0, y: 0, z: 0, id: STONE }];
+  const full = planDebris(slots, { cause: "carve" });
+  const thin = planDebris(slots, { cause: "carve", lifeScale: 0.6 });
+  assert.equal(full.life, DEBRIS_CAUSES.carve.life * DEBRIS_SPEC.life, "carve defaults to the full life");
+  assert.equal(thin.life, DEBRIS_CAUSES.carve.life * DEBRIS_SPEC.life * 0.6, "the planner honors the life scale");
+  console.log("PASS debris-carve-life");
 }
 
 // --- multi-color slots: one cube cloud per hue, same cell --------------------
@@ -169,10 +238,10 @@ const STONE = 3, TNT = 10, MOON = 19, GLOWSTONE = 20, FLOWER = 11;
   assert.equal(big[0].cells.length, 256, "the sample stays bounded");
   assert.ok(big[0].cells.some((c) => c.x === 319), "late volume replaces into the sample");
 
-  // Per-cell overrides ride through (carve face positions, glowstone color).
-  recordBreak(1, 2, 3, STONE, { cause: "carve", c: [1.1, 2.2, 3.3], color: [0.1, 0.2, 0.3] });
+  // Per-cell overrides ride through (carve face positions + normals, glowstone color).
+  recordBreak(1, 2, 3, STONE, { cause: "carve", c: [1.1, 2.2, 3.3], n: [0, 1, 0], color: [0.1, 0.2, 0.3] });
   const carve = drainBreaks()[0];
-  assert.deepEqual(carve.cells[0], { x: 1, y: 2, z: 3, id: STONE, c: [1.1, 2.2, 3.3], color: [0.1, 0.2, 0.3] }, "overrides ride the record");
+  assert.deepEqual(carve.cells[0], { x: 1, y: 2, z: 3, id: STONE, c: [1.1, 2.2, 3.3], n: [0, 1, 0], color: [0.1, 0.2, 0.3] }, "overrides ride the record");
 
   // clearBreaks drops without emitting (pause, world reset).
   recordBreak(0, 0, 0, STONE);
@@ -184,6 +253,7 @@ const STONE = 3, TNT = 10, MOON = 19, GLOWSTONE = 20, FLOWER = 11;
 // --- voxel collision + spawn containment (pinned by source) ------------------
 {
   const parts = readFileSync(fileURLToPath(new URL("../../../src/fx/particles.js", import.meta.url)), "utf8");
+  const debrisSrc = readFileSync(fileURLToPath(new URL("../../../src/fx/debris.js", import.meta.url)), "utf8");
   assert.ok(parts.includes('} from "../core/store.js"'), "the backend reads voxels through the store");
   assert.ok(parts.includes("isSolid(Math.floor(nx), Math.floor(ny), Math.floor(nz))"), "every live cube probes its target cell once per frame");
   assert.ok(parts.includes("vel[i * 3] *= -0.3"), "the dominant axis reflects damped on a hit");
@@ -198,6 +268,14 @@ const STONE = 3, TNT = 10, MOON = 19, GLOWSTONE = 20, FLOWER = 11;
   assert.ok(parts.includes("size * (0.7 + Math.random() * 0.6)"), "spawned cubes vary around the tuned size");
   assert.ok(parts.includes("if (++debris.bounce[i] >= 3)"), "past three wall hits a cube parks instead of rattling");
   assert.ok(parts.includes("size: plan.size ?? 1"), "the emitter transits the planned size");
+  assert.ok(parts.includes("kick: plan.kick ?? 0"), "the emitter transits the planned kick");
+  assert.ok(parts.includes("dirs: multiDirs"), "the emitter forwards the face normals");
+  assert.ok(parts.includes("export function setDebrisVesselBox(box)"), "the runtime owns the hull box");
+  assert.ok(parts.includes("excludeVessel(px, py, pz)"), "spawns push out of the hull");
+  assert.ok(parts.includes("const vex = excludeVessel(nx, ny, nz);"), "live cubes push out of the hull every frame");
+  assert.ok(debrisSrc.includes("kick: 26"), "carve kicks hard off its wall");
+  assert.ok(debrisSrc.includes("up: 3"), "carve floats low so shards leave sideways");
+  assert.ok(parts.includes("up: plan.up"), "the emitter transits the planned upward float");
   console.log("PASS debris-collision");
 }
 
