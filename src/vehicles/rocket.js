@@ -32,7 +32,7 @@ import { isUp, isDown, isLeft, isRight, isSprint, isConfirm } from "../player/ke
 import { FLY, flyOn } from "../player/fly.js";
 import { clearGlowstoneAt, noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt, glowVariantColor } from "../world/glowstone.js";
 import { MOON_MIN_Y, MOON_SURFACE_Y, markMoonDirty } from "../world/moon.js";
-import { spaceSpeedMul, spaceFactorFromDist, landingDistBox, SPACE_BUFFER } from "../world/spacezone.js";
+import { spaceSpeedMul, spaceFactorFromDist, landingDistBox, descentBrake, SPACE_BUFFER } from "../world/spacezone.js";
 import { clearFlowerAt, noteFlowerPlace, noteFlowerPlaceShared, flowerVariantAt, flowerAngleAt, flowerPetalColors } from "../world/flowers.js";
 import { FLOWER_GEOS, flightFlowerMat } from "../render/flowers.js";
 import { clearReactionAt } from "../world/reactions.js";
@@ -1502,6 +1502,14 @@ function tickFlight(dt) {
   const dec = ACCEL * (1 + boostF) * dt;
   if (rvel.y > cap) rvel.y = Math.max(cap, rvel.y - dec);
   if (rvel.y < -cap) rvel.y = Math.min(-cap, rvel.y + dec);
+  // Forced but smooth return: inside the Moon-surface→reveal band a descent
+  // sheds speed on the energy curve to the local cap (see descentBrake), so
+  // a void-speed arrival is back to overworld speed at the reveal floor
+  // instead of screaming through it. Never past the cap, never a snap.
+  if (rvel.y < 0) {
+    const brake = descentBrake(origin.y, -rvel.y, cap);
+    if (brake > 0) rvel.y = Math.min(-cap, rvel.y + brake * dt);
+  }
 
   // Step the swept hull so fast moves never tunnel through a landing pad.
   // Unified rule: the whole bbox carves, every substep and every direction
