@@ -25,6 +25,7 @@ const ticks = Math.round(to / audit.dt);
 for (let i = 0; i < ticks; i++) {
   built.beforeTick?.(i, audit);
   auditTick(audit);
+  built.afterTick?.(i, audit);
   const t = (i + 1) * audit.dt;
   if (t < from || i % every) continue;
   const m = built.mobs[k];
@@ -39,6 +40,11 @@ for (let i = 0; i < ticks; i++) {
     m.nav ? `nav i=${m.nav.index}/${m.nav.path.length} still=${f(m.nav.stillT)} rp=${m.nav.replans}` : "",
     m._plan ? `plan=${f(m._plan.heading)}/${m._plan.slow}` : "",
     m._turnAway > 0 ? `away=${f(m._turnAway)}` : "", m._detour ? "detour" : "", m._peerHold ? "HOLD" : "",
-    m.passage ? `pass=${m.passage.kind}` : "", m.liquid ? `liq=${m.liquid.phase}` : "",
+    m.passage ? `pass=${m.passage.kind}` : "",
+    m.liquid ? `liq=${m.liquid.phase}${m.liquid.glide ? "+glide" : ""} exit=${f(m.liquid.exitYaw)}${m.liquid.plan ? `/plan ${f(m.liquid.plan.yaw)}` : ""} lt=${f(m.liquid.t)}` : "",
+    m._liquidCapY != null ? `cap=${f(m._liquidCapY)}` : "", m._liquidConfined ? "confined" : "",
+    m._liquidRearmT > 0 ? `rearm=${f(m._liquidRearmT)}` : "", m._liquidQueued ? "queued" : "",
+    m.hop ? "HOP" : "", `vy=${f(m.vel?.y)}`,
+    `near=${built.mobs.filter((o) => o !== m && Math.hypot(o.pos.x - m.pos.x, o.pos.z - m.pos.z) < 1.6 && Math.abs(o.pos.y - m.pos.y) < 1.5).map((o) => `#${built.mobs.indexOf(o)}(${f(o.pos.x)},${f(o.pos.y)},${f(o.pos.z)}${o.liquid ? "" : " dry"})`).join(" ")}`,
   ].filter(Boolean).join(" "));
 }

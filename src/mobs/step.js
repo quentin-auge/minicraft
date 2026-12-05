@@ -527,6 +527,9 @@ export function shoreExitTarget(mob, dx, dz) {
     if (aabbIntersectsSolid(gx, ty, gz, mob.nose.r, mob.h)) continue;
     if (liquidSurface(tx, ty, tz, mob.hw, mob.h) != null) continue;
     if (!centerHeadroom(tx, ty, tz, mob.h)) continue;
+    // A perch is not a shore: a landing with no dry way on (a 1x1 pillar
+    // top level with the water, an islet) would strand the mob up there.
+    if (!landingHasWayOn(mob, tx, ty, tz)) continue;
     // Ballistic clearance: solve the arc first, then require the body to
     // clear the mid-flight column at the arc's own predicted peak.
     const dist = Math.hypot(tx - mob.pos.x, tz - mob.pos.z);
@@ -552,6 +555,23 @@ export function shoreExitTarget(mob, dx, dz) {
     if (hopArcClear(mob, lift)) return lift;
   }
   return null;
+}
+
+// Dry way on from a hop landing: at least one of the 8 one-cell strides
+// from the landing reaches dry ground within the legal drop, with room for
+// the body. The water just left never counts — a landing whose only way on
+// is back into it is a perch.
+export function landingHasWayOn(mob, tx, ty, tz) {
+  for (let k = 0; k < 8; k++) {
+    const a = (k * Math.PI) / 4;
+    const px = tx + Math.sin(a), pz = tz + Math.cos(a);
+    const g = groundBelow(px, ty + 1, pz);
+    if (g == null || !dropAllowed(ty, g, mob.maxDrop ?? 1, mob.stepUp ?? 0)) continue;
+    if (isLiquid(getBlock(Math.floor(px), Math.floor(g), Math.floor(pz)))) continue;
+    if (aabbIntersectsSolid(px, g + 0.01, pz, mob.hw, mob.h)) continue;
+    return true;
+  }
+  return false;
 }
 
 // Hop pose at time t (horizontal motion starts after `delay`).
@@ -944,7 +964,12 @@ export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = 
         }
         return false;
       };
-      if (wetBelow(nx, nz)) return false;
+      // Already hanging over the liquid (a bank slide left the core column
+      // there, the footprint still on the bank): the core column no longer
+      // vetoes, so the body can step back off it — refusing every wet core
+      // destination froze it on the spot. The nose column still refuses
+      // heading further in.
+      if (!wetBelow(mob.pos.x, mob.pos.z) && wetBelow(nx, nz)) return false;
       const gx = nx + Math.sin(yaw) * foot, gz = nz + Math.cos(yaw) * foot;
       if (wetBelow(gx, gz)) return false;
     }

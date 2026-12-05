@@ -29,7 +29,8 @@ for (const scene of scenes) {
       `${(r.name + "#" + seed).padEnd(22)} mobs=${String(r.mobs).padStart(2)} ` +
       `hic=${p.hiccups} wob=${p.wobbles} flip=${p.flips} snap=${p.snaps} flap=${p.flaps} | ` +
       `stuck=${r.stuck.count}(long ${r.stuck.long}, max ${r.stuck.maxS}s) pace=${r.pace.count} spin=${r.spin.count} | ` +
-      `wall=${r.wallTicks} core=${r.peer.coreTicks}/${r.peer.coreMax} part=${r.peer.partTicks}/${r.peer.partMax} | ${r.cost.usPerMobTick}us/mob ${r.cost.frameMaxMs}ms`,
+      `wall=${r.wallTicks} core=${r.peer.coreTicks}/${r.peer.coreMax} part=${r.peer.partTicks}/${r.peer.partMax} | ${r.cost.usPerMobTick}us/mob ${r.cost.frameMaxMs}ms` +
+      (r.extra ? ` | ${JSON.stringify(r.extra)}` : ""),
     );
     if (flag("detail")) {
       console.log("   modes  ", JSON.stringify(r.modeShare));

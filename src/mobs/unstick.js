@@ -30,6 +30,7 @@ export const ESCAPE_MAX = 3.0;   // m: longest escape stride
 export const ESCAPE_MIN = 0.75;
 export const ESCAPE_SPAN = 3.0;  // s: escape commit time budget
 export const REPEAT_T = 6.0;     // s: a new trip this soon escalates
+export const DEFER_MAX = 3.0;    // s: a running maneuver holds the trip off this long at most
 const HEADINGS = 16;
 const RAY_STEP = 0.1;
 const PEER_STEP = 0.25;
@@ -62,10 +63,14 @@ export function progressTick(mob, dt) {
   if (bx * bx + bz * bz > PACE_R * PACE_R || Math.abs(dy) > UNSTICK_R) {
     p.bx = x; p.bz = z; p.bt = 0; p.bturn = 0;
   } else { p.bt += dt; p.bturn += turned; }
-  // A recovery maneuver already running (peer turn-away, stuck detour, a
-  // shore hop) owns the moment: the clocks keep counting and trip the tick
-  // it ends if it did not help, but never cancel it halfway.
-  if ((mob._turnAway ?? 0) > 0 || mob._detour === true || mob.hop) return null;
+  // A recovery maneuver already running (peer turn-away, a live stuck
+  // detour commit, a shore hop) owns the moment: the clocks keep counting
+  // and trip the tick it ends if it did not help, but never cancel it
+  // halfway — up to DEFER_MAX: a maneuver that has not moved the body by
+  // then has failed (and a stale flag can never hold the trip off).
+  const maneuver = (mob._turnAway ?? 0) > 0 || mob.hop ||
+    (mob._detour === true && mob.roam?.mode === "commit" && mob.roam.entry !== true && mob.roam.escape !== true);
+  if (maneuver && p.at < DEFER_MAX) return null;
   if (p.at >= UNSTICK_T) return "stuck";
   if (p.bt >= PACE_T) return "pace";
   if (p.bturn >= ORBIT_TURN) return "orbit";
@@ -163,12 +168,19 @@ export function unstick(mob, trip, ctx) {
   p.trips++;
   rearm(mob);
   if (mob.nav && ctx.navUnstick && ctx.navUnstick(mob)) return "nav";
-  // Only the exit veto boxes a swimmer in; a dry mob's "don't dive"
-  // decision stands (its escape walks a dry heading instead).
+  // A held "ignore the shore" is exactly what boxes a swimmer in.
   if (ctx.floating) mob._transNoExitT = 0;
   const avoid = p.level > 0 ? p.lastHeading : null;
-  let esc = escapeHeading(mob, ctx.supported, ctx.floating, p.level > 1 ? null : ctx.peerBlocked, avoid);
-  if (!esc && ctx.peerBlocked) esc = escapeHeading(mob, ctx.supported, ctx.floating, null, avoid);
+  const pick = () => escapeHeading(mob, ctx.supported, ctx.floating, p.level > 1 ? null : ctx.peerBlocked, avoid) ??
+    (ctx.peerBlocked ? escapeHeading(mob, ctx.supported, ctx.floating, null, avoid) : null);
+  let esc = pick();
+  // A dry mob's "don't dive" decision stands while a dry way out exists;
+  // boxed between rock it cannot climb and that water, the water is the
+  // way out (the lottery stays muted with the rails while the escape runs).
+  if (!esc && !ctx.floating && (mob._transNoDiveT ?? 0) > 0) {
+    mob._transNoDiveT = 0;
+    esc = pick();
+  }
   if (!esc && ctx.floating && ctx.hop) {
     for (let i = 0; i < HEADINGS; i++) {
       const h = normYaw(mob.yaw + (i * 2 * Math.PI) / HEADINGS);

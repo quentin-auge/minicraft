@@ -19,7 +19,8 @@ import { BLOCK_INFO, isLiquid } from "../core/blocks.js";
 import { getBlock, dimInfinite } from "../core/store.js";
 import { floatTargetY } from "./livestock.js";
 import { mobCanFloat } from "./registry.js";
-import { SEP_GAP } from "./collide.js";
+import { SEP_GAP, WALL_ALLOW, worstPairPenAt } from "./collide.js";
+import { normYaw } from "./corridor.js";
 
 // Shared-window tolerance (feet and surfaces are integer tops; absorbs
 // float dust, never a drop). Same value as step.js.
@@ -262,46 +263,80 @@ export function liquidExitClear(mob) {
   return true;
 }
 
-// Peer ceiling for the pass-under rule: a live body overhead in the same
-// column caps the rise just below its own feet (plus the generous peer
-// gap — stacked bodies rest with visible water between them instead of
-// pressing head-to-tail) — the climber slides underneath instead of
-// intersecting or queueing. Only a peer whose feet stand at or above the
-// head counts as overhead: a mate
-// standing on the ground next to the column shaft is never a ceiling, and
-// without this gate its cap would sit below the climber's feet and drag
-// the rise down instead of bounding it. Pure reads; carried mobs never
-// count. Null when no peer caps the ride, and the cap never forces a body
-// down (only bounds the rise).
+// Peer ceiling (rise gate): a floating body never rises into a peer. A live
+// body overhead in the same column caps the rise just below its own feet
+// (plus the generous peer gap — stacked bodies rest with visible water
+// between them instead of pressing head-to-tail), so the climber slides
+// underneath instead of intersecting or queueing. A floating peer beside
+// the body whose anatomy (core, nose, tail) really overlaps it and whose
+// feet stand higher holds the body at its level: it neither rises into the
+// peer nor is pushed down, and slides out at that level (level ties: the
+// lower peer index counts as higher, so exactly one of the pair yields).
+// As the higher one rises on, the overhead cap takes over and the pair
+// ends stacked. A mate standing on the ground next to the shaft is not
+// floating, so it never caps a climber (its cap would drag the rise down).
+// Pure reads; carried and riding mobs never count. Null when no peer caps
+// the ride.
 export const LIQUID_PEER_GAP = 0.35;
-export function liquidPeerCapY(mob, peers = null) {
+const LEVEL_EPS = 1e-3;
+const _noPart = { along: 0, r: 0 };
+
+// The cap `top` puts on `low`'s rise, or null when it puts none.
+export function liquidPeerCapFrom(top, low) {
+  if (top === low || !top.alive || top._carried || top._riding) return null;
+  if (top.pos.y + 0.05 >= low.pos.y + low.h) {
+    const need = low.hw * 2 + SEP_GAP;
+    const dx = top.pos.x - low.pos.x, dz = top.pos.z - low.pos.z;
+    if (dx * dx + dz * dz <= need * need || bodiesOverlap(top, low)) {
+      return top.pos.y - low.h - LIQUID_PEER_GAP;
+    }
+    return null;
+  }
+  // Beside, spans overlapping: only a floating peer standing higher holds.
+  if (top.pos.y + (top.h ?? low.h) <= low.pos.y) return null;
+  if (!(top.liquid != null || top._wasFloating)) return null;
+  const dy = top.pos.y - low.pos.y;
+  const higher = dy > LEVEL_EPS
+    || (dy >= -LEVEL_EPS && (top._peerIdx ?? 0) < (low._peerIdx ?? 0));
+  if (!higher || !bodiesOverlap(top, low)) return null;
+  return Math.max(top.pos.y - low.h - LIQUID_PEER_GAP, low.pos.y);
+}
+
+// Real XZ overlap over the whole anatomy (the comfort gap removed).
+function bodiesOverlap(a, b) {
+  const bb = b.nose && b.tail ? b : { ...b, nose: _noPart, tail: _noPart, yaw: b.yaw ?? 0 };
+  const w = worstPairPenAt(a.pos.x, a.pos.z, Math.sin(a.yaw ?? 0), Math.cos(a.yaw ?? 0), a.hw ?? b.hw,
+    a.nose ?? _noPart, a.tail ?? _noPart, bb, 0, 0);
+  return w != null && w.pen > 0;
+}
+
+// `out.over` (optional) reports whether a peer overhead caps the body —
+// only that pins it from above (the squeeze owner); a body held level
+// beside a higher peer is not pinned and keeps the plain peer gates.
+export function liquidPeerCapY(mob, peers = null, out = null) {
+  if (out) out.over = false;
   if (!peers) return null;
-  const need = mob.hw * 2 + SEP_GAP;
   let best = null;
   for (const o of peers) {
-    if (o === mob || !o.alive || o._carried || o._riding) continue;
-    if (o.pos.y + 0.05 < mob.pos.y + mob.h) continue;
-    const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
-    if (dx * dx + dz * dz > need * need) continue;
-    const cap = o.pos.y - mob.h - LIQUID_PEER_GAP;
+    const cap = liquidPeerCapFrom(o, mob);
+    if (cap == null) continue;
+    if (out && o.pos.y + 0.05 >= mob.pos.y + mob.h) out.over = true;
     if (best == null || cap < best) best = cap;
   }
   return best;
 }
 
-// Whether this body is someone's ceiling: a live peer below within the
-// shaft need whose head sits at/below this body's feet reads this body as
-// its peer cap (mirror of the liquidPeerCapY gate). Used by the top-yield
-// watchdog: a ceiling with no progress must stand aside. Pure read.
+// Whether this body is someone's ceiling: a live floating peer reads this
+// body as its peer cap (the mirror of liquidPeerCapY, which only floating
+// bodies read — a ground mate waiting beside the shaft is never capped, so
+// it never makes this body a ceiling). Used by the top-yield watchdog: a
+// ceiling with no progress must stand aside.
 export function liquidCapsAnyone(mob, peers = null) {
   if (!peers) return false;
-  const need = mob.hw * 2 + SEP_GAP;
   for (const o of peers) {
     if (o === mob || !o.alive || o._carried || o._riding) continue;
-    if (o.pos.y + (o.h ?? mob.h) > mob.pos.y + 0.05) continue;
-    const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
-    if (dx * dx + dz * dz > need * need) continue;
-    return true;
+    if (o.liquid == null && !o._wasFloating) continue;
+    if (liquidPeerCapFrom(mob, o) != null) return true;
   }
   return false;
 }
@@ -331,9 +366,13 @@ export const LIQUID_YIELD_T = 5;
 // the lid, not the surface, owns the ride, so the body never reaches the
 // arm line by itself). A body already free-floating at its surface (pool,
 // rim, open bank) is pool business and never commits: the headroom read,
-// not the feet offset, tells a drift hold from a pool float. Pure read;
-// metering aside — load only refuses newcomers, never drops an engaged
-// body. The fast-fall veto applies: a ballistic descent never draws.
+// not the feet offset, tells a drift hold from a pool float. The headroom
+// is read over the whole footprint (liquidLidOver): a body straddling a
+// lidded rim (core outside the lid, flank under it) cannot rise to its
+// natural level either, and only the regime knows the drift — the legacy
+// float step would read the lid as a wall and hover there forever. Pure read; metering aside — load only refuses newcomers,
+// never drops an engaged body. The fast-fall veto applies: a ballistic
+// descent never draws.
 export function liquidWetCommit(mob, floating = null) {
   if (!mobCanFloat(mob)) return false;
   if ((mob.vel?.y ?? 0) < LIQUID_FALL_VY) return false;
@@ -343,7 +382,24 @@ export function liquidWetCommit(mob, floating = null) {
     ?? liquidTouchSurface(mob);
   if (ts == null) return false;
   if (ts > mob.pos.y + 1 + LIQUID_SWIM_EPS) return true;
-  return !liquidHeadroomAt(mob.pos.x, floatTargetY(ts, mob.h), mob.pos.z, mob.h);
+  return liquidLidOver(mob, ts);
+}
+
+// A solid lid over the footprint at the natural float level for surface ts.
+// The footprint is shrunk by the wall graze allowance: a 1-wide water
+// channel lets a passing body graze its side wall, and that wall is not a
+// lid.
+export function liquidLidOver(mob, ts) {
+  const hw = Math.max(0.05, mob.hw - WALL_ALLOW - 0.01);
+  return !liquidBodyFitsAt(mob.pos.x, floatTargetY(ts, mob.h), mob.pos.z, hw, mob.h);
+}
+
+// Metering newcomer: a body entering the shaft at its bottom (feet within
+// a block of the lowest connected layer). A body already up in the column
+// (re-arming after a release, a straddle, a shove) is never a newcomer —
+// refusing it would leave it hovering mid-shaft with no regime at all.
+function shaftNewcomer(mob, span) {
+  return mob.pos.y <= span.bottom + 1 + LIQUID_SWIM_EPS;
 }
 // Lateral-entry trigger: tall liquid only. Pools, lake rims, and shallow
 // banks (surface within the shared ±1 window) keep the legacy contact
@@ -395,7 +451,8 @@ export function liquidEntryProbe(mob, floating = null, peers = null) {
   // body keeps its rung (see liquidWetCommit).
   if (peers != null) {
     const span = liquidSpanAt(mob.pos.x, mob.pos.z, mob.pos.y, mob.h);
-    if (span != null && liquidShaftLoad(mob, mob.pos.x, mob.pos.z, peers) >= liquidShaftCapacity(mob, span)) {
+    if (span != null && shaftNewcomer(mob, span)
+      && liquidShaftLoad(mob, mob.pos.x, mob.pos.z, peers) >= liquidShaftCapacity(mob, span)) {
       return null;
     }
   }
@@ -513,4 +570,108 @@ export function liquidRideTargetY(mob, intentYaw = null, peerCap = null) {
     ?? liquidTouchSurface(mob);
   if (ts == null) return null;
   return floatRideTargetY(mob, ts, intentYaw, peerCap);
+}
+
+// --- Exit planner ---------------------------------------------------------
+// A floater leaving a column steers at a committed exit, not at the raw goal
+// bearing: next to a pillar or under a lid the goal side may be shut, and a
+// per-tick re-read of the goal against the live facing dithers (the wall
+// deflection turns the body away, the goal comes back, the body never
+// moves). The plan samples headings from the goal bearing outward, marches
+// the body at its current ride level (box and nose, lids and walls
+// included — peers move, so they never block a plan), and keeps the
+// cheapest real exit: distance to dry core + nose over a real landing,
+// plus an angle penalty so an open goal side always wins. Shore exits
+// (hops) come from the caller, which owns the ballistic rule.
+export const EXIT_PLAN_RANGE = 3.0;
+export const EXIT_PLAN_STEP = 0.25;
+export const EXIT_PLAN_HEADINGS = 16;
+// Angle cost (m per rad): a quarter turn off the goal costs ~2.4 m, so a
+// side exit only wins when the goal side is shut or much farther.
+export const EXIT_ANGLE_W = 1.5;
+// Headings a failed attempt avoids (rad half-width) and for how long (s).
+export const EXIT_AVOID_HALF = Math.PI / 8;
+export const EXIT_AVOID_T = 3.0;
+
+// Distance along yaw until the body leaves the liquid over a real landing
+// at its current level (core and nose dry), or null when a wall or a lid
+// shuts the way first, no landing exists, or the exit lies out of range.
+export function liquidExitRay(mob, yaw, range = EXIT_PLAN_RANGE) {
+  const r = liquidRayVerdict(mob, yaw, range);
+  return r.kind === "exit" ? r.d : null;
+}
+
+// The march behind liquidExitRay, with its verdict: "exit" (dry over a real
+// landing at d), "open" (still in liquid at the range: open water ahead),
+// or "blocked" (a wall or a lid shuts the way, or the exit has no landing).
+export function liquidRayVerdict(mob, yaw, range = EXIT_PLAN_RANGE) {
+  const sx = Math.sin(yaw), sz = Math.cos(yaw);
+  const y = mob.pos.y;
+  const along = mob.nose?.along ?? 0, nr = mob.nose?.r ?? 0.2;
+  for (let d = EXIT_PLAN_STEP; d <= range + 1e-9; d += EXIT_PLAN_STEP) {
+    const px = mob.pos.x + sx * d, pz = mob.pos.z + sz * d;
+    const gx = px + sx * along, gz = pz + sz * along;
+    if (!liquidBodyFitsAt(px, y, pz, mob.hw, mob.h)) return { kind: "blocked", d };
+    if (!liquidBodyFitsAt(gx, y, gz, nr, mob.h)) return { kind: "blocked", d };
+    if (!liquidOverlapAt(px, y, pz, 0.05, mob.h) && !liquidOverlapAt(gx, y, gz, nr, mob.h)) {
+      return liquidLandingBelow(mob, px, pz, y) != null ? { kind: "exit", d } : { kind: "blocked", d };
+    }
+  }
+  return { kind: "open", d: range };
+}
+
+// High in the liquid: the ground under the body lies deeper than a legal
+// drop plus a block (a column, not a pool). Backing out or dropping the
+// regime here would strand the body on a rim or mid-shaft.
+export function liquidHigh(mob) {
+  let g = null;
+  const bx = Math.floor(mob.pos.x), bz = Math.floor(mob.pos.z);
+  const top = Math.floor(mob.pos.y);
+  const stop = dimInfinite() ? top - 16 : 0;
+  for (let by = top; by >= stop && by > top - 16; by--) {
+    if (liquidSolidAt(bx, by, bz)) { g = by + 1; break; }
+  }
+  return g == null || mob.pos.y - g > (mob.maxDrop ?? 1) + 1;
+}
+
+// Best exit heading from here, or null when none is in range. opts:
+//   avoid: [{yaw, until}] headings a failed attempt shut for a while
+//   now:   clock the avoid list reads
+//   angleW: angle cost override (a targetless yield takes the nearest)
+//   shore: (yaw) => distance | null, the caller's hop rule
+export function planLiquidExit(mob, goalYaw, opts = {}) {
+  const avoid = opts.avoid ?? [];
+  const now = opts.now ?? 0;
+  const angleW = opts.angleW ?? EXIT_ANGLE_W;
+  let best = null;
+  for (let k = 0; k < EXIT_PLAN_HEADINGS; k++) {
+    // Goal first, then alternating sides outward: ties keep the goal side.
+    const step = Math.ceil(k / 2) * (k % 2 ? 1 : -1);
+    const yaw = normYaw(goalYaw + step * (2 * Math.PI / EXIT_PLAN_HEADINGS));
+    if (avoid.some((a) => a.until > now && Math.abs(normYaw(yaw - a.yaw)) <= EXIT_AVOID_HALF)) continue;
+    const ray = liquidRayVerdict(mob, yaw);
+    // Open water counts past the range: a heading that keeps swimming is a
+    // way on, just never preferred over a real exit in reach.
+    let d = ray.kind === "exit" ? ray.d : ray.kind === "open" ? EXIT_PLAN_RANGE + 1 : null;
+    let shore = false;
+    if (d == null && opts.shore) {
+      d = opts.shore(yaw);
+      shore = d != null;
+    }
+    if (d == null) continue;
+    const score = d + angleW * Math.abs(normYaw(yaw - goalYaw));
+    if (best == null || score < best.score - 1e-9) best = { yaw, d, score, shore, goal: goalYaw };
+  }
+  return best;
+}
+
+// Confined from above by a solid lid: the whole footprint has no headroom
+// at the natural float level (the wet commit's lid read — a rim straddler
+// pinned by its flank counts). A body pinned under a lid cannot rise out
+// of a contact, so the mover lets level peers slide past each other there
+// (only cores block). Pure read.
+export function liquidLidded(mob) {
+  const ts = liquidSurfaceTopAt(mob.pos.x, mob.pos.z, mob.hw, mob.pos.y) ?? liquidTouchSurface(mob);
+  if (ts == null) return false;
+  return liquidLidOver(mob, ts);
 }
