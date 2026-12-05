@@ -4,12 +4,12 @@
 import assert from "node:assert/strict";
 import { setDimension } from "../../../src/core/store.js";
 import {
-  MOON_R, MOON_SURFACE_Y,
+  MOON_R, MOON_SURFACE_Y, CELESTIAL_FADE_Y,
   bodySpecs, bodyByKey, setPlanetSeed,
   bodyPadContains, bodySurfaceDist, bodyAtCell, nearestBody,
   planetBodyAt, planetBodyAtPlaced,
 } from "../../../src/world/planets.js";
-import { spaceSpeedMul, spaceMul, spaceFactorFromDist, takeoffDist, landingDistBox, SPACE_MUL, SPACE_BUFFER, SPACE_RAMP } from "../../../src/world/spacezone.js";
+import { spaceSpeedMul, spaceMul, spaceFactorFromDist, takeoffDist, landingDistBox, descentBrake, DESCENT_BRAKE_MAX, SPACE_MUL, SPACE_BUFFER, SPACE_RAMP } from "../../../src/world/spacezone.js";
 
 setDimension("over");
 const SEED = 7;
@@ -137,4 +137,25 @@ const near = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps;
   assert.equal(spaceFactorFromDist(Infinity), spaceMul(), "void gap reads full boost");
   assert.equal(spaceFactorFromDist(Math.min(Infinity, 25)), 1, "min(void body, 25 voxel) eases back");
   console.log("PASS spacezone-landing-footprint");
+}
+
+// 8. Forced descent braking band: the energy curve from the Moon surface
+// altitude down to the reveal floor lands exactly on the base cap.
+{
+  // Just under the 946 surface at void speed against a 60 cap:
+  // (1000^2 - 60^2) / (2 x 320) — firm, then easing all the way down.
+  assert.ok(near(descentBrake(945, 1000, 60), 1556.875), "void-speed entry brakes hard");
+  // Near the cap it barely breathes: (70^2 - 60^2) / (2 x 75).
+  assert.ok(near(descentBrake(700, 70, 60), 8.666666666666666), "near-cap descent barely brakes");
+  assert.equal(descentBrake(MOON_SURFACE_Y, 1000, 60), 0, "at the surface the gap logic owns the cap");
+  assert.equal(descentBrake(CELESTIAL_FADE_Y, 1000, 60), 0, "at the reveal floor the base regime owns it");
+  assert.equal(descentBrake(CELESTIAL_FADE_Y - 1, 1000, 60), 0, "below the band no brake");
+  assert.equal(descentBrake(2000, 1000, 60), 0, "above the band no brake");
+  assert.equal(descentBrake(800, 60, 60), 0, "at the cap no brake");
+  assert.equal(descentBrake(800, 30, 60), 0, "under the cap no brake");
+  assert.equal(descentBrake(800, 1000, -5), 0, "a negative cap never brakes");
+  // Teleport into the band with one block to go: raw ~500k, capped so the
+  // hull still brakes over frames instead of snapping to the cap.
+  assert.equal(descentBrake(CELESTIAL_FADE_Y + 1, 1000, 60), DESCENT_BRAKE_MAX, "teleport-grade overspeed caps instead of snapping");
+  console.log("PASS spacezone-descent-brake");
 }
