@@ -24,7 +24,7 @@ import {
 import { materialsFor } from "../core/textures.js";
 import { ROCKET_SPEC, rocketSite, rideBoardable, pickUnderFeet, takeoffAllowed, resetVessels, listVessels, vesselWorldBox, refreshAllVessels, stealCellsFromVessels, sweptBoxCells, flightCarveBox, shipBounds, registerVessel, updateVessel, removeVessel, resetPads, listPads, takeoffBox } from "../world/rocketpad.js";
 import { registerVehicleType } from "./registry.js";
-import { footprintTouches, stopBelow, gapBelowFootprint, bodyOverlapCells } from "./rocketbox.js";
+import { footprintTouches, stopBelow, gapBelowFootprint, bodyOverlapCells, debrisSpawnBox } from "./rocketbox.js";
 import {
   pos, vel, keys, yaw, pitch, jumpingNow, setOnGround, WALK, PLAYER_HW, PLAYER_H,
 } from "../player/physics.js";
@@ -44,10 +44,10 @@ import { rideSigFromKey } from "../world/portalfills.js";
 import { severHook } from "../player/hook.js";
 import { refreshBlocks, queueRefreshBlocks } from "../render/mesher.js";
 import { ORDERS } from "../render/orders.js";
-import { exposedFaces, speedFactor, countdownFactor, fxScale, CARVE_IMPACT_VARIANT_DEFAULT } from "../fx/rocketfx.js";
+import { exposedFaces, speedFactor, countdownFactor, fxScale, CARVE_TUNE, CARVE_IMPACT_VARIANT_DEFAULT } from "../fx/rocketfx.js";
 import { playFx } from "../fx/rocketimpact.js";
 import { setDebrisVesselBox, shiftFollowDebris } from "../fx/particles.js";
-import { recordBreak } from "../fx/debris.js";
+import { recordBreak, setCarveFlowScale } from "../fx/debris.js";
 import { REACTOR_SETUP, mergeReactors } from "./reactors.js";
 import { dimTntTiersUnlocked, dimFloorY } from "../world/dimensions.js";
 import { isTntTierUnlocked } from "../world/tntunlock.js";
@@ -122,11 +122,11 @@ const CARVE_MAX = 2400;
 // below turns it into cubes.
 const CARVE_FACE_BUDGET = 24;
 const CARVE_FACE_FRAME_CAP = 192;
-// Cube faces per frame: the sustained trickle (see the carve token bucket in
-// fx/debris.js) lands on the hull-nearest walls only, so the pilot sees a
+// Cube faces per meter: the sustained trickle (see the carve token bucket in
+// fx/debris.js) lands on the tune-density front-most walls only, with the
+// size-scaled floor below so thin hulls keep a cloud, so the pilot sees a
 // continuous gush instead of one cube per wall along the shaft. Fire and
 // ring still play over the whole frame cap.
-const CARVE_FACE_CUBE_CAP = 64;
 // Fixed impact look: the carve always plays the shipped tagged layers
 // (fire + cubes + ring) at the base cruise wall, at any flight speed.
 const CARVE_FX_FACTOR = 1;
@@ -297,6 +297,7 @@ export function resetRocket() {
   takeoffQueued = false;
   chordWas = false;
   shiftInit = false;
+  frameShaft = 0;
   hullFade = 0;
   clearFade();
   rvel.set(0, 0, 0);
@@ -863,6 +864,23 @@ export function tickRocket(dt) {
   flushCarveFaces();
 }
 
+// Look/carve direction for the front priority below: the velocity when the
+// hull moves, the pilot look when it hovers — so a thin hull climbing straight
+// up still favors the faces the pilot watches.
+function carveAheadDir() {
+  const spd = Math.hypot(rvel.x, rvel.y, rvel.z);
+  if (spd > 1) return [rvel.x / spd, rvel.y / spd, rvel.z / spd];
+  const cp = Math.cos(pitch);
+  return [-Math.sin(yaw) * cp, Math.sin(pitch), -Math.cos(yaw) * cp];
+}
+
+// Hull-local union behind the visual exclusion only (the carve stays tight):
+// the vessel box grown to the fixed min-volume cube around the pilot.
+// Big hulls keep their own volume, thin hulls inherit the fixed cube.
+function debrisUnionBox() {
+  return debrisSpawnBox(vesselBox, origin.x, origin.y, origin.z, pos.x, pos.y, pos.z, CARVE_TUNE.distance);
+}
+
 // One batched blast per frame over the walls the ascent tore open. Faces
 // are stored relative to the carve origin, then rebased on the current
 // origin here: the gush rides the vessel frame, so a fast tick reads as
@@ -870,10 +888,18 @@ export function tickRocket(dt) {
 function flushCarveFaces() {
   const debrisFaces = carveFaces;
   carveFaces = [];
+  // Shaft-length flow scale (1 off-flight): density reads per meter carved,
+  // so a void-speed crossing keeps the overworld cruise gush per meter.
+  // Applied to the emitter refill for the next frame (see setCarveFlowScale)
+  // and to every cap below.
+  const k = phase === "flight" ? Math.max(1, Math.min(10, Math.ceil(frameShaft))) : 1;
+  setCarveFlowScale(k);
   if (!debrisFaces.length) return;
-  // Stride-thin to the cap so the oldest and newest walls both keep a share.
+  // Stride-thin to the scaled cap so the oldest and newest walls both keep
+  // a share along the whole shaft.
   let faces = debrisFaces;
-  while (faces.length > CARVE_FACE_FRAME_CAP) faces = faces.filter((_, i) => i % 2 === 0);
+  const frameCap = CARVE_FACE_FRAME_CAP * k;
+  while (faces.length > frameCap) faces = faces.filter((_, i) => i % 2 === 0);
   // Fixed cruise look at any speed: the same carve look standing still,
   // cruising, or boosted. Fire, ring, and debris all anchor on the current
   // vessel frame instead of the world path the hull swept this tick.
@@ -883,32 +909,90 @@ function flushCarveFaces() {
     y: origin.y + f.rel[1],
     z: origin.z + f.rel[2],
   }));
-  playFx("impact", { faces: local, factor: CARVE_FX_FACTOR, vel: [rvel.x, rvel.y, rvel.z], variant: CARVE_IMPACT_VARIANT_DEFAULT });
+  playFx("impact", { faces: local, factor: CARVE_FX_FACTOR, vel: [rvel.x, rvel.y, rvel.z], variant: CARVE_IMPACT_VARIANT_DEFAULT, debrisLead: CARVE_TUNE.distance });
   // Every face records its own cleared wall (a glowstone's captured variant
   // color wins over its id lookup), so the burst covers the whole surface in
   // its true colors once the main loop drains the journal this frame. The
   // contact normal rides along: the emitter gushes each cube off its wall.
-  // Cubes take only the 64 hull-nearest faces (|rel| is the exact vessel-frame
-  // distance from the current origin): the sustained trickle lands where the
-  // pilot looks instead of scattering one cube per wall along the shaft.
+  // Cubes take only the tune-density front-most faces per meter (dot with
+  // the ahead dir first, hull-nearest inside, caps scaled by the shaft
+  // length): the sustained trickle lands where the pilot looks instead of
+  // scattering one cube per wall along the shaft — a thin hull climbing
+  // straight up keeps its top faces, not its flanks.
+  const [adx, ady, adz] = carveAheadDir();
   const near = local
-    .map((f) => [f.rel[0] * f.rel[0] + f.rel[1] * f.rel[1] + f.rel[2] * f.rel[2], f])
-    .sort((a, b) => a[0] - b[0])
-    .map(([, f]) => f);
-  for (const f of near.slice(0, CARVE_FACE_CUBE_CAP)) {
+    .map((f) => ({ f, dist: f.rel[0] * f.rel[0] + f.rel[1] * f.rel[1] + f.rel[2] * f.rel[2], front: f.rel[0] * adx + f.rel[1] * ady + f.rel[2] * adz }))
+    .sort((a, b) => (b.front - a.front) || (a.dist - b.dist))
+    .map(({ f }) => f);
+  const cubeCap = Math.round(CARVE_TUNE.density) * k;
+  let recorded = 0;
+  for (const f of near.slice(0, cubeCap)) {
     recordBreak(f.x, f.y, f.z, f.id ?? null, { c: [f.x, f.y, f.z], n: [f.nx, f.ny, f.nz], color: f.color ?? null, colors: f.colors ?? null, cause: "carve" });
+    recorded++;
+  }
+  // Player-carver witness: when the min-volume box is wider than the hull
+  // (thin/fine vessels), extra cubes spawn ahead of the cloud centroid along
+  // the ahead dir with the best front face's look — so looking where the hull
+  // will carve always shows a gush, even with no front face kept. The lead
+  // follows the debris distance, so the witness stays clear of the camera,
+  // and the extras pad thin hulls to a size-scaled floor (visual floor —
+  // the carve volume stays truthful, only the shown cloud is densified):
+  // 2 records per riding cell, clamped to 16..density per meter, so a 1-block
+  // reads light next to a full hull instead of matching it. The exclusion
+  // below pushes them onto the min-box surface when needed; big hulls
+  // (union == vessel box) skip them and read exactly as before.
+  const u = debrisUnionBox();
+  if (u.x0 < vesselBox.x0 || u.x1 > vesselBox.x1 || u.y0 < vesselBox.y0 || u.y1 > vesselBox.y1 || u.z0 < vesselBox.z0 || u.z1 > vesselBox.z1) {
+    const best = near[0];
+    if (best) {
+      const lead = Math.max(1.5, CARVE_TUNE.distance);
+      const floorEff = Math.min(cubeCap, Math.max(16 * k, modelCells.length * 2 * k));
+      let cx = 0, cy = 0, cz = 0;
+      for (const f of local) { cx += f.x; cy += f.y; cz += f.z; }
+      cx = cx / local.length + adx * lead;
+      cy = cy / local.length + ady * lead;
+      cz = cz / local.length + adz * lead;
+      recordBreak(cx, cy, cz, best.id ?? null, { c: [cx, cy, cz], n: [adx, ady, adz], color: best.color ?? null, colors: best.colors ?? null, cause: "carve" });
+      recorded++;
+      // Perp basis around the ahead dir for the scatter disc below.
+      let px = 1, py = 0, pz = 0, qx = 0, qy = 0, qz = 1;
+      if (Math.abs(ady) <= 0.9) {
+        const il = 1 / (Math.hypot(adx, ady, adz) || 1);
+        const dx = adx * il, dy = ady * il, dz = adz * il;
+        let ux = -dz, uy = 0, uz = dx;
+        const ul = Math.hypot(ux, uy, uz) || 1;
+        ux /= ul; uy /= ul; uz /= ul;
+        px = ux; py = uy; pz = uz;
+        qx = dy * uz - dz * uy; qy = dz * ux - dx * uz; qz = dx * uy - dy * ux;
+      }
+      const spreadR = CARVE_TUNE.distance * 0.35;
+      while (recorded < floorEff) {
+        const a = Math.random() * Math.PI * 2;
+        const r = spreadR * Math.sqrt(Math.random());
+        const along = (Math.random() - 0.5) * 2;
+        const ex = cx + px * Math.cos(a) * r + qx * Math.sin(a) * r + adx * along;
+        const ey = cy + py * Math.cos(a) * r + qy * Math.sin(a) * r + ady * along;
+        const ez = cz + pz * Math.cos(a) * r + qz * Math.sin(a) * r + adz * along;
+        recordBreak(ex, ey, ez, best.id ?? null, { c: [ex, ey, ez], n: [adx, ady, adz], color: best.color ?? null, colors: best.colors ?? null, cause: "carve" });
+        recorded++;
+      }
+    }
   }
 }
 
-// World-space float box of the hull (margin included): carve cubes spawn
-// and drift outside it, never inside it. Null parked — no box to avoid.
+// World-space float box of the visual exclusion (margin included): carve
+// cubes spawn and drift outside it, never inside it — the union of the hull
+// and the fixed min-volume cube around the pilot, so a thin hull still
+// throws its cloud outside the camera. Null parked — no box to avoid. The
+// carve itself stays tight (never this box).
 function updateDebrisVesselBox() {
   if (!vesselBox || phase === "parked") { setDebrisVesselBox(null); return; }
   const m = 0.3;
+  const u = debrisUnionBox();
   setDebrisVesselBox({
-    x0: origin.x + vesselBox.x0 - m, x1: origin.x + vesselBox.x1 + 1 + m,
-    y0: origin.y + vesselBox.y0 - m, y1: origin.y + vesselBox.y1 + 1 + m,
-    z0: origin.z + vesselBox.z0 - m, z1: origin.z + vesselBox.z1 + 1 + m,
+    x0: origin.x + u.x0 - m, x1: origin.x + u.x1 + 1 + m,
+    y0: origin.y + u.y0 - m, y1: origin.y + u.y1 + 1 + m,
+    z0: origin.z + u.z0 - m, z1: origin.z + u.z1 + 1 + m,
   });
 }
 
@@ -1516,6 +1600,7 @@ function tickFlight(dt) {
   // sinking — belly embedded snaps up one row (oblique cliff contact), the
   // cell below touching lands in place.
   const dist = rvel.length() * dt;
+  frameShaft = dist;
   const steps = Math.max(1, Math.ceil(dist / 0.6));
   const sx = rvel.x * dt / steps, sy = rvel.y * dt / steps, sz = rvel.z * dt / steps;
   let carvedAny = false;
@@ -1823,6 +1908,10 @@ function carveAt(o, descending = false) {
 // Impact faces found by the carve passes of this frame, flushed once per
 // tick so a fast ascent stays a handful of batched draw calls.
 let carveFaces = [];
+// Swept shaft length of the last flight tick in meters (0 off-flight): the
+// flush scales its caps by it so debris density reads per meter carved,
+// not per frame.
+let frameShaft = 0;
 
 // Find the shaft walls the carve just exposed: a cleared cell whose
 // neighbour is still solid is a face the rocket burst through. Each face

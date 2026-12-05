@@ -35,7 +35,9 @@ const PLACEMENTS = {
     const v = ctx.vel ?? [0, 0, 0];
     const s = Math.hypot(v[0], v[1], v[2]);
     const dir = s > 1e-6 ? [v[0] / s, v[1] / s, v[2] / s] : [0, 1, 0];
-    const lead = layer.lead ?? 1.5;
+    // The bow fire follows the debris distance, so the spark leaves with
+    // the cubes instead of staying glued.
+    const lead = Math.max(layer.lead ?? 1.5, ctx.debrisLead ?? 0);
     return {
       centers: [[cx + dir[0] * lead, cy + dir[1] * lead, cz + dir[2] * lead]],
       dirs: [dir],
@@ -54,6 +56,18 @@ const PLACEMENTS = {
     const n = faces.length;
     cx /= n; cy /= n; cz /= n;
     nx /= n; ny /= n; nz /= n;
+    // The ring centroid leaves with the bow fire along the motion, so the
+    // whole spark (fire + ring) reads at the debris distance instead of
+    // staying glued to the true faces.
+    {
+      const v = ctx.vel ?? [0, 0, 0];
+      const s = Math.hypot(v[0], v[1], v[2]);
+      const push = ctx.debrisLead ?? 0;
+      if (push > 0) {
+        const dx = s > 1e-6 ? v[0] / s : 0, dy = s > 1e-6 ? v[1] / s : 1, dz = s > 1e-6 ? v[2] / s : 0;
+        cx += dx * push; cy += dy * push; cz += dz * push;
+      }
+    }
     // Dominant normal: the axis the most faces point along.
     const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
     let axis;

@@ -16,7 +16,7 @@ import {
   fxScale, speedFactor, resolveLayer, validateRocketFx, exposedFaces,
   landingRingPoints, coneSpreadK, coneBaseMul,
   FEEL_RAMP_MAX, FEEL_RAMP_REF, FEEL_PUNCH_MAX, FEEL_ATTACK, FEEL_RELEASE, FEEL_SHIFT_MUL, fovFeelOffset, stepFeel,
-  CARVE_DEBRIS_HALF, CARVE_IMPACT_VARIANTS, CARVE_IMPACT_VARIANT_ORDER, CARVE_IMPACT_VARIANT_DEFAULT,
+  CARVE_TUNE, CARVE_IMPACT_VARIANTS, CARVE_IMPACT_VARIANT_ORDER, CARVE_IMPACT_VARIANT_DEFAULT,
 } from "../../../src/fx/rocketfx.js";
 import {
   BLOCK_DEBRIS_COLORS, BLOCK_DEBRIS_UNLIT, BODY_ROCK_IDS, srgbToLinear,
@@ -555,7 +555,9 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(rocket3.includes("export function rocketBrakeF()"), "the gliding descent push is exported for the punch");
   const mainSrc = readFileSync(fileURLToPath(new URL("../../../main.js", import.meta.url)), "utf8");
   assert.ok(mainSrc.includes("fovFeelOffset(rocketSpeed(), rocketThrustF(), rocketBrakeF())"), "the loop feeds speed and command to the hardcoded feel");
-  assert.ok(!mainSrc.includes('"KeyE"'), "no feel toggle survives on E");
+  assert.ok(!mainSrc.includes('"Digit1"'), "no digit tuning survives (fixed look)");
+  assert.ok(!mainSrc.includes("stepCarveTune("), "no tune stepper survives");
+  assert.ok(!mainSrc.includes("carveTuneText()"), "no tune readout survives in the HUD");
   assert.ok(!mainSrc.includes("FOV_FEELS"), "no feel registry survives");
   assert.ok(!mainSrc.includes("| feel "), "no feel pick survives in the HUD");
   assert.ok(mainSrc.includes("const rateMul = isSprint(keys) ? FEEL_SHIFT_MUL : 1"), "Shift hurries the chase at the loop");
@@ -616,8 +618,16 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(!debrisSrc.includes("gainedColors"), "no batch wall-color helper survives (per-slot tinting only)");
   assert.ok(rocketSrc.includes("vel: [rvel.x, rvel.y, rvel.z],"), "the impact drifts with the vessel");
   assert.ok(!rocketSrc.includes("amount: cleared.length,"), "no torn-volume dust survives");
-  assert.equal(CARVE_DEBRIS_HALF, 3, "the debris box ships at 3");
+  assert.ok(!("CARVE_DEBRIS_HALF" in await import("../../../src/fx/rocketfx.js")), "no separate half-extent survives: the tune owns the distance");
   assert.ok(!specSrc.includes("CARVE_DEBRIS_HALVES"), "no box-size presets survive");
+  // Fixed tune (frozen): five knobs, no steppers, no key binding.
+  {
+    assert.deepEqual({ ...CARVE_TUNE }, { distance: 12, density: 16, energy: 1, size: 1.5, life: 0.7 }, "the tune ships the fixed look");
+    assert.ok(Object.isFrozen(CARVE_TUNE), "the tune is frozen: no live knobs");
+    assert.ok(!specSrc.includes("stepCarveTune"), "no tune stepper survives in the spec");
+    assert.ok(!specSrc.includes("carveTuneText"), "no tune text survives in the spec");
+    console.log("PASS rocketfx-carve-tune");
+  }
   assert.ok(!rocketSrc.includes("function boxEnclosed()"), "no enclosure gate: every carve tick emits");
   assert.ok(rocketSrc.includes("CARVE_FACE_FRAME_CAP = 192"), "one frame holds one tick of shaft");
   assert.ok(debrisSrc.includes("perCube: 4"), "carve cubes scale with emitted faces");
@@ -659,7 +669,7 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(parts.includes("debris.follow = follow"), "each burst remembers whether it rides the vessel");
   assert.ok(parts.includes("follow = false"), "the spawner defaults to world-anchored debris");
   assert.ok(partsDebris.includes("takeCarveBudget(want)"), "carve draws from its own token bucket before the free-capacity thin");
-  assert.ok(debrisSrc.includes("CARVE_SUSTAIN = 32"), "the bucket sustains a pool-safe trickle");
+  assert.ok(debrisSrc.includes("Math.round(CARVE_TUNE.density / 2)"), "the sustain reads the tune density");
   assert.ok(debrisSrc.includes("CARVE_BURST = 768"), "a full burst still fires when the pool is empty");
   assert.ok(parts.includes("f.mesh.position.x += (f.vel?.[0] ?? 0) * dt;"), "the flash shell drifts too");
   assert.ok(parts.includes("colors[i % colors.length]"), "each debris cube reads its own wall color");

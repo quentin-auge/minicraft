@@ -186,12 +186,13 @@ export function coneBaseMul(spreadMul, baseSlope = 0.35) {
 // its nozzles to the side's middle. The pad rocket (7 wide) never merges.
 export const ROCKET_FX_DEFAULT_MERGE = 2;
 
-// The carve debris spawn box: the FX spawn volume is the union of the
-// vessel box and a cube of this half-extent around the player — any hull
-// thinner than it still shows its carve all around the pilot instead of
-// inside the camera. Big hulls keep theirs. Hardcoded, not tuned. Kept as
-// the shared min-volume rule (see debrisSpawnBox in rocketbox.js).
-export const CARVE_DEBRIS_HALF = 3;
+// Carve debris look: the five knobs in one frozen registry — every consumer
+// (vessel box, caps, sustain, witness floor, throw) derives from it, so one
+// edit moves the whole look together. distance: min-volume half-extent around
+// the pilot (union with the vessel box, see debrisSpawnBox in rocketbox.js);
+// density: faces kept per meter of swept shaft; energy: throw multiplier
+// (kick 34x, spread 1.6x); size: cube scale; life: shard lifetime.
+export const CARVE_TUNE = Object.freeze({ distance: 12, density: 16, energy: 1, size: 1.5, life: 0.7 });
 
 // The effect registry. Every layer names its renderer and its geometry and
 // carries every number the renderer reads: the engine holds no tuning of

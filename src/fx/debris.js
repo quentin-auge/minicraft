@@ -10,6 +10,7 @@
 // contact normal (carve gushes along it), `color` a per-slot sRGB override
 // (a glowstone's own variant) that wins over the id lookup.
 // Plain xyz cells center on the voxel middle.
+import { CARVE_TUNE } from "../fx/rocketfx.js";
 import {
   BLOCK_DEBRIS_COLORS, BODY_ROCK_IDS, DEBRIS_TINT, GLOWSTONE,
   debrisUsesRegistry, debrisIsUnlit, srgbToLinear,
@@ -72,7 +73,7 @@ export const DEBRIS_SPEC = Object.freeze({ density: 4, spread: 0.3, life: 1.5, s
 export const DEBRIS_CAUSES = {
   break: { perCube: 10, life: 1.2, radius: 1.0 },
   blast: { perCube: 2, life: 1.6, radius: 2.5 },
-  carve: { perCube: 4, life: 1.0, radius: 1.0, spread: 1.2, size: 1.8, kick: 26, up: 3 },
+  carve: { perCube: 4, life: 0.75, radius: 1.0, spread: 1.6, size: 1.8, kick: 34, up: 3 },
   pine: { perCube: 6, life: 1.0, radius: 0.8 },
 };
 // The shipped upward float every cause inherits unless it names its own:
@@ -123,18 +124,26 @@ let debrisFrameBudget = DEBRIS_FRAME_MAX;
 // Carve token bucket: sustained straight flight demands ~768 cubes a frame
 // against ~85 a frame of pool turnover, so uncapped emission saturates the
 // pools in ~10 frames and then fires in cohorts (~1 s of nothing, ~0.5 s of
-// sparse puffs). The bucket sustains 32 a frame — 32 x worst-case life
-// (1.0 x 1.5 x 1.15 jitter = 104 frames) stays under 3328 of the 3840 slots
-// of one family (a straight Moon crossing is all unlit rock), leaving room
-// for hand/blast lots — while a full 768 burst still fires at once when the
-// pool is empty (liftoff column). Steady flight reads as a continuous gush
-// instead of saturate-and-gap.
-export const CARVE_SUSTAIN = 32;
+// sparse puffs). The bucket sustains density/2 a frame per meter of shaft at
+// the 0.7 life (0.7 x 1.5 x 1.15 jitter = 73 frames ≈ 584 slots, well under
+// one family of 3840 with margin for hand/blast lots) — while a full 768
+// burst still fires at once when the pool is empty (liftoff column). Steady
+// flight reads as a continuous gush instead of saturate-and-gap.
 export const CARVE_BURST = 768;
 let carveBucket = CARVE_BURST;
+// Shaft-length flow scale (set per frame by the rocket runtime): the sustain
+// refills density/2 × scale, so debris density reads per meter carved
+// instead of per frame — a 600 b/s void crossing keeps the same gush per
+// meter as the 60 b/s overworld cruise. Capped small; the emitter fits to
+// the free pool capacity first (see emitDebris), so excess thins instead of
+// cohorting into emit-nothing gaps.
+let carveFlowScale = 1;
+export function setCarveFlowScale(k) {
+  carveFlowScale = Math.max(1, Math.min(10, Math.floor(k) || 1));
+}
 export function resetDebrisFrame() {
   debrisFrameBudget = DEBRIS_FRAME_MAX;
-  carveBucket = Math.min(CARVE_BURST, carveBucket + CARVE_SUSTAIN);
+  carveBucket = Math.min(CARVE_BURST, carveBucket + Math.round(CARVE_TUNE.density / 2) * carveFlowScale);
 }
 export function takeDebrisBudget(n) {
   const take = Math.max(0, Math.min(n, debrisFrameBudget));
@@ -178,11 +187,15 @@ export function planDebris(slots, o = {}) {
   const dirs = thin.map((s) => s.n ?? null);
   const colors = faceTints(thin, measure);
   const ids = thin.map((s) => s.id ?? null);
-  const speed = shape.spread ?? spec.spread;
-  const size = shape.size ?? spec.size;
-  const kick = shape.kick ?? 0;
+  // The carve throw reads the tune object (fixed values == the registry row
+  // above), every other cause is untouched.
+  const tuned = cause === "carve";
+  const speed = tuned ? 1.6 * CARVE_TUNE.energy : (shape.spread ?? spec.spread);
+  const size = tuned ? CARVE_TUNE.size : (shape.size ?? spec.size);
+  const kick = tuned ? 34 * CARVE_TUNE.energy : (shape.kick ?? 0);
   const up = shape.up ?? DEBRIS_UP;
-  return { centers, dirs, colors, ids, count, life: shape.life * spec.life * lifeScale, radius: shape.radius, speed, size, kick, up };
+  const life = (tuned ? CARVE_TUNE.life : shape.life) * spec.life * lifeScale;
+  return { centers, dirs, colors, ids, count, life, radius: shape.radius, speed, size, kick, up };
 }
 
 // Even spread: fewer cubes than centers still cover the whole broken area

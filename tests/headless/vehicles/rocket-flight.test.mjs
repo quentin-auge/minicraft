@@ -7,20 +7,21 @@ import { fileURLToPath } from "node:url";
 
 // --- carve debris: true intersections, vessel-frame gush, per-tick volume ---
 {
-  const { CARVE_DEBRIS_HALF, CARVE_IMPACT_VARIANT_DEFAULT } = await import("../../../src/fx/rocketfx.js");
-  assert.equal(CARVE_DEBRIS_HALF, 3, "the debris box ships at 3");
+  const { CARVE_TUNE, CARVE_IMPACT_VARIANT_DEFAULT } = await import("../../../src/fx/rocketfx.js");
+  assert.deepEqual({ ...CARVE_TUNE }, { distance: 12, density: 16, energy: 1, size: 1.5, life: 0.7 }, "the fixed tune ships the debris look");
+  assert.ok(Object.isFrozen(CARVE_TUNE), "the tune is frozen: no live knobs");
   assert.ok(!("CARVE_DEBRIS_HALVES" in await import("../../../src/fx/rocketfx.js")), "no box-size presets survive");
   assert.equal(CARVE_IMPACT_VARIANT_DEFAULT, "fireRingOnly", "fire + ring ship, cubes ride the unified emitter");
   const src = readFileSync(fileURLToPath(new URL("../../../src/vehicles/rocket.js", import.meta.url)), "utf8");
   assert.ok(!src.includes("cycleImpactVariant"), "no variant cycling survives");
   assert.ok(!src.includes("impactVariantName"), "no variant readout survives");
-  assert.ok(!src.includes("debrisSpawnBox(vesselBox, origin.x"), "no spawn-box rebase: debris stay at the true intersections");
+  assert.ok(src.includes("debrisSpawnBox(vesselBox, origin.x"), "visual exclusion uses the pilot union (carve stays tight)");
   assert.ok(!src.includes("function boxEnclosed()"), "no enclosure gate: every carve tick emits");
   assert.ok(!src.includes("heldFaces"), "no one-tick hold survives");
   assert.ok(!src.includes("traverseFaces"), "no traversal sample survives");
   assert.ok(src.includes("CARVE_FACE_FRAME_CAP = 192"), "the frame holds one tick of shaft");
   assert.ok(src.includes("carveFaces = carveFaces.filter((_, i) => i % 2 === 0);"), "past the cap the sample stride-thins");
-  assert.ok(src.includes("CARVE_FACE_CUBE_CAP = 64"), "cubes land on the hull-nearest walls only");
+  assert.ok(src.includes("const cubeCap = Math.round(CARVE_TUNE.density) * k"), "tune-driven cubes keep the front-most walls with a thin-hull floor");
   assert.ok(src.includes('cause: "carve"'), "carve cubes scale with emitted faces through the unified emitter");
   assert.ok(src.includes("n: [f.nx, f.ny, f.nz]"), "every carve face carries its contact normal");
   assert.ok(src.includes('carvePolicy(id) === "detonate"'), "obstacle TNT reads the sweep policy, never a fork");
@@ -55,7 +56,12 @@ import { fileURLToPath } from "node:url";
   assert.ok(src.includes("faces: local, factor: CARVE_FX_FACTOR,"), "fire and ring anchor on the current vessel frame");
   assert.ok(!src.includes("faces: anchorFaces"), "no separate anchor faces survive");
   assert.ok(src.includes("recordBreak(f.x, f.y, f.z"), "debris covers the tick of shaft");
-  assert.ok(src.includes("near.slice(0, CARVE_FACE_CUBE_CAP)"), "cubes record the nearest faces, fire and ring keep them all");
+  assert.ok(src.includes("near.slice(0, cubeCap)"), "cubes record the shaft-scaled front-most faces, fire and ring keep them all");
+  assert.ok(src.includes("const cubeCap = Math.round(CARVE_TUNE.density) * k"), "the cube cap reads the tune density per meter");
+  assert.ok(src.includes("const frameCap = CARVE_FACE_FRAME_CAP * k"), "the frame cap scales with the swept shaft");
+  assert.ok(src.includes("frameShaft = dist"), "the flight tick records its swept meters");
+  assert.ok(src.includes("setCarveFlowScale(k)"), "the flush scales the emitter refill per meter");
+  assert.ok(src.includes("modelCells.length * 2 * k"), "the thin-hull floor scales with the vessel size");
   assert.ok(src.includes("f.rel = [f.x - o.x, f.y - o.y, f.z - o.z]"), "faces store their vessel-frame offset");
   assert.ok(src.includes("x: origin.x + f.rel[0]"), "the flush rebases faces on the current origin");
   assert.ok(!src.includes("f.x += dx"), "no centroid rebase survives");
@@ -106,8 +112,9 @@ import { fileURLToPath } from "node:url";
   const main = readFileSync(fileURLToPath(new URL("../../../main.js", import.meta.url)), "utf8");
   assert.ok(main.includes('" | v = " + Math.round(rocketFlying() ? rocketSpeed() : vel.length()))'), "the debug HUD shows the scalar speed");
   assert.ok(!main.includes("debrisHud()"), "no debris tuning readout survives in the HUD");
-  // FOV-only: the eye never offsets, one hardcoded law, no key binding.
-  assert.ok(!main.includes('"KeyE"'), "E owns nothing, the carve look is baked");
+  // Fixed look, no key binding: E and the digits own nothing.
+  assert.ok(!main.includes('"KeyE"'), "E owns nothing, the carve look is fixed");
+  assert.ok(!main.includes('"Digit1"'), "no digit tuning survives, the carve look is fixed");
   assert.ok(main.includes("fovFeelOffset(rocketSpeed(), rocketThrustF(), rocketBrakeF())"), "the loop feeds speed and command to the hardcoded feel");
   assert.ok(!main.includes("rocketClampEye"), "no eye offset survives in flight");
   assert.ok(!src.includes("rocketClampEye"), "no dead clamp survives in the runtime");
