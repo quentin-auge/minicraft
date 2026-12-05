@@ -15,7 +15,7 @@ import { progressTick, holdProgress, unstick } from "./unstick.js";
 const noBodyAlive = () => !anyBodyAlive();
 import {
   onewidePoseOk, onewideSide, onewideSense, onewidePeers, isOnewidePeer, onewideMeeting,
-  onewideCrossingPeer, onewideHolds, onewideOwns,
+  onewideCrossingPeer, onewideHolds, onewideOwns, onewideGhost, onewideRailAxis,
 } from "./onewide.js";
 import { FARM_WALK_DIVISOR } from "./livestock.js";
 import {
@@ -339,7 +339,7 @@ export function followSlow(mob, peers, grid = null) {
     const o = list[k];
     // R6: a file follower paces its leader; only a crossing partner is exempt.
     const ow = onewideMeeting(mob, o);
-    if ((ow?.active && ow.crossing) || !followsPace(mob, o)) continue;
+    if ((ow?.active && (ow.crossing || ow.ghost)) || !followsPace(mob, o)) continue;
     // Pace the leader's real advance, not its speed field: a leader stalled
     // mid-U-turn (full stride on paper, zero underfoot) must stop its
     // gate-exempt follower — the file exemption hands tailgating to this
@@ -384,6 +384,8 @@ export function peerPenAt(mob, x, z, sx, sz, y, peers, grid = null, extra = 0, e
     if (o === mob || !o.alive) continue;
     if (Math.abs(o.pos.y - y) > SEP_Y) continue;
     if (exempt != null && exempt(o)) continue;
+    // R9: a ghosting 1-wide partner is passed through, not collided with.
+    if (onewideGhost(mob, o)) continue;
     const ox = o.pos.x - x, oz = o.pos.z - z;
     if (ox * ox + oz * oz > 3 * 3) continue;
     const w = worstPairPenAt(x, z, sx, sz, mob.hw + extra, mob.nose, mob.tail, o, 0, 0);
@@ -660,6 +662,7 @@ export function sweepDiscOk(mob, nx, nz, peers, grid = null) {
     // A 1-wide partner is held for only while it sweeps (yaw far off its
     // lane: a U-turn or a lock-turn, advancing or not) — every other
     // partner move is the crossing itself, which never accordion-stops.
+    if (onewideGhost(mob, o)) continue;
     if (isOnewidePeer(mob, o) ? !sweepingOffLane(o) : !yieldTurnPeer(mob, o)) continue;
     const w = worstPairPenAt(nx, nz, msx, msz, mob.hw, mob.nose, mob.tail, o, 0, 0);
     if (w != null && w.pen > CROSS_BUDGET) continue;
@@ -692,6 +695,7 @@ export function turnYieldHold(mob, peers) {
     // A 1-wide partner is held for only while it sweeps (yaw far off its
     // lane: a U-turn or a lock-turn, advancing or not) — every other
     // partner move is the crossing itself, which never accordion-stops.
+    if (onewideGhost(mob, o)) continue;
     if (isOnewidePeer(mob, o) ? !sweepingOffLane(o) : !yieldTurnPeer(mob, o)) continue;
     const w = worstPairPenAt(mob.pos.x, mob.pos.z, msx, msz,
       mob.hw, mob.nose, mob.tail, o, 0, 0);
@@ -2938,6 +2942,57 @@ function blendTurn(mob, dt, res) {
 // escape): reverse the lane axis keeping the line, reset the stall
 // clocks. The turn below expresses it (gated); the escape arms its
 // maneuver flag on top.
+// R10 (onewide.js): the unstick answer for a 1-wide member. A member
+// pacing or circling on its own rail is the rail at work (a tight network
+// has no stride elsewhere); a stuck one turns its lane around in place; a
+// laneless one takes back the open cardinal nearest its facing. Floaters
+// and non-members fall through to the ordinary escape.
+function railEscape(mob, kind, floating) {
+  if (!mob._onewide || floating || mob.roam?.entry || mob.nav) return false;
+  if (mob.lane && kind !== "stuck") return true;
+  if (mob.lane) {
+    railFlip(mob);
+    return true;
+  }
+  const axis = onewideRailAxis(mob);
+  if (axis == null) return false;
+  mob.roam = null; mob.followLine = null;
+  mob.lane = { axis, entry: oppositeYaw(axis), lockX: null, lockZ: null };
+  mob.servoStall = 0; mob.stuckT = 0;
+  return true;
+}
+// One in-place rail flip per RAIL_FLIP_COOL: a member stalled again right
+// after turning holds (stall clock reset) instead of pirouetting. A U-turn
+// passes through a perpendicular pose on one side or the other: when either
+// digs deeper into a nearby body (a ghost partner aside), the member holds
+// its rail instead — the head would sweep through that body.
+const RAIL_FLIP_COOL = 1.0;
+let _flipPeers = null;
+function flipSweepClear(mob) {
+  for (const o of _flipPeers ?? []) {
+    if (o === mob || !o.alive || Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (onewideGhost(mob, o)) continue;
+    const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
+    if (dx * dx + dz * dz > 9) continue;
+    // A body close by and off the lane axis (beside a mouth, in a junction
+    // arm) is inside the swing whatever its current overlap.
+    if (mob.lane && dx * dx + dz * dz < 1.44) {
+      const [lx, lz] = dirVec(mob.lane.axis);
+      if (Math.abs(dx * -lz + dz * lx) > 0.25) return false;
+    }
+    const pen = (yaw) => worstPairPenAt(mob.pos.x, mob.pos.z, Math.sin(yaw), Math.cos(yaw),
+      mob.hw, mob.nose, mob.tail, o, 0, 0)?.pen ?? 0;
+    const cur = pen(mob.yaw);
+    if (pen(mob.yaw + Math.PI / 2) > cur + 1e-6 || pen(mob.yaw - Math.PI / 2) > cur + 1e-6) return false;
+  }
+  return true;
+}
+function railFlip(mob) {
+  mob.servoStall = 0; mob.stuckT = 0;
+  if ((mob._railFlipT ?? 0) > 0 || !flipSweepClear(mob)) return;
+  mob._railFlipT = RAIL_FLIP_COOL;
+  flipLaneInPlace(mob);
+}
 function flipLaneInPlace(mob) {
   mob.lane = { axis: oppositeYaw(mob.lane.axis), entry: mob.lane.axis, lockX: -1, lockZ: -1 };
   mob.servoStall = 0;
@@ -2986,6 +3041,14 @@ function releaseStalledLane(mob) {
         return false;
       }
       flipLaneInPlace(mob);
+      return true;
+    }
+    // R10: a 1-wide member never leaves its rail on a stall — it turns
+    // around in place and walks the other way (a dead end, a wedge); a
+    // flip already turned within RAIL_FLIP_COOL holds instead of spinning
+    // back (the ghost pass opens the knot meanwhile).
+    if (mob._onewide && mob.lane && !mob.roam?.entry) {
+      railFlip(mob);
       return true;
     }
     mob.lane = null; mob.servoStall = 0; mob.followCool = FOLLOW_COOL;
@@ -3044,6 +3107,9 @@ function grindScan(mob, peers, grid = null) {
   for (const o of list) {
     if (o === mob || !o.alive) continue;
     if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    // A live 1-wide partner is the rules' business (meeting, R9 ghost, R8
+    // yield): no grind escape or courtesy hold drops a member's rail over it.
+    if (isOnewidePeer(mob, o)) continue;
     const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
     const d2 = dx * dx + dz * dz;
     const d = Math.sqrt(d2);
@@ -3135,6 +3201,18 @@ function peerGrindEscape(mob, dt, supported, floating, peers, grid, knownGrinder
   if (onewideSidestepPeer(mob)) {
     mob._peerStall = 0; mob.servoStall = 0;
     upkeepPassing(mob, dt, supported, floating, peers);
+    return false;
+  }
+  // R10: a 1-wide member never leaves its rail over a grind (a body that is
+  // not its rail neighbour: parked, or standing in the open beyond a mouth).
+  // A body ahead on the lane: turn around on the rail and walk away. Beside
+  // or behind: hold the rail and let it leave — a flip in place would sweep
+  // the head through it. The progress ledger owns a hold that never ends.
+  if (mob._onewide && mob.lane && !mob.roam?.entry) {
+    mob._peerStall = 0; mob.servoStall = 0;
+    const [lx, lz] = dirVec(mob.lane.axis);
+    const gx = grinder.pos.x - mob.pos.x, gz = grinder.pos.z - mob.pos.z;
+    if ((gx * lx + gz * lz) / (Math.hypot(gx, gz) || 1) > 0.7) railFlip(mob);
     return false;
   }
   // Held 1-wide passing (or its settle tail) never escalates: brushes
@@ -3656,6 +3734,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   mob.entryCoolT = Math.max(0, (mob.entryCoolT ?? 0) - dt);
   mob._grindCool = Math.max(0, (mob._grindCool ?? 0) - dt);
   mob._turnAway = Math.max(0, (mob._turnAway ?? 0) - dt);
+  mob._railFlipT = Math.max(0, (mob._railFlipT ?? 0) - dt);
   // 1-wide passing window: decays unless a cruise/seek tick re-arms it
   // above; the settle tail re-centers fast after the crossing. Losing
   // the lane drops the window but glides a live offset home instead of
@@ -3701,6 +3780,8 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // A live water-door passage also ticks while floating.
   if (!frozen && !escaping && ((supported && !floating) || mob.passage)) passageTick(mob, dt, supported, floating, rand, pickTarget);
   const peersEff = peers;
+  // The rail flip (R10) checks its half-turn against this tick's peers.
+  _flipPeers = peersEff;
   if (!entryHold && !navHold && !frozen) {
     mob.wanderT -= dt;
     const dx = mob.target ? mob.target.x - mob.pos.x : 0;
@@ -4208,6 +4289,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
         supported, floating,
         peerBlocked: peersEff ? (x, z) => mobBlockedAt(mob, x, z, mob.pos.y, peersEff, 0, grid, CROSS_BUDGET) : null,
         navUnstick: (m) => navUnstick(m, peersEff),
+        railEscape: (m, kind) => railEscape(m, kind, floating),
         hop: (m, dx, dz) => !m.hop && installShoreHop(m, dx, dz),
       });
     }
@@ -4371,6 +4453,8 @@ export function separateFarmMobs(list, grid = null) {
           (!onewideOwns(a) ||
             (!sweepingOffLane(a) && !sweepingOffLane(b) &&
               onewidePoseOk(a, a.pos.x, a.pos.z, a.yaw, false, true) && onewidePoseOk(b, b.pos.x, b.pos.z, b.yaw, false, true)))) continue;
+        // R9: a ghosting 1-wide pair passes through: no push either.
+        if (onewideGhost(a, b)) continue;
         const w = worstPairPen(a, b, i, inner ? (idx.get(b) ?? 0) : i + 1 + k);
         if (!w || w.pen <= PUSH_T) continue;
         // Vertically disjoint bodies never intersect in 3D (a climber

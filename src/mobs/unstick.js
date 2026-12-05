@@ -174,6 +174,8 @@ export function unstick(mob, trip, ctx) {
   p.trips++;
   rearm(mob);
   if (mob.nav && ctx.navUnstick && ctx.navUnstick(mob)) return "nav";
+  // A 1-wide body keeps its rail (onewide.js R10): the rail is its escape.
+  if (ctx.railEscape && ctx.railEscape(mob, trip)) return "rail";
   // A held "ignore the shore" is exactly what boxes a swimmer in.
   if (ctx.floating) mob._transNoExitT = 0;
   const avoid = p.level > 0 ? p.lastHeading : null;

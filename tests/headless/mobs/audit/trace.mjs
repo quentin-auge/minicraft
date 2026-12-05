@@ -28,7 +28,7 @@ function onewideState(m) {
   const ow = m._onewide;
   if (!ow) return "";
   const meets = [...ow.meetings].map(([o, mt]) =>
-    `${idx(o)}:${mt.active ? (mt.crossing ? "X" : "F") : "-"}${mt.swapped ? "s" : ""} g=${f(mt.gap)} st=${f(mt.stillT)}`);
+    `${idx(o)}:${mt.active ? (mt.crossing ? "X" : "F") : "-"}${mt.swapped ? "s" : ""}${mt.ghost ? "G" : ""} g=${f(mt.gap)} st=${f(mt.stillT)}`);
   const y = ow.yieldT > 0 && ow.yieldFrom ? ` YIELD<${idx(ow.yieldFrom)} ${f(ow.yieldT)}` : "";
   return `ow=${ow.closed ? "closed" : "open"}[${meets.join(" ")}]${y}`;
 }

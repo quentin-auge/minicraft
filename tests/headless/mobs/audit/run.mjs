@@ -29,7 +29,7 @@ for (const scene of scenes) {
       `${(r.name + "#" + seed).padEnd(22)} mobs=${String(r.mobs).padStart(2)} ` +
       `hic=${p.hiccups} wob=${p.wobbles} flip=${p.flips} snap=${p.snaps} flap=${p.flaps} | ` +
       `stuck=${r.stuck.count}(long ${r.stuck.long}, max ${r.stuck.maxS}s) pace=${r.pace.count} spin=${r.spin.count} | ` +
-      `wall=${r.wallTicks} core=${r.peer.coreTicks}/${r.peer.coreMax} part=${r.peer.partTicks}/${r.peer.partMax} | ${r.cost.usPerMobTick}us/mob ${r.cost.frameMaxMs}ms` +
+      `wall=${r.wallTicks} core=${r.peer.coreTicks}/${r.peer.coreMax}${r.peer.coreMax !== r.peer.solidCoreMax ? `(solid ${r.peer.solidCoreMax})` : ""} part=${r.peer.partTicks}/${r.peer.partMax} | ${r.cost.usPerMobTick}us/mob ${r.cost.frameMaxMs}ms` +
       (r.extra ? ` | ${JSON.stringify(r.extra)}` : ""),
     );
     if (flag("detail")) {
@@ -42,8 +42,9 @@ for (const scene of scenes) {
       for (const e of r.spinEps) console.log("   spin   ", JSON.stringify(e));
       for (const e of r.events) console.log("   event  ", JSON.stringify(e));
       if (r.onewide) {
-        const { worst, ...ow } = r.onewide;
+        const { worst, lostEps, ...ow } = r.onewide;
         console.log("   1-wide ", JSON.stringify(ow));
+        for (const e of lostEps) console.log("   offrail", JSON.stringify(e));
         for (const w of worst) console.log("   meeting", JSON.stringify(w));
       }
     }

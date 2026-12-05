@@ -427,6 +427,25 @@ export const SCENES = [
     },
   },
   {
+    name: "onewide-cross",
+    note: "closed 1-wide crosses: 5-cell with 2 mobs, 5-cell with 4, arms of 2 with 4",
+    build(seed) {
+      fresh();
+      const mobs = [];
+      const cross = (arm) => [[0, 0], ...Array.from({ length: arm }, (_, i) => i + 1).flatMap((i) => [[i, 0], [-i, 0], [0, i], [0, -i]])];
+      const arms = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+      for (const [arm, n, ox, oz] of [[1, 2, 0, 0], [1, 4, 12, 0], [2, 4, 24, 0]]) {
+        carveShape(cross(arm), ox, oz);
+        for (let k = 0; k < n; k++) {
+          const [dx, dz] = arms[k];
+          mobs.push(makeFarmMob(mobs.length % 2 ? "cow" : "pig", ox + arm * dx + 0.5, 1, oz + arm * dz + 0.5,
+            Math.atan2(-dx, -dz), seed * 100 + mobs.length));
+        }
+      }
+      return { mobs };
+    },
+  },
+  {
     name: "column-pillar",
     note: "same column, no lid, pillar top level with the water (a perch)",
     build: liddedColumn({ pillar: [2, 0] }),

@@ -7,12 +7,14 @@ import assert from "node:assert/strict";
 import { STONE, AIR } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import {
-  isOnewideCell, prepareOnewide, onewideMeeting, onewidePeers, onewideYield, YIELD_T,
+  isOnewideCell, prepareOnewide, onewideMeeting, onewidePeers, onewideYield, onewideGhost, YIELD_T, GHOST_T,
 } from "../../../src/mobs/onewide.js";
+import { peerPenAt, peerStepOk } from "../../../src/mobs/mover.js";
 import { runScene, makeFarmMob } from "./audit/harness.mjs";
 import { ONEWIDE_SHAPES, placeOnShape } from "./audit/scenes.mjs";
 
 const DT = 1 / 60;
+const N_CORE_SOLID = 0.3;  // the designed crossing core budget (ghost passes aside)
 
 function fill(x0, y0, z0, x1, y1, z1, id) {
   for (let x = Math.min(x0, x1); x <= Math.max(x0, x1); x++)
@@ -169,15 +171,75 @@ function jam(list, seconds) {
   jam([a, b, c], YIELD_T + 0.5);
   assert.ok(![a, b, c].some((m) => onewideYield(m)), "R8: no yield without room");
   assert.ok((onewideMeeting(a, b).impossibleT ?? 0) > 0, "R8: the wait is reported");
-  // Real ticks: the jammed trio never teleports, never cuts rock, never merges.
+  // Real ticks: the jammed trio never teleports, never cuts rock, and only
+  // ever overlaps through a ghost pass (R9).
   const r = runScene({ name: "walled-in", build: () => {
     carve([[0, 0], [1, 0], [2, 0]]);
     return { mobs: [mob("pig", 0.5, 0.5, Math.PI / 2, 41), mob("pig", 1.5, 0.5, -Math.PI / 2, 42), mob("pig", 2.5, 0.5, -Math.PI / 2, 43)] };
   } }, { seconds: 10, seed: 1 });
   assert.equal(r.perMobMin.snaps, 0, "walled-in: no snap");
   assert.equal(r.wallTicks, 0, "walled-in: no body in rock");
-  assert.ok(r.peer.coreMax < 0.45, `walled-in: cores never merge (${r.peer.coreMax})`);
+  assert.ok(r.peer.solidCoreMax < 0.45, `walled-in: cores never merge outside a ghost pass (${r.peer.solidCoreMax})`);
   console.log("PASS onewide-r8-walled-in");
+}
+
+// --- R9: a stuck pair passes through each other ---------------------------
+{
+  carve(ONEWIDE_SHAPES.straight);
+  const a = mob("pig", 5.5, 0.5, Math.PI / 2, 51), b = mob("pig", 6.4, 0.5, -Math.PI / 2, 52);
+  // A parked third body touching a from behind (no meeting: speed 0): it
+  // never ghosts and keeps colliding.
+  const c = mob("cow", 4.4, 0.5, -Math.PI / 2, 53);
+  c.speed = 0;
+  const list = [a, b, c];
+  for (const m of list) m._adv = 0;
+  let ghostAt = -1;
+  for (let t = 0; t < Math.round(1.0 / DT); t++) {
+    prepareOnewide(list, DT);
+    for (const m of list) m._adv = 0;
+    if (ghostAt < 0 && onewideGhost(a, b)) ghostAt = (t + 1) * DT;
+  }
+  assert.ok(ghostAt >= GHOST_T - 1e-9 && ghostAt < GHOST_T + 0.1, `R9: a jammed pair ghosts at ${GHOST_T}s (at ${ghostAt.toFixed(2)})`);
+  assert.ok(onewideGhost(b, a), "R9: the ghost is mutual");
+  assert.equal(peerPenAt(a, a.pos.x + 0.3, a.pos.z, 1, 0, a.pos.y, [b], null), 0, "R9: a ghost partner no longer collides");
+  assert.ok(!onewideGhost(a, c), "R9: a body outside the rules is never ghosted");
+  assert.ok(peerPenAt(a, a.pos.x - 0.2, a.pos.z, 1, 0, a.pos.y, [c], null) > 0, "R9: the third body still collides");
+  // Bodies apart: the ghost ends.
+  b.pos.x = 9.5;
+  for (let t = 0; t < 3; t++) prepareOnewide(list, DT);
+  assert.ok(!onewideGhost(a, b), "R9: the ghost ends once the bodies part");
+  console.log("PASS onewide-r9-ghost");
+}
+
+// --- R10: a member never leaves its rail ------------------------------------
+// The 5-cell cross (two 3-cell lines crossing in one cell): a lone mob, a
+// pair and a crowd keep moving, keep their rail, never merge outside a ghost.
+const CROSS = (arm) => [[0, 0], ...Array.from({ length: arm }, (_, i) => i + 1).flatMap((i) => [[i, 0], [-i, 0], [0, i], [0, -i]])];
+function crossRun(arm, n, seed, seconds = 30) {
+  const arms = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  return runScene({ name: `cross${arm}-n${n}`, build: (s) => {
+    carve(CROSS(arm));
+    const mobs = [];
+    for (let k = 0; k < n; k++) {
+      const [dx, dz] = arms[k];
+      mobs.push(makeFarmMob(k % 2 ? "cow" : "pig", arm * dx + 0.5, 1, arm * dz + 0.5, Math.atan2(-dx, -dz), s * 100 + k));
+    }
+    return { mobs };
+  } }, { seconds, seed });
+}
+for (const [arm, n] of [[1, 1], [1, 2], [1, 3], [1, 4], [2, 4]]) {
+  for (const seed of [1, 2, 3]) {
+    const r = crossRun(arm, n, seed);
+    const tag = `cross${arm}-n${n}#${seed}`;
+    assert.equal(r.stuck.count, 0, `${tag}: never stuck (${JSON.stringify(r.stuckEps[0] ?? null)})`);
+    assert.ok((r.onewide?.lostRailS ?? 0) < 0.3, `${tag}: members keep their rail (${r.onewide?.lostRailS}s off)`);
+    const railShare = (r.modeShare.rail ?? 0) + (r.modeShare.yield ?? 0);
+    assert.ok(railShare >= 98, `${tag}: rail or yield at least 98% of the time (${railShare}%)`);
+    assert.equal(r.wallTicks, 0, `${tag}: no body in rock`);
+    assert.equal(r.perMobMin.snaps, 0, `${tag}: no snap`);
+    assert.ok(r.peer.solidCoreMax <= N_CORE_SOLID, `${tag}: cores never merge outside a ghost pass (${r.peer.solidCoreMax})`);
+  }
+  console.log(`PASS onewide-cross${arm}-n${n}`);
 }
 
 // --- Real farm tick on every shape ----------------------------------------
@@ -210,7 +272,8 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
     assert.equal(r.pace.count, 0, `${tag}: nobody paces in place`);
     assert.equal(r.wallTicks, 0, `${tag}: no body in rock`);
     assert.equal(r.perMobMin.snaps, 0, `${tag}: no snap`);
-    assert.ok(r.peer.coreMax <= N_CORE, `${tag}: cores never merge (${r.peer.coreMax})`);
+    assert.ok(r.peer.solidCoreMax <= N_CORE, `${tag}: cores never merge outside a ghost pass (${r.peer.solidCoreMax})`);
+    assert.ok((r.onewide?.lostRailS ?? 0) < 0.3, `${tag}: members keep their rail (${r.onewide?.lostRailS}s off)`);
   }
   console.log(`PASS onewide-crowd-${name}`);
 }
@@ -225,7 +288,7 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
     } }, { seconds: 30, seed });
     assert.ok(r.stuck.maxS < 2, `t-junction#${seed}: no stall of 2 s or more (${JSON.stringify(r.stuckEps[0] ?? null)})`);
     assert.equal(r.wallTicks, 0, `t-junction#${seed}: no body in rock`);
-    assert.ok(r.peer.coreMax <= N_CORE, `t-junction#${seed}: cores never merge (${r.peer.coreMax})`);
+    assert.ok(r.peer.solidCoreMax <= N_CORE, `t-junction#${seed}: cores never merge outside a ghost pass (${r.peer.solidCoreMax})`);
   }
   console.log("PASS onewide-t-junction");
 }

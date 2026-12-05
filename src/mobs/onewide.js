@@ -20,6 +20,11 @@
 //   R8 yield     a meeting that makes no progress for YIELD_T is a
 //                deadlock: the mob whose back is free turns around and walks
 //                back; a blocked back passes the yield down its own file.
+//   R9 ghost     a pair that touches without progress for GHOST_T stops
+//                colliding with each other until it clears: the two pass
+//                through each other instead of staying blocked.
+//   R10 rail     a member never leaves its rail while stuck: stall releases
+//                and unstick escapes flip or re-erect the lane instead.
 import { makeCellFree, hasSupport, SERVO_STEP } from "./step.js";
 import { worldRevision } from "../core/store.js";
 import { normYaw, CARDINALS, dirVec } from "./corridor.js";
@@ -47,6 +52,10 @@ export const YIELD_BACK = 1.6;
 export const YIELD_MAX_T = 3.0;
 export const YIELD_STUCK_T = 0.6;
 export const YIELD_FAIL_T = 1.5;
+// R9: a touching pair with no gap progress for GHOST_T passes through.
+export const GHOST_T = 0.3;
+export const GHOST_RETRY_T = 0.1;
+export const GHOST_MEMORY_T = 2.0;
 // R3: pair paths only form between members this close (centre distance).
 export const PAIR_RANGE = 4.0;
 const PAIR_MAX_CELLS = 10;
@@ -241,6 +250,12 @@ function owned(m, o) {
   return m.active && o.alive;
 }
 
+// R9: is the pair ghosting (a stuck meeting passing through)?
+export function onewideGhost(mob, o) {
+  const m = mob._onewide?.meetings.get(o);
+  return !!(m && m.active && m.ghost && o.alive);
+}
+
 export function onewidePeers(mob) {
   const ctx = mob._onewide;
   if (!ctx) return EMPTY;
@@ -390,22 +405,37 @@ function updateMeeting({ a, b, path, sameRail, old }, dt) {
     meeting.active = true;
     meeting.order = Math.sign(qb - qa);
     meeting.swapped = false;
-    meeting.stillT = 0; meeting.stillGap = gap;
+    meeting.stillT = 0; meeting.stillGap = gap; meeting.wasSwapped = false;
     meeting.openT = 0;
   }
   // Held until the bodies really clear (a crossing passes THROUGH: the
   // penetration dips to zero at the swap).
   const bodyClear = a.hw + b.hw + SEP_GAP + 0.3;
   if (meeting.active && !approaching && !turning && pen < CLEAR_PEN && gap > bodyClear) {
-    meeting.active = false; meeting.crossing = false;
+    meeting.active = false; meeting.crossing = false; meeting.ghost = false;
   }
   // R8 progress clock: the gap must move (or the pair swap) to count.
   if (meeting.active) {
     meeting.openT = (meeting.openT ?? 0) + dt;
-    if (meeting.swapped || Math.abs(gap - (meeting.stillGap ?? gap)) > YIELD_EPS) {
+    // Progress = the gap really moved, or the pair just swapped (once, at
+    // the swap: a swapped pair wedged side by side is not progressing).
+    const justSwapped = meeting.swapped && !meeting.wasSwapped;
+    meeting.wasSwapped = meeting.swapped;
+    if (justSwapped || Math.abs(gap - (meeting.stillGap ?? gap)) > YIELD_EPS) {
       meeting.stillT = 0; meeting.stillGap = gap;
     } else meeting.stillT = (meeting.stillT ?? 0) + dt;
-  } else { meeting.stillT = 0; meeting.stillGap = gap; }
+    // R9: touching without progress — the pair stops colliding until the
+    // bodies part; a fresh jam ghosts again after another GHOST_T.
+    // A pair that ghosted moments ago is still the same knot: it re-ghosts
+    // at the short delay (GHOST_RETRY_T within GHOST_MEMORY_T).
+    meeting.sinceGhost = (meeting.sinceGhost ?? Infinity) + dt;
+    const delay = meeting.sinceGhost < GHOST_MEMORY_T ? GHOST_RETRY_T : GHOST_T;
+    if (!meeting.ghost && pen > CONTACT_PEN && meeting.stillT >= delay) {
+      meeting.ghost = true; meeting.ghosts = (meeting.ghosts ?? 0) + 1;
+    } else if (meeting.ghost && pen < CLEAR_PEN) {
+      meeting.ghost = false; meeting.stillT = 0; meeting.stillGap = gap; meeting.sinceGhost = 0;
+    }
+  } else { meeting.stillT = 0; meeting.stillGap = gap; meeting.ghost = false; }
   return meeting;
 }
 
@@ -551,6 +581,7 @@ export function onewidePoseOk(mob, x, z, yaw, recover = true, deep = false) {
 }
 
 function pairPoseOk(mob, peer, meeting, x, z, yaw, recover, deep) {
+  if (meeting.ghost) return true;
   const parts = _parts, curParts = _curParts;
   parts.fill(0); curParts.fill(0);
   worstPairPenAt(x, z, Math.sin(yaw), Math.cos(yaw), mob.hw, mob.nose, mob.tail, peer, 0, 1, parts);
@@ -565,7 +596,11 @@ function pairPoseOk(mob, peer, meeting, x, z, yaw, recover, deep) {
   const coreBudget = Math.max(PASS_BUDGET - SEP_GAP,
     mob.hw + peer.hw + SEP_GAP - (offset(mob) + offset(peer)) / Math.SQRT2);
   const budget = Math.max(coreBudget, turning ? PASS_BUDGET + CROSS_BUDGET : PASS_BUDGET);
-  const squeeze = deep && (meeting.crossing || meeting.jamT > JAM_TIME);
+  // The squeeze is a slide past along one axis. Partners on perpendicular
+  // arms (a junction T-bone) keep the passing budget: a head would sweep
+  // through a flank there, and a wedged corner ghosts through instead (R9).
+  const collinear = Math.abs(Math.sin(intendedAxis(mob) - intendedAxis(peer))) < 0.3;
+  const squeeze = deep && collinear && (meeting.crossing || meeting.jamT > JAM_TIME);
   for (let ai = 0; ai < 3; ai++) for (let bi = 0; bi < 3; bi++) {
     if (ai === PART_CORE && bi === PART_CORE) continue;
     const k = ai * 3 + bi;
@@ -600,4 +635,21 @@ export function onewideOwns(mob) {
 // own (YIELD_STUCK_T), so the ledger never waits on a dead one.
 export function onewideHolds(mob) {
   return onewideYield(mob) != null;
+}
+
+// R10: the rail a stuck member takes back — the open cardinal from its own
+// cell nearest its facing (a body in a 1-wide always has one, unless walled
+// in on four sides). Null for a non-member.
+export function onewideRailAxis(mob) {
+  const ctx = mob._onewide;
+  if (!ctx) return null;
+  const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
+  let best = null, bestErr = Infinity;
+  for (const d of CARDINALS) {
+    const [dx, dz] = dirVec(d);
+    if (!ctx.cells.freeAt(cx + Math.round(dx), cz + Math.round(dz))) continue;
+    const err = Math.abs(normYaw(d - mob.yaw));
+    if (err < bestErr) { bestErr = err; best = d; }
+  }
+  return best;
 }

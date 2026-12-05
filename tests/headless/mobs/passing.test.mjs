@@ -14,6 +14,7 @@ import { planGroup } from "../../../src/mobs/forecast.js";
 import { buildMobGrid } from "../../../src/mobs/grid.js";
 import { NO_EXPIRY, strideTarget, aabbIntersectsSolid } from "../../../src/mobs/step.js";
 import { clearEntryClaims } from "../../../src/mobs/entry.js";
+import { onewideGhost } from "../../../src/mobs/onewide.js";
 
 const FEET = 1;
 const DT = 1 / 60;
@@ -119,7 +120,9 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
     let mp = 0, md = Infinity;
     for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
       const w = worstPairPen(list[i], list[j], i, j);
-      if (w) mp = Math.max(mp, w.pen);
+      // A 1-wide ghost pass (onewide.js R9: a stuck pair passing through on
+      // purpose) is not a budget overlap.
+      if (w && !onewideGhost(list[i], list[j])) mp = Math.max(mp, w.pen);
       md = Math.min(md, Math.hypot(list[i].pos.x - list[j].pos.x, list[i].pos.z - list[j].pos.z));
     }
     R.maxPen = Math.max(R.maxPen, mp);

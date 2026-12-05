@@ -16,6 +16,7 @@ import { strideTarget, aabbIntersectsSolid, hasSupport, liquidSurface } from "..
 import { normYaw } from "../../../../src/mobs/corridor.js";
 import { worstPairPenAt, SEP_GAP } from "../../../../src/mobs/collide.js";
 import { mobMode } from "../../../../src/mobs/modes.js";
+import { onewideGhost } from "../../../../src/mobs/onewide.js";
 
 for (const kind of ["pig", "cow"]) {
   registerMobType({ key: kind, capabilities: { walk: true, float: true, grabbable: true } });
@@ -126,28 +127,40 @@ export function createAudit(name, mobs, opts = {}) {
     name, mobs, dt: opts.dt ?? 1 / 60,
     tracks: mobs.map(newTrack),
     trans: new Map(), flaps: new Map(), byMode: {},
-    coreTicks: 0, coreMax: 0, partTicks: 0, partMax: 0,
+    coreTicks: 0, coreMax: 0, partTicks: 0, partMax: 0, solidCoreMax: 0,
     ticks: 0, ms: 0, frameMax: 0,
     events: [],
     // 1-wide rule meetings (onewide.js): live meeting objects and the
     // finished ones' records.
-    ow: { live: new Set(), done: [], yields: 0, cascades: 0 },
+    ow: { live: new Set(), done: [], yields: 0, cascades: 0, ghostS: 0, lostRailS: 0, lostEps: [] },
   };
 }
 
 // 1-wide meetings: every meeting object any mob holds this tick; a meeting
 // that stops being live (cleared, or dropped with its pair) is recorded
 // with its kind, duration, swap and the R8 activity it saw.
+// Modes a 1-wide member may legitimately be in; anything else (roam,
+// wander, turn-away, detour) is a member that lost its rail (R10).
+const RAIL_MODES = new Set(["rail", "yield", "step", "entry", "passage", "nav", "carried", "frozen", "blast", "hop", "liquid", "air", "swim"]);
 function sampleOnewide(audit) {
   const ow = audit.ow;
   const now = new Set();
-  for (const m of audit.mobs) {
+  audit.mobs.forEach((m, i) => {
     const ctx = m._onewide;
-    if (!ctx) continue;
+    if (!ctx) return;
     for (const mt of ctx.meetings.values()) if (mt.active) now.add(mt);
-  }
+    const mode = mobMode(m);
+    // The first second is the spawn transient (scattered bodies start on
+    // their own commits before any rail engages).
+    if (audit.ticks * audit.dt >= 1 && !RAIL_MODES.has(mode)) {
+      ow.lostRailS += audit.dt;
+      if (ow.lostEps.length < 8 && !ow.lostEps.some((e) => e.mob === i && audit.ticks * audit.dt - e.t < 1))
+        ow.lostEps.push({ mob: i, t: +(audit.ticks * audit.dt).toFixed(2), mode, x: +m.pos.x.toFixed(2), z: +m.pos.z.toFixed(2) });
+    }
+  });
+  for (const mt of now) if (mt.ghost) ow.ghostS += audit.dt;
   for (const mt of now) {
-    if (!ow.live.has(mt)) { mt._audit = { t: 0, crossing: false, swapped: false, still: 0, impossible: 0, yields: mt.yields ?? 0, cascades: mt.cascades ?? 0 }; }
+    if (!ow.live.has(mt)) { mt._audit = { t: 0, crossing: false, swapped: false, still: 0, impossible: 0, yields: mt.yields ?? 0, cascades: mt.cascades ?? 0, ghosts: mt.ghosts ?? 0 }; }
     const a = mt._audit;
     a.t += audit.dt;
     a.crossing = a.crossing || mt.crossing;
@@ -161,6 +174,7 @@ function sampleOnewide(audit) {
     if (now.has(mt)) continue;
     const a = mt._audit;
     a.yields = (mt.yields ?? 0) - a.yields; a.cascades = (mt.cascades ?? 0) - a.cascades;
+    a.ghosts = (mt.ghosts ?? 0) - a.ghosts;
     ow.done.push(a);
   }
   ow.live = now;
@@ -171,11 +185,12 @@ function onewideReport(audit) {
   for (const mt of ow.live) {
     const a = mt._audit;
     a.yields = (mt.yields ?? 0) - a.yields; a.cascades = (mt.cascades ?? 0) - a.cascades; a.open = true;
+    a.ghosts = (mt.ghosts ?? 0) - a.ghosts;
     ow.done.push(a);
   }
   ow.live = new Set();
   const d = ow.done;
-  if (!d.length) return null;
+  if (!d.length && !(ow.lostRailS > 0)) return null;
   const r2 = (v) => +v.toFixed(2);
   return {
     meetings: d.length,
@@ -183,12 +198,16 @@ function onewideReport(audit) {
     files: d.filter((a) => !a.crossing).length,
     yields: d.reduce((s, a) => s + a.yields, 0),
     cascades: d.reduce((s, a) => s + a.cascades, 0),
-    meanS: r2(d.reduce((s, a) => s + a.t, 0) / d.length),
-    maxS: r2(Math.max(...d.map((a) => a.t))),
+    ghosts: d.reduce((s, a) => s + a.ghosts, 0),
+    ghostS: r2(ow.ghostS),
+    lostRailS: r2(ow.lostRailS),
+    lostEps: ow.lostEps,
+    meanS: d.length ? r2(d.reduce((s, a) => s + a.t, 0) / d.length) : 0,
+    maxS: r2(Math.max(0, ...d.map((a) => a.t))),
     impossibleS: r2(Math.max(0, ...d.map((a) => a.impossible))),
     worst: d.sort((a, b) => b.t - a.t).slice(0, 5).map((a) => ({
       t: r2(a.t), mobs: a.mobs, x: r2(a.x), z: r2(a.z), kind: a.crossing ? "cross" : "file",
-      swapped: a.swapped, still: r2(a.still), yields: a.yields, cascades: a.cascades, open: !!a.open,
+      swapped: a.swapped, still: r2(a.still), yields: a.yields, cascades: a.cascades, ghosts: a.ghosts, open: !!a.open,
     })),
   };
 }
@@ -325,7 +344,7 @@ export function auditTick(audit, hooks = null) {
   // Peer overlap after the backstop: real overlap (the comfort gap
   // removed), cores merging apart from heads/tails crossing.
   const ms2 = audit.mobs;
-  let core = 0, part = 0, coreMode = null;
+  let core = 0, part = 0, coreMode = null, solid = 0;
   const parts = new Float64Array(9);
   for (let i = 0; i < ms2.length; i++) {
     for (let j = i + 1; j < ms2.length; j++) {
@@ -337,12 +356,16 @@ export function auditTick(audit, hooks = null) {
       if (!w) continue;
       const c = parts[0] - SEP_GAP;
       if (c > core) { core = c; coreMode = `${mobMode(a)}/${mobMode(b)}`; }
+      // Outside a 1-wide ghost pass (R9: a stuck pair passing through on
+      // purpose), cores must never merge.
+      if (!onewideGhost(a, b)) solid = Math.max(solid, c);
       part = Math.max(part, w.pen - SEP_GAP);
     }
   }
   if (core > CORE_TOL) { audit.coreTicks++; tally(audit, "core", coreMode); }
   if (part > PART_TOL) audit.partTicks++;
   audit.coreMax = Math.max(audit.coreMax, core);
+  audit.solidCoreMax = Math.max(audit.solidCoreMax, solid);
   audit.partMax = Math.max(audit.partMax, part);
 }
 
@@ -374,7 +397,7 @@ export function finishAudit(audit) {
     pace: { count: eps("pace", PACE_WIN).length },
     spin: { count: eps("spin", SPIN_WIN).length },
     wallTicks: sum((tr) => tr.wallTicks),
-    peer: { coreTicks: audit.coreTicks, coreMax: +audit.coreMax.toFixed(3), partTicks: audit.partTicks, partMax: +audit.partMax.toFixed(3) },
+    peer: { coreTicks: audit.coreTicks, coreMax: +audit.coreMax.toFixed(3), solidCoreMax: +audit.solidCoreMax.toFixed(3), partTicks: audit.partTicks, partMax: +audit.partMax.toFixed(3) },
     byMode: Object.fromEntries(Object.entries(audit.byMode).map(([k, m]) => [k, Object.fromEntries([...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6))])),
     cost: { usPerMobTick: +((audit.ms * 1000) / (audit.ticks * Math.max(1, audit.mobs.length))).toFixed(1), frameMaxMs: +audit.frameMax.toFixed(2) },
     modeShare,
