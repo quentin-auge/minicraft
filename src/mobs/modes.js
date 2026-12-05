@@ -12,6 +12,7 @@
 //   entry     violet: walking to a tunnel mouth it drew
 //   passage   orange: threading a 2-wide mouth
 //   step      yellow: walking a staircase (drop commit, chained)
+//   yield     1-wide yield (onewide.js R8): turned around, walking back
 //   rail      red: true 1-wide corridor servo
 //   ride      blue: wall-follow touch ride
 //   nav       green plan driving a commit (no rail)
@@ -24,7 +25,7 @@
 //   wander    no commit: decide pending, or the fallback chase
 export const MODE_KEYS = [
   "blast", "carried", "hop", "liquid", "frozen", "entry", "passage", "step",
-  "rail", "ride", "nav", "swim", "air", "turnaway", "detour", "smooth", "roam", "wander",
+  "yield", "rail", "ride", "nav", "swim", "air", "turnaway", "detour", "smooth", "roam", "wander",
 ];
 
 export function mobMode(mob) {
@@ -36,6 +37,7 @@ export function mobMode(mob) {
   if (mob.roam?.entry === true) return "entry";
   if (mob.inPassage) return "passage";
   if (mob.roam?.step === true || mob.stepping) return "step";
+  if (mob._onewide?.yieldT > 0 && mob._onewide.yieldFrom) return "yield";
   if (mob.lane && mob.followLine?.touch !== true) return "rail";
   if (mob.lane) return "ride";
   if (mob.nav) return "nav";

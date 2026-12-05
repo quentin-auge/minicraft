@@ -24,7 +24,7 @@ import {
 } from "./step.js";
 import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
-import { activeNarrowPeer } from "./narrow.js";
+import { onewidePeers } from "./onewide.js";
 import { WALL_ALLOW } from "./collide.js";
 import { maybeStepCommit, chainStepCommit, updateStepVia, isStepCommit, STEP_STALL_T, VIA_LEAVE_DROP } from "./stairs.js";
 
@@ -159,7 +159,7 @@ function latchVirtual(mob, axis, sideDir, range = FOLLOW_RANGE + 0.05) {
   // A closed 1-wide rail owns the navigation: there is no exterior wall to
   // hug inside it, and a wall-follow ride there reads blue, stealing the
   // 1-wide red for as long as it lasts.
-  if (mob._narrow) return false;
+  if (mob._onewide?.closed) return false;
   const m = measureWallTake(mob, axis, sideDir, null, range);
   if (!m) return false;
   const [lax, laz] = dirVec(axis);
@@ -475,7 +475,7 @@ function exitArmTake(mob, exitAxis, sideDir, supported, floating, sense, cellFre
 function erectExitRide(mob, exitAxis, sideDir, take, dt, kind, cellFree, supported, floating, rand, opts = {}) {
   // A closed 1-wide rail has no mouth: its ends are dead ends, not exits
   // into open ground.
-  if (mob._narrow) return false;
+  if (mob._onewide?.closed) return false;
   const gentle = kind === 2;
   const kindTake = typeof take === "string" ? take : take?.kind;
   if (kindTake === "straight") {
@@ -960,7 +960,7 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   const inGrazeBand = aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h) &&
     !aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, Math.max(0.05, mob.hw - WALL_ALLOW), mob.h);
   const shrink = (mob._passT ?? 0) > 0 || (mob._passSettle ?? 0) > 0 ||
-    activeNarrowPeer(mob) || (mob._lineOff ?? 0) !== 0 || inGrazeBand ? WALL_ALLOW : 0;
+    onewidePeers(mob).length || (mob._lineOff ?? 0) !== 0 || inGrazeBand ? WALL_ALLOW : 0;
   const makeCommit = () => {
     // The step commit drives with the soft nose: a staircase is walked
     // around a newel post, and a snout that grazes it must not stall the

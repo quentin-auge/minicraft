@@ -34,6 +34,8 @@ const MODE_MATS = {
   entry: tunnelPurpleMat,
   passage: passageOrangeMat,
   rail: laneRedMat,
+  // A 1-wide yield (onewide.js R8) is the corridor servo walking back.
+  yield: laneRedMat,
   step: stepYellowMat,
   ride: wallBlueMat,
 };
