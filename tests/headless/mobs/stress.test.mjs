@@ -3,8 +3,10 @@
 // the adversarial scenes, short runs. Guards the engine-wide guarantees:
 // no mob stays blocked (stuck episodes stay short), nobody paces or spins
 // in place, no snap (teleport-like stride), no body cut into rock, and no
-// two cores merge. The full catalogue and the stutter metrics live in the
-// audit CLI (audit/run.mjs); this suite stays fast on purpose.
+// two cores merge; on the lidded water column, nobody perches on the
+// pillar top, hangs on the rim, or climbs into another floater. The full
+// catalogue and the stutter metrics live in the audit CLI (audit/run.mjs);
+// this suite stays fast on purpose.
 import assert from "node:assert/strict";
 import { SCENES } from "./audit/scenes.mjs";
 import { runScene } from "./audit/harness.mjs";
@@ -15,6 +17,7 @@ const RUNS = [
   { name: "rugged", seconds: 15, maxStuck: 4 },
   { name: "nav-rugged", seconds: 15, maxStuck: 4 },
   { name: "1wide-into-water", seconds: 15, maxStuck: 4 },
+  { name: "lidded-column", seconds: 15, maxStuck: 4 },
 ];
 const CORE_MAX = 0.45; // real core-core overlap: crossing pairs overlap, bodies never merge
 
@@ -28,6 +31,11 @@ for (const run of RUNS) {
   assert.equal(r.perMobMin.snaps, 0, `${tag}: no snap`);
   assert.equal(r.wallTicks, 0, `${tag}: no body in rock`);
   assert.ok(r.peer.coreMax < CORE_MAX, `${tag}: cores never merge (max ${r.peer.coreMax})`);
+  if (r.extra) {
+    assert.equal(r.extra.perchS, 0, `${tag}: nobody stranded on the pillar top`);
+    assert.ok(r.extra.rimHangS < 1, `${tag}: nobody hangs on the column rim (${r.extra.rimHangS} mob-s)`);
+    assert.ok(r.extra.intersectS < 1, `${tag}: floaters never climb into each other (${r.extra.intersectS} mob-s, max ${r.extra.intersectMax})`);
+  }
   console.log(`PASS ${tag} (hiccups ${r.perMobMin.hiccups}/min, max stall ${r.stuck.maxS}s, ${r.cost.usPerMobTick}us/mob)`);
 }
 console.log("stress.test.mjs: ALL PASS");

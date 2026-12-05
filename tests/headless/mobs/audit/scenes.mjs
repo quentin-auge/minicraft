@@ -4,7 +4,9 @@
 // feet y = 1 unless stated).
 import { STONE, GRASS, WATER, LOG, AIR, FLOWER } from "../../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock } from "../../../../src/core/store.js";
-import { aabbIntersectsSolid, hasSupport, groundBelow } from "../../../../src/mobs/step.js";
+import { aabbIntersectsSolid, hasSupport, groundBelow, NO_EXPIRY } from "../../../../src/mobs/step.js";
+import { liquidOverlapAt } from "../../../../src/mobs/liquidcolumn.js";
+import { worstPairPenAt, SEP_GAP } from "../../../../src/mobs/collide.js";
 import { assignNav, clearNav } from "../../../../src/mobs/nav.js";
 import { createTarget } from "../../../../src/mobs/targets.js";
 import { makeFarmMob, mulberry32 } from "./harness.mjs";
@@ -74,6 +76,78 @@ function corridorX(x0, x1, cz, fy) {
     for (const z of [cz - 1, cz + 1]) fill(x, fy, z, x, fy + 2, z, STONE);
     fill(x, fy + 1, cz, x, fy + 3, cz, AIR);
   }
+}
+
+// Tall water column crossed back and forth by a herd: 2x2 water, 10 high
+// (surface top 11), an optional 1x1 pillar against one face (top level with
+// the water unless stated) and an optional 2x2 lid. Every mob is pinned to
+// a goal across the column and turns around on arrival, so the column is
+// always loaded. Extras: crossings, pillar-top perch ticks, and rim hangs
+// (a body overlapping the column above the ground with the regime off).
+function liddedColumn({ lid = null, pillar = null, pillarTop = 10, n = 16 }) {
+  return (seed) => {
+    fresh();
+    field(-14, -14, 14, 14, 0, false);
+    fill(0, 1, 0, 1, 10, 1, WATER);
+    if (pillar) fill(pillar[0], 1, pillar[1], pillar[0], pillarTop, pillar[1], STONE);
+    if (lid != null) fill(0, lid, 0, 1, lid, 1, STONE);
+    const rnd = mulberry32(seed * 31 + 7);
+    const mobs = [], goals = [];
+    const goalFor = (east) => ({ x: east ? 8.5 : -7.5, z: -1 + rnd() * 4 });
+    for (let k = 0; k < n; k++) {
+      const west = k % 2 === 0;
+      const z = -2 + rnd() * 6, x = west ? -3 - rnd() * 7 : 5 + rnd() * 7;
+      mobs.push(makeFarmMob(k % 3 === 0 ? "cow" : "pig", x, 1, z, west ? Math.PI / 2 : -Math.PI / 2, seed * 100 + k));
+      goals.push(goalFor(west));
+    }
+    let crossings = 0, perchTicks = 0, rimHangTicks = 0, intersectTicks = 0, intersectMax = 0;
+    // 3D intersection between floating bodies: vertical spans overlap and
+    // the real XZ overlap (comfort gap removed) passes 0.1 — bodies stacked
+    // with water between them never count.
+    const wetBody = (m) => m.alive && liquidOverlapAt(m.pos.x, m.pos.y, m.pos.z, m.hw, m.h);
+    const onPillar = (m) => pillar && m.pos.y >= pillarTop + 1 - 0.05
+      && Math.abs(m.pos.x - (pillar[0] + 0.5)) < 0.5 + m.hw && Math.abs(m.pos.z - (pillar[1] + 0.5)) < 0.5 + m.hw
+      && !liquidOverlapAt(m.pos.x, m.pos.y, m.pos.z, m.hw, m.h);
+    return {
+      mobs,
+      beforeTick() {
+        mobs.forEach((m, i) => {
+          const g = goals[i];
+          if (m.target === g || m._detour) return;
+          m.target = g; m.wanderT = NO_EXPIRY;
+          const h = Math.atan2(g.x - m.pos.x, g.z - m.pos.z);
+          m.roam = { mode: "commit", heading: h, target: g, tgt: g, t: 0, span: 99, runT: 0 };
+        });
+      },
+      afterTick() {
+        mobs.forEach((m, i) => {
+          const g = goals[i];
+          if (!m.liquid && m.pos.y < 1.2 && Math.hypot(m.pos.x - g.x, m.pos.z - g.z) < 1.2) {
+            crossings++;
+            goals[i] = goalFor(g.x < 0);
+          }
+          if (onPillar(m)) perchTicks++;
+          if (!m.liquid && !m.hop && m.pos.y > 2 && (m.vel?.y ?? 0) > -1
+            && liquidOverlapAt(m.pos.x, m.pos.y, m.pos.z, m.hw, m.h)
+            && !liquidOverlapAt(m.pos.x, m.pos.y, m.pos.z, 0.05, m.h)) rimHangTicks++;
+        });
+        const wet = mobs.filter(wetBody);
+        for (let i = 0; i < wet.length; i++) {
+          const a = wet[i];
+          for (let j = i + 1; j < wet.length; j++) {
+            const b = wet[j];
+            if (a.pos.y + a.h <= b.pos.y || b.pos.y + b.h <= a.pos.y) continue;
+            const w = worstPairPenAt(a.pos.x, a.pos.z, Math.sin(a.yaw), Math.cos(a.yaw), a.hw, a.nose, a.tail, b, i, j);
+            const pen = w ? w.pen - SEP_GAP : 0;
+            if (pen > intersectMax) intersectMax = pen;
+            if (pen > 0.1) intersectTicks += 2; // both bodies
+          }
+        }
+      },
+      report: () => ({ crossings, perchS: +(perchTicks / 60).toFixed(1), rimHangS: +(rimHangTicks / 60).toFixed(1),
+        intersectS: +(intersectTicks / 60).toFixed(1), intersectMax: +intersectMax.toFixed(2) }),
+    };
+  };
 }
 
 export const SCENES = [
@@ -282,6 +356,26 @@ export const SCENES = [
         },
       };
     },
+  },
+  {
+    name: "lidded-column",
+    note: "2x2 water column 10 high, flush 2x2 lid, 1x1 pillar on the east face, 16 mobs crossing",
+    build: liddedColumn({ lid: 11, pillar: [2, 0] }),
+  },
+  {
+    name: "lidded-column-gap",
+    note: "same column, lid one block above the water, pillar up to the lid",
+    build: liddedColumn({ lid: 12, pillar: [2, 0], pillarTop: 11 }),
+  },
+  {
+    name: "lidded-column-south",
+    note: "same column, flush lid, pillar on the south face",
+    build: liddedColumn({ lid: 11, pillar: [0, -1] }),
+  },
+  {
+    name: "column-pillar",
+    note: "same column, no lid, pillar top level with the water (a perch)",
+    build: liddedColumn({ pillar: [2, 0] }),
   },
 ];
 

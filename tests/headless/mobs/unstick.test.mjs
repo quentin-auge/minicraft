@@ -8,6 +8,8 @@
 //    running maneuver defers the trip.
 //  - escape-graze: a body parked in the wall graze band still finds an
 //    escape (the probe shares the drive's graze rights).
+//  - bank-veto: a dry mob holding "don't dive" with its centre over the
+//    water column can step back off it (it used to freeze there).
 //  - trough-hop: a swimmer boxed in a 1-deep trough with a held "ignore
 //    the shore" veto leaves by a shore hop.
 //  - gridlock: three bodies facing into a 1-wide dead end all get out.
@@ -20,11 +22,11 @@ import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { clearEntryClaims } from "../../../src/mobs/entry.js";
 import { tickFarmMob } from "../../../src/mobs/mover.js";
 import {
-  progressTick, holdProgress, escapeHeading, unstick, UNSTICK_T, UNSTICK_R, ESCAPE_MIN, PACE_T,
+  progressTick, holdProgress, escapeHeading, unstick, UNSTICK_T, UNSTICK_R, ESCAPE_MIN, PACE_T, DEFER_MAX,
 } from "../../../src/mobs/unstick.js";
 import { assignNav, navUnstick, NAV_UNSTICK_MAX } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
-import { aabbIntersectsSolid } from "../../../src/mobs/step.js";
+import { aabbIntersectsSolid, makeStepOk } from "../../../src/mobs/step.js";
 import { ARRIVE_D } from "../../../src/mobs/roam.js";
 import { makeFarmMob, farmTick, pickTarget } from "./audit/harness.mjs";
 import { SCENES } from "./audit/scenes.mjs";
@@ -87,6 +89,17 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   for (let t = 0; t < 120; t++) assert.equal(progressTick(busy, DT), null, "ledger: a running maneuver defers");
   busy._turnAway = 0;
   assert.equal(progressTick(busy, DT), "stuck", "ledger: trips the tick the maneuver ends");
+  // A maneuver flag that never ends (stale detour, endless turn-away) holds
+  // the trip off DEFER_MAX at most.
+  const stale = { pos: { x: 0, y: 1, z: 0 }, _turnAway: 1e9 };
+  let st = null, sAt = -1;
+  for (let t = 0; t < 600 && !st; t++) { st = progressTick(stale, DT); if (st) sAt = t; }
+  assert.equal(st, "stuck", "ledger: a never-ending maneuver still trips");
+  assert.ok(Math.abs((sAt + 1) * DT - DEFER_MAX) < 2 * DT, `ledger: trips at DEFER_MAX (t=${((sAt + 1) * DT).toFixed(2)})`);
+  const staleDetour = { pos: { x: 0, y: 1, z: 0 }, _detour: true, roam: { mode: "commit", entry: true } };
+  let sd = null, sdAt = -1;
+  for (let t = 0; t < 600 && !sd; t++) { sd = progressTick(staleDetour, DT); if (sd) sdAt = t; }
+  assert.ok(Math.abs((sdAt + 1) * DT - UNSTICK_T) < 2 * DT, "ledger: a stale detour flag under an entry commit never defers");
   // Circling in place (a wall ride looping a tiny trough): radius 0.4 m,
   // one lap per second — leaves the small disc, never the pacing disc.
   const orbiter = { pos: { x: 0.4, y: 1, z: 0 }, yaw: 0 };
@@ -122,6 +135,23 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   assert.ok(esc != null, "escape-graze: an escape exists from the graze band");
   assert.ok(Math.abs(Math.cos(esc.heading)) < 0.3, `escape-graze: runs along the corridor (h=${esc.heading.toFixed(2)})`);
   console.log("PASS escape-graze");
+}
+
+// --- bank-veto ------------------------------------------------------------
+// A dry mob holding "don't dive" whose centre hangs over the water column
+// (a bank slide left it there, footprint still on the bank) may step back
+// off; the nose still refuses heading further in.
+{
+  world();
+  fill(0, 0, 0, 12, 0, 12, STONE);
+  for (let x = 0; x <= 12; x++) for (let z = 0; z <= 12; z++) setBlock(x, 1, z, x >= 4 && x <= 8 && z >= 4 && z <= 8 ? WATER : STONE);
+  const mob = makeFarmMob("pig", 4.1, 2, 6.5, -Math.PI / 2, 12);
+  mob._transNoDiveT = 2;
+  const back = makeStepOk(mob, true, false, mob.nose.along, -Math.PI / 2);
+  assert.ok(back(4.07, 6.5), "bank-veto: stepping back off the water column walks");
+  const deeper = makeStepOk(mob, true, false, mob.nose.along, Math.PI / 2);
+  assert.ok(!deeper(4.13, 6.5), "bank-veto: heading further in stays refused");
+  console.log("PASS bank-veto");
 }
 
 // --- trough-hop ---------------------------------------------------------

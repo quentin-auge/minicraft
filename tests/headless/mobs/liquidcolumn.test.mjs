@@ -11,12 +11,12 @@ import { LIVESTOCK_SPECS, specCircles, floatTargetY } from "../../../src/mobs/li
 import { FARM_WALK, tickFarmMob, aabbIntersectsSolid, separateFarmMobs, worstPairPen } from "../../../src/mobs/mover.js";
 import { planGroup } from "../../../src/mobs/forecast.js";
 import { buildMobGrid } from "../../../src/mobs/grid.js";
-import { SEP_GAP } from "../../../src/mobs/collide.js";
-import { liquidSurface, NO_EXPIRY } from "../../../src/mobs/step.js";
+import { SEP_GAP, worstPairPenAt } from "../../../src/mobs/collide.js";
+import { liquidSurface, NO_EXPIRY, shoreExitTarget, landingHasWayOn } from "../../../src/mobs/step.js";
 import {
   liquidEntryProbe, bodyClearOfLiquid, liquidExitClear, liquidSolidAhead, liquidRideTargetY,
   liquidPeerCapY, liquidShaftLoad, liquidShaftCapacity, liquidSpanAt, liquidWetCommit,
-  LIQUID_PEER_GAP,
+  LIQUID_PEER_GAP, planLiquidExit, liquidRayVerdict, liquidLidded, liquidCapsAnyone,
 } from "../../../src/mobs/liquidcolumn.js";
 import { clearEntryClaims } from "../../../src/mobs/entry.js";
 
@@ -1573,5 +1573,262 @@ console.log("PASS liquid-cap-gap");
   assert.ok(minXZ > 0.5, `cruise-gap: same-bearing floaters keep their distance (minXZ=${minXZ.toFixed(3)})`);
 }
 console.log("PASS liquid-cruise-gap");
+
+
+// --- lidded 2x2 column with a pillar: crowds slide out ----------------------
+// 2x2 water column 10 high (x 5..6, z 5..6, surface top 11), a flush 2x2
+// lid at y = 11, and a 1x1 pillar against the east face (x 7, z 5) whose
+// top stands level with the water. Bodies at the top all ride the same
+// drift height under the lid, the east face is half shut: the exit is
+// planned (never dithered against the pillar), confined level floaters
+// slide past each other (only cores block), a body straddling the rim
+// stays in the regime, and the pillar top is never a hop target.
+function buildLiddedColumn() {
+  resetWorld("over");
+  setDimension("over");
+  clearEntryClaims();
+  groundSlab(-4, 16, -4, 16);
+  for (let y = 1; y <= 10; y++) for (let x = 5; x <= 6; x++) for (let z = 5; z <= 6; z++) setBlock(x, y, z, WATER);
+  for (let y = 1; y <= 10; y++) setBlock(7, y, 5, STONE);
+  for (let x = 5; x <= 6; x++) for (let z = 5; z <= 6; z++) setBlock(x, 11, z, STONE);
+}
+const PIG_DRIFT = 11 - PIG_H - 0.02;
+
+// Units: the rim straddler commits (footprint lid read), metering only
+// refuses newcomers at the bottom, the pillar top is a perch, the plan
+// rounds the pillar instead of pressing it.
+{
+  buildLiddedColumn();
+  // Core out over the east rim at z > 6 (beside the pillar), flank under
+  // the lid: the core reads free headroom, the footprint does not.
+  const straddle = makeMob("pig", 7.12, PIG_DRIFT, 6.6, Math.PI / 2);
+  assert.equal(liquidWetCommit(straddle, true), true, "lidded: a rim straddler pinned by its flank commits");
+  assert.equal(liquidLidded(straddle), true, "lidded: the straddler reads confined");
+  // A side wall grazed in a 1-wide water channel is not a lid.
+  resetWorld("over"); setDimension("over"); clearEntryClaims();
+  groundSlab(0, 12, 0, 12);
+  for (let x = 2; x <= 9; x++) { setBlock(x, 1, 6, WATER); for (const z of [5, 7]) for (let y = 1; y <= 3; y++) setBlock(x, y, z, STONE); }
+  const grazer = makeMob("pig", 5.5, floatTargetY(2, PIG_H), 6.0 + PIG_H * 0 + 0.705, Math.PI / 2);
+  assert.equal(liquidWetCommit(grazer, true), false, "lidded: a channel wall graze never commits");
+  buildLiddedColumn();
+  // Full shaft: a body up in the column re-arms, a bottom newcomer waits.
+  const span = liquidSpanAt(5.5, 5.5, 1, PIG_H);
+  const cap = liquidShaftCapacity({ hw: 0.32, h: PIG_H }, span);
+  const load = [];
+  for (let k = 0; k < cap; k++) {
+    const o = makeMob("pig", 5.5, 1 + k * (PIG_H + 0.1), 5.5, 0);
+    o.liquid = { phase: "float", t: 0 };
+    load.push(o);
+  }
+  const high = makeMob("pig", 5.6, 7.5, 5.6, 0);
+  assert.ok(liquidEntryProbe(high, true, [...load, high])?.wet === true, "lidded: a high body in a full shaft re-arms");
+  const low = makeMob("pig", 5.6, 1.0, 5.6, 0);
+  assert.equal(liquidEntryProbe(low, true, [...load, low]), null, "lidded: a bottom newcomer still waits for a rung");
+  // The pillar top (7, 11, 5) stands level with the water: a perch, no hop.
+  const swimmer = makeMob("pig", 6.6, PIG_DRIFT, 5.5, Math.PI / 2);
+  assert.equal(landingHasWayOn(swimmer, 7.5, 11.01, 5.5), false, "lidded: the 1x1 pillar top has no dry way on");
+  assert.equal(shoreExitTarget(swimmer, 1, 0), null, "lidded: no hop onto the pillar top");
+  // Goal east from beside the pillar: the goal side is shut, the plan
+  // takes a real exit off the pillar's line.
+  const top = makeMob("pig", 6.0, PIG_DRIFT, 5.5, Math.PI / 2);
+  assert.equal(liquidRayVerdict(top, Math.PI / 2).kind, "blocked", "lidded: the pillar shuts the goal side");
+  const plan = planLiquidExit(top, Math.PI / 2);
+  assert.ok(plan != null && liquidRayVerdict(top, plan.yaw).kind === "exit", "lidded: a planned exit exists");
+  assert.ok(Math.abs(plan.yaw - Math.PI / 2) > 0.1, `lidded: the plan leaves the pillar's line (yaw=${plan.yaw.toFixed(2)})`);
+}
+console.log("PASS liquid-lidded-units");
+
+// Rise gate: a floating body never rises into a peer. Beside a higher
+// floater whose snout overlaps it, the body holds its level (never pushed
+// down); a level tie caps exactly one of the pair; a ground mate never caps
+// a climber; an overhead peer keeps the stacking cap.
+{
+  buildLiddedColumn();
+  const hi = makeMob("pig", 5.5, 6.0, 5.5, Math.PI / 2);
+  hi.liquid = { phase: "float", t: 0 }; hi._peerIdx = 0;
+  // Centres 0.9 apart along the snout: cores clear (2·hw + gap = 0.74),
+  // the snout reaches into the body.
+  const lo = makeMob("pig", 6.4, 5.6, 5.5, Math.PI / 2);
+  lo.liquid = { phase: "float", t: 0 }; lo._peerIdx = 1;
+  const w = worstPairPenAt(hi.pos.x, hi.pos.z, 1, 0, hi.hw, hi.nose, hi.tail, lo, 0, 1);
+  assert.ok(w != null && w.pen > SEP_GAP, "rise-gate: the rig really overlaps by the snout");
+  assert.equal(liquidPeerCapY(lo, [hi, lo]), lo.pos.y, "rise-gate: held at its own level beside a higher floater");
+  assert.equal(liquidPeerCapY(hi, [hi, lo]), null, "rise-gate: the higher floater rises on");
+  assert.equal(liquidCapsAnyone(hi, [hi, lo]), true, "rise-gate: the higher floater reads as a ceiling");
+  // Level tie: the lower peer index rises, the other holds.
+  lo.pos.y = hi.pos.y;
+  const capHi = liquidPeerCapY(hi, [hi, lo]), capLo = liquidPeerCapY(lo, [hi, lo]);
+  assert.ok((capHi == null) !== (capLo == null), `rise-gate: a level tie caps exactly one (${capHi}, ${capLo})`);
+  assert.equal(capLo, lo.pos.y, "rise-gate: the higher index yields on a tie");
+  // A dry ground mate overlapping the climber never caps it, nor makes it a
+  // ceiling.
+  const mate = makeMob("pig", 6.4, 1.0, 5.5, Math.PI / 2);
+  const climber = makeMob("pig", 5.5, 0.9, 5.5, Math.PI / 2);
+  climber.liquid = { phase: "enter", t: 0 };
+  assert.equal(liquidPeerCapY(climber, [mate, climber]), null, "rise-gate: a ground mate never caps a climber");
+  assert.equal(liquidCapsAnyone(climber, [mate, climber]), false, "rise-gate: a dry mate never makes a ceiling");
+  // Overhead peer: the stacking cap, exactly as before.
+  const over = makeMob("pig", 5.6, 8.0, 5.5, 0);
+  over.liquid = { phase: "float", t: 0 };
+  const under = makeMob("pig", 5.5, 6.0, 5.5, 0);
+  under.liquid = { phase: "float", t: 0 };
+  assert.ok(Math.abs(liquidPeerCapY(under, [over, under]) - (8.0 - PIG_H - LIQUID_PEER_GAP)) < 1e-9,
+    "rise-gate: an overhead peer caps just below its feet");
+}
+console.log("PASS liquid-rise-gate-units");
+
+// Rising pair: two pigs side by side at the bottom of the lidded column,
+// the first one's snout over the second. Only one climbs at a time — the
+// other holds, then follows underneath — so they never rise into each
+// other, and both still leave.
+{
+  buildLiddedColumn();
+  const a = makeMob("pig", 5.45, 1.0, 5.5, Math.PI / 2);
+  const b = makeMob("pig", 6.35, 1.0, 5.5, Math.PI / 2);
+  const list = [a, b];
+  list.forEach((m, k) => {
+    m._peerIdx = k;
+    m.liquid = { phase: "float", t: 0 };
+    pinCommit(m, k === 0 ? -Math.PI / 2 : Math.PI / 2, { x: k === 0 ? -2.5 : 13.5, z: 5.5 });
+  });
+  let isect = 0, worst = 0;
+  const out = new Map();
+  for (let t = 0; t < 900 && out.size < 2; t++) {
+    const grid = buildMobGrid(list, 3);
+    for (const m of list) {
+      tickFarmMob(m, DT, (mm) => mm.target, m.rand, list, grid);
+      assert.ok(!aabbIntersectsSolid(m.pos.x, m.pos.y, m.pos.z, m.hw, m.h), `rise-pair: body in wall @tick${t}`);
+      if (!out.has(m) && m.liquid == null && m.pos.y < 1.2) out.set(m, t);
+    }
+    separateFarmMobs(list, grid);
+    if (a.pos.y + a.h > b.pos.y && b.pos.y + b.h > a.pos.y && a.pos.y > 1.5 && b.pos.y > 1.5) {
+      const w = worstPairPenAt(a.pos.x, a.pos.z, Math.sin(a.yaw), Math.cos(a.yaw), a.hw, a.nose, a.tail, b, 0, 1);
+      const pen = w ? w.pen - SEP_GAP : 0;
+      worst = Math.max(worst, pen);
+      if (pen > 0.1) isect++;
+    }
+  }
+  assert.equal(out.size, 2, `rise-pair: both left the column (out ${out.size})`);
+  assert.ok(isect === 0, `rise-pair: never risen into each other (${isect} ticks, worst ${worst.toFixed(2)})`);
+}
+console.log("PASS liquid-rise-pair");
+
+// Lone floater beside the pillar: commits to an exit and leaves fast, with
+// no east/south dither against the pillar.
+{
+  buildLiddedColumn();
+  const mob = makeMob("pig", 6.0, PIG_DRIFT, 5.6, Math.PI / 2);
+  pinCommit(mob, Math.PI / 2, { x: 13.5, z: 5.6 });
+  mob.liquid = { phase: "float", t: 0 };
+  let flips = 0, lastYT = null, outAt = -1;
+  for (let t = 0; t < 600 && outAt < 0; t++) {
+    tickFarmMob(mob, DT, (m) => m.target, mob.rand, [mob], null);
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h), `lidded-lone: body in wall @tick${t}`);
+    if (mob.liquid && lastYT != null && Math.abs(normYawT(mob.yawTarget - lastYT)) > 0.3) flips++;
+    lastYT = mob.liquid ? mob.yawTarget : lastYT;
+    if (mob.liquid == null && mob.pos.y < 1.2) outAt = t;
+  }
+  assert.ok(outAt >= 0 && outAt < 4 * 60, `lidded-lone: out and down in time (tick ${outAt})`);
+  assert.ok(flips <= 3, `lidded-lone: no dither against the pillar (aim switches ${flips})`);
+}
+console.log("PASS liquid-lidded-lone");
+
+// Interlocked pair under the lid: a pig lying across a cow's neck, both at
+// the drift height, every move deepening SOME part pair — the squeeze
+// lets heads slide (cores still block) and both leave.
+{
+  buildLiddedColumn();
+  const pig = makeMob("pig", 5.67, PIG_DRIFT, 5.45, 2.18);
+  pinCommit(pig, 2.18, { x: 12.5, z: -2.5 });
+  pig.liquid = { phase: "float", t: 0 };
+  const cow = makeMob("cow", 6.08, 11 - specCircles(LIVESTOCK_SPECS.cow).h - 0.03, 5.64, -1.69);
+  pinCommit(cow, -1.69, { x: -2.5, z: 5.6 });
+  cow.liquid = { phase: "float", t: 0 };
+  const list = [pig, cow];
+  const out = new Map();
+  let maxCore = 0;
+  for (let t = 0; t < 600 && out.size < 2; t++) {
+    const grid = buildMobGrid(list, 3);
+    for (const m of list) {
+      tickFarmMob(m, DT, (mm) => mm.target, m.rand, list, grid);
+      assert.ok(!aabbIntersectsSolid(m.pos.x, m.pos.y, m.pos.z, m.hw, m.h), `lidded-pair: body in wall @tick${t}`);
+      if (!out.has(m) && m.liquid == null && m.pos.y < 1.2) out.set(m, t);
+    }
+    separateFarmMobs(list, grid);
+    if (Math.abs(pig.pos.y - cow.pos.y) < 1) maxCore = Math.max(maxCore, 0.74 - Math.hypot(pig.pos.x - cow.pos.x, pig.pos.z - cow.pos.z));
+  }
+  assert.equal(out.size, 2, `lidded-pair: both left the column (out ${out.size})`);
+  assert.ok(Math.max(...out.values()) < 6 * 60, `lidded-pair: in time (${[...out.values()]})`);
+  assert.ok(maxCore < 0.45, `lidded-pair: cores never merge (maxCore=${maxCore.toFixed(3)})`);
+}
+console.log("PASS liquid-lidded-pair");
+
+// Crowd: 12 mobs crossing back and forth through the lidded column for
+// 30 s. Everyone crosses, nobody stalls (3D) more than 4 s while wet or up
+// high, nobody ever stands on the pillar top, no body in rock, no snap.
+{
+  buildLiddedColumn();
+  const rnd = mulberry32(11);
+  const list = [], goals = [];
+  const goalFor = (east) => ({ x: east ? 13.5 : -2.5, z: 4 + rnd() * 4 });
+  for (let k = 0; k < 12; k++) {
+    const west = k % 2 === 0;
+    const m = makeMob(k % 3 === 0 ? "cow" : "pig", west ? 0.5 - (k >> 1) * 0.6 : 11.5 + (k >> 1) * 0.6, 1,
+      3 + ((k * 7) % 6), west ? Math.PI / 2 : -Math.PI / 2, { rand: mulberry32(100 + k) });
+    m._peerIdx = k;
+    list.push(m);
+    goals.push(goalFor(west));
+  }
+  const crossed = list.map(() => 0);
+  const anc = list.map((m) => ({ x: m.pos.x, y: m.pos.y, z: m.pos.z, t: 0 }));
+  const last = list.map((m) => ({ x: m.pos.x, z: m.pos.z }));
+  let maxStall = 0, perch = 0, maxXZ = 0, isect = 0;
+  for (let t = 0; t < 1800; t++) {
+    const grid = buildMobGrid(list, 3);
+    planGroup(list, DT, grid);
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i], g = goals[i];
+      if (m.target !== g && !m._detour) pinCommit(m, Math.atan2(g.x - m.pos.x, g.z - m.pos.z), g);
+      tickFarmMob(m, DT, (mm) => mm.target, m.rand, list, grid);
+    }
+    separateFarmMobs(list, grid);
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i], g = goals[i];
+      assert.ok(!aabbIntersectsSolid(m.pos.x, m.pos.y, m.pos.z, m.hw, m.h), `lidded-crowd: body in wall @tick${t}`);
+      if (!m.hop && m.vel.y > -1) maxXZ = Math.max(maxXZ, Math.hypot(m.pos.x - last[i].x, m.pos.z - last[i].z));
+      last[i] = { x: m.pos.x, z: m.pos.z };
+      if (m.pos.y > 10.9 && Math.abs(m.pos.x - 7.5) < 0.5 + m.hw && Math.abs(m.pos.z - 5.5) < 0.5 + m.hw) perch++;
+      if (!m.liquid && m.pos.y < 1.2 && Math.hypot(m.pos.x - g.x, m.pos.z - g.z) < 1.2) {
+        crossed[i]++;
+        goals[i] = goalFor(g.x < 5);
+      }
+      const a = anc[i];
+      if (Math.hypot(m.pos.x - a.x, m.pos.y - a.y, m.pos.z - a.z) > 0.35) anc[i] = { x: m.pos.x, y: m.pos.y, z: m.pos.z, t };
+      else if (m.pos.y > 1.5) maxStall = Math.max(maxStall, (t - a.t) * DT);
+    }
+    // 3D intersection between floating bodies (spans overlapping, real XZ
+    // overlap past 0.1): the rise gate keeps bodies from climbing into one
+    // another.
+    for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+      const a = list[i], b = list[j];
+      if (!a._wasFloating || !b._wasFloating) continue;
+      if (a.pos.y + a.h <= b.pos.y || b.pos.y + b.h <= a.pos.y) continue;
+      const w = worstPairPenAt(a.pos.x, a.pos.z, Math.sin(a.yaw), Math.cos(a.yaw), a.hw, a.nose, a.tail, b, i, j);
+      if (w && w.pen - SEP_GAP > 0.1) isect++;
+    }
+  }
+  console.log(`lidded-crowd: crossings=${crossed.reduce((a, b) => a + b, 0)} min=${Math.min(...crossed)} maxStall=${maxStall.toFixed(2)} maxXZ=${maxXZ.toFixed(3)} isectTicks=${isect}`);
+  assert.ok(Math.min(...crossed) >= 1, `lidded-crowd: every mob crossed (${crossed})`);
+  assert.ok(maxStall < 4, `lidded-crowd: nobody stalls in the column (max ${maxStall.toFixed(2)} s)`);
+  assert.equal(perch, 0, "lidded-crowd: nobody on the pillar top");
+  assert.ok(maxXZ <= 0.12, `lidded-crowd: no snap (maxXZ=${maxXZ.toFixed(3)})`);
+}
+console.log("PASS liquid-lidded-crowd");
+
+function normYawT(y) {
+  while (y > Math.PI) y -= Math.PI * 2;
+  while (y < -Math.PI) y += Math.PI * 2;
+  return y;
+}
 
 console.log("liquidcolumn.test.mjs: ALL PASS");

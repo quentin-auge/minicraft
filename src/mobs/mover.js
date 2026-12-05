@@ -49,6 +49,7 @@ import {
   liquidPeerCapY, liquidDriftLevelAt, liquidShouldRelease, liquidCapsAnyone,
   bodyClearOfLiquid, liquidExitClear,
   liquidOverlapAt, LIQUID_REARM_T, LIQUID_YIELD_T,
+  liquidHigh, liquidRayVerdict, planLiquidExit, EXIT_AVOID_T, EXIT_AVOID_HALF, liquidLidded,
   LIQUID_TIMEOUT,
 } from "./liquidcolumn.js";
 // Re-exports: the headless rigs read shared physics through this module.
@@ -384,6 +385,51 @@ export function peerPenAt(mob, x, z, sx, sz, y, peers, grid = null, extra = 0, e
     if (w != null && w.pen > worst) worst = w.pen;
   }
   return worst;
+}
+
+// Core-aware twin of peerPenAt for floaters confined from above (a lid or
+// a peer cap): the deepest core-core penetration and the deepest of any
+// part pair over the same peers. Pinned bodies cannot rise out of a
+// contact, so heads and tails may slide past each other (the squeeze,
+// bounded by PASS_BUDGET like a 1-wide crossing) while cores still block —
+// under the max-of-pairs reading a snout lying across a peer's neck
+// deepens SOME pair whichever way it moves, and the pair froze.
+const _sqParts = new Float64Array(9);
+const _capOut = { over: false };
+
+// A peer cap is a wait only while it binds: the ride held at (or within
+// the rise-first margin of) the body's level. A peer floating meters above
+// a body still busy at the bottom bounds nothing yet — reading it as a
+// queue froze that body's stall clocks while it was wedged.
+const CAP_BIND_MARGIN = 0.3;
+function liquidCapBinds(mob) {
+  return mob._liquidCapY != null && mob._liquidCapY <= mob.pos.y + CAP_BIND_MARGIN;
+}
+export function peerSqueezeAt(mob, x, z, sx, sz, y, peers, grid = null, exempt = null) {
+  const list = grid ? queryMobGrid(grid, x, z, 3.5, _penNear) : peers;
+  let core = 0, any = 0;
+  for (const o of list) {
+    if (o === mob || !o.alive) continue;
+    if (Math.abs(o.pos.y - y) > SEP_Y) continue;
+    if (exempt != null && exempt(o)) continue;
+    const ox = o.pos.x - x, oz = o.pos.z - z;
+    if (ox * ox + oz * oz > 3 * 3) continue;
+    _sqParts.fill(0);
+    const w = worstPairPenAt(x, z, sx, sz, mob.hw, mob.nose, mob.tail, o, 0, 0, _sqParts);
+    if (w == null) continue;
+    if (_sqParts[0] > core) core = _sqParts[0];
+    if (w.pen > any) any = w.pen;
+  }
+  return { core, any };
+}
+
+// Squeeze verdict: a move (or turn) passes while it keeps cores within the
+// crossing budget and parts within the passing budget — or improves on the
+// current pose for whichever it exceeds.
+function squeezeOk(cur, next) {
+  if (next.core > CROSS_BUDGET && next.core > cur.core + 1e-9) return false;
+  if (next.any > PASS_BUDGET && next.any > cur.any + 1e-9) return false;
+  return true;
 }
 
 // Would mob m occupying (x, z) overlap any peer's body circles past the
@@ -1844,6 +1890,84 @@ function liquidEscape(mob, release) {
   }
 }
 
+// Stall escalation. Low bodies and entries keep the bail glide above (the
+// legacy pocket escape). High in a column a float body never backs out
+// blind nor drops the regime — the bail point is usually the opposite rim,
+// where the body would hang with nothing to carry it out. It re-plans its
+// exit with the failed heading shut instead, a targetless ceiling leaves by
+// the nearest exit, and the third failure in a row walks through level
+// peers (ghost), like the unstick ladder.
+const LIQUID_GHOST_FAILS = 3;
+const LIQUID_GHOST_T = 2.0;
+// Regime stillness (s): a float body with an exit in reach that has not
+// moved for this long counts one failure — the outer stillness clock stays
+// frozen for peer-blocked bodies (no solid ahead), and the 2 s progress
+// window alone would put the ghost ~6 s out.
+const LIQUID_STILL_T = 1.0;
+const LIQUID_STILL_R = 0.25;
+function liquidStall(mob, release) {
+  const liq = mob.liquid;
+  if (liq == null) return;
+  if (liq.phase === "float" && liquidHigh(mob)) {
+    const yaw = liq.plan?.yaw ?? liq.exitYaw ?? mob.yaw;
+    (liq.avoid ??= []).push({ yaw, until: liq.t + EXIT_AVOID_T });
+    liq.plan = null;
+    liq.fails = (liq.fails ?? 0) + 1;
+    if (liq.fails >= LIQUID_GHOST_FAILS) liq.ghostT = LIQUID_GHOST_T;
+    if (release && mob.target == null) {
+      liq.yield = true;
+      liq.exitYaw ??= mob.yaw;
+    }
+    mob.stuckT = 0;
+    return;
+  }
+  liquidEscape(mob, release);
+}
+
+// Committed exit heading for a float body (liquidcolumn.js planner): the
+// goal bearing itself while no wall or lid shuts it (legacy steering, the
+// solid-ahead deflection included), else a planned exit kept while its own
+// march still leads out — re-validated every EXIT_CHECK_T, re-planned when
+// it shuts, when a stall shuts it, or when the goal swings away. Null when
+// no exit exists in reach (the legacy deflection keeps the bearing).
+const EXIT_CHECK_T = 0.2;
+const EXIT_REPLAN_GOAL = Math.PI / 4;
+function liquidExitHeading(mob, goalYaw, angleW) {
+  const liq = mob.liquid;
+  const now = liq.t;
+  liq.avoid = (liq.avoid ?? []).filter((a) => a.until > now);
+  const avoided = (yaw) => liq.avoid.some((a) => Math.abs(normYaw(yaw - a.yaw)) <= EXIT_AVOID_HALF);
+  if (!liq.yield && !avoided(goalYaw) && liquidRayVerdict(mob, goalYaw).kind !== "blocked") {
+    liq.plan = null;
+    liq.exitOpen = true;
+    return null;
+  }
+  let plan = liq.plan;
+  if (plan && Math.abs(normYaw(goalYaw - plan.goal)) > EXIT_REPLAN_GOAL) plan = null;
+  if (plan && now - (plan.checkT ?? -1) >= EXIT_CHECK_T) {
+    plan.checkT = now;
+    const ok = plan.shore ? shoreHopDist(mob, plan.yaw) != null
+      : liquidRayVerdict(mob, plan.yaw).kind !== "blocked";
+    if (!ok) plan = null;
+  }
+  if (!plan && now >= (liq.noPlanUntil ?? -1)) {
+    plan = planLiquidExit(mob, goalYaw, {
+      avoid: liq.avoid, now, angleW, shore: (yaw) => shoreHopDist(mob, yaw),
+    });
+    if (plan) plan.checkT = now;
+    else liq.noPlanUntil = now + 0.5;
+  }
+  liq.plan = plan;
+  liq.exitOpen = plan != null;
+  return plan;
+}
+
+// Hop distance toward yaw when a validated shore stands there, else null.
+function shoreHopDist(mob, yaw) {
+  const hop = shoreExitTarget(mob, Math.sin(yaw), Math.cos(yaw));
+  return hop ? Math.hypot(hop.toX - mob.pos.x, hop.toZ - mob.pos.z) : null;
+}
+
 // One stride-capped step toward a bail point: "arrived", "moved", or
 // "blocked". Shared by pocket back-outs and release escapes.
 function liquidGlideStep(mob, tx, tz, stepOk, stride) {
@@ -1862,7 +1986,11 @@ function liquidGlideStep(mob, tx, tz, stepOk, stride) {
 function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   const liq = mob.liquid;
   liq.t = (liq.t ?? 0) + dt;
-  if (liq.t > LIQUID_TIMEOUT) { clearLiquid(mob); return; }
+  liq.ghostT = Math.max(0, (liq.ghostT ?? 0) - dt);
+  // Stale commit backstop: an entry that never floats, or a low float.
+  // High float bodies are the stall ladder's (liquidStall) — dropping the
+  // regime up there leaves the body hovering mid-shaft or on a rim.
+  if (liq.t > LIQUID_TIMEOUT && !(liq.phase === "float" && liquidHigh(mob))) { clearLiquid(mob); return; }
   // Embedded body (spawn overlap, corner crush against a jamb): no stepper
   // can walk out of rock with exact probes — every reachable destination
   // still overlaps the wall. Depenetrate first, facing-first out to a full
@@ -1880,9 +2008,16 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // plus the separating walk-out below.
   const makeLiquidStep = () => {
     const base = makeStepOk(mob, true, true, mob.nose.along, mob.yaw);
-    if (!peers || mob.lane) return base;
+    // Ghost (third failed exit in a row): walls only, level peers yield.
+    if (!peers || mob.lane || liq.ghostT > 0) return base;
     const disjoint = (o) => o.pos.y >= mob.pos.y + mob.h - 0.05
       || (o.pos.y + (o.h ?? mob.h)) <= mob.pos.y + 0.05;
+    if (mob._liquidConfined) {
+      const sx = Math.sin(mob.yaw), sz = Math.cos(mob.yaw);
+      const cur = peerSqueezeAt(mob, mob.pos.x, mob.pos.z, sx, sz, mob.pos.y, peers, grid, disjoint);
+      return (nx, nz) => base(nx, nz)
+        && squeezeOk(cur, peerSqueezeAt(mob, nx, nz, sx, sz, mob.pos.y, peers, grid, disjoint));
+    }
     return (nx, nz) => {
       if (!base(nx, nz)) return false;
       const sx = Math.sin(mob.yaw), sz = Math.cos(mob.yaw);
@@ -1895,14 +2030,14 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // no peer-cap wait (the outer stillness clock freezes on holds, rises,
   // and queued waits, so this only ever reads a genuine stall). Never
   // grind: back out through the shared glide, keeping the regime.
-  if ((mob.stuckT ?? 0) > 1.0) liquidEscape(mob, false);
+  if ((mob.stuckT ?? 0) > 1.0) liquidStall(mob, false);
   // Single progress ledger: one anchor, role-dependent window. A capped
   // wait (the peer cap holds the ride) and goalless bobbing (no ceiling, no
   // target) are legit holds — the ledger resets. A driven stall releases;
   // an uncapped ceiling that caps someone yields so the chain below drains
   // instead of capping everyone until the timeout. LIQUID_TIMEOUT stays
   // the ultimate backstop.
-  const capped = mob._liquidCapY != null;
+  const capped = liquidCapBinds(mob);
   const ceiling = !capped && liquidCapsAnyone(mob, peers);
   if (capped || (mob.target == null && !ceiling)) {
     liq.prog = null;
@@ -1917,7 +2052,8 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
       const moved = Math.hypot(mob.pos.x - liq.prog.x,
         mob.pos.y - liq.prog.y, mob.pos.z - liq.prog.z);
       liq.prog = null;
-      if (moved < bar) liquidEscape(mob, true);
+      if (moved < bar) liquidStall(mob, true);
+      else liq.fails = 0;
     }
   }
   // Sustained glide (see liquidEscape): arrival releases or holds per the
@@ -1988,6 +2124,15 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
     liq.exitYaw = Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z);
   }
   if (liq.exitYaw == null) return;
+  // Confined bodies turn under the squeeze too (a rotation never moves
+  // the core, so only the parts read): the snout swings toward the exit
+  // over a pinned neighbour instead of freezing mid-turn.
+  const turnGateLiq = liq.ghostT > 0 ? null
+    : mob._liquidConfined && peers ? (() => {
+      const lvl = (o) => o.pos.y >= mob.pos.y + mob.h - 0.05 || (o.pos.y + (o.h ?? mob.h)) <= mob.pos.y + 0.05;
+      const cur = peerSqueezeAt(mob, mob.pos.x, mob.pos.z, Math.sin(mob.yaw), Math.cos(mob.yaw), mob.pos.y, peers, grid, lvl);
+      return (yaw) => squeezeOk(cur, peerSqueezeAt(mob, mob.pos.x, mob.pos.z, Math.sin(yaw), Math.cos(yaw), mob.pos.y, peers, grid, lvl));
+    })() : turnGate;
   // Fully dry bodies hold still: a pop apex or an exit fall is vertical
   // business — driving mid-air would carry the mob beside the column so it
   // can never fall back in. The release below owns fully-dry bodies (on
@@ -2013,22 +2158,36 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // ride and the drift level at the current cell: at a lidded edge the
   // forward surface reads unlidded while the body is capped by the lintel,
   // and waiting on the forward level would hover forever.
-  const hereRide = floating ? liquidDriftLevelAt(mob, mob.pos.x, mob.pos.z, mob.pos.y) : null;
-  const rideNow = liquidRideTargetY(mob, yawGoal, mob._liquidCapY);
+  // Only a body whose core still stands in the liquid rises first: a
+  // straddle (core already out over the rim, flank still under a lid) is
+  // leaving — its own cell is air, so "centre and rise" would steer it at
+  // the open side's wall instead of letting the exit carry it out.
+  // A body already pressed under solid (the lid within a hair above the
+  // whole footprint) cannot rise any further either: the centre-read ride
+  // levels miss a lid that only covers the flank, and waiting for that
+  // rise would steer it at the centre of an air cell forever.
+  const coreWet = liquidOverlapAt(mob.pos.x, mob.pos.y, mob.pos.z, 0.05, mob.h)
+    && !aabbIntersectsSolid(mob.pos.x, mob.pos.y + 0.1, mob.pos.z, mob.hw, mob.h);
+  const hereRide = floating && coreWet ? liquidDriftLevelAt(mob, mob.pos.x, mob.pos.z, mob.pos.y) : null;
+  const rideNow = coreWet ? liquidRideTargetY(mob, liq.plan?.yaw ?? yawGoal, mob._liquidCapY) : null;
   const gate = Math.min(rideNow ?? Infinity, hereRide?.y ?? Infinity);
   if (gate !== Infinity && mob.pos.y < gate - 0.3) {
     const ccx = Math.floor(mob.pos.x) + 0.5, ccz = Math.floor(mob.pos.z) + 0.5;
     driveToward(mob, dt, Math.atan2(ccx - mob.pos.x, ccz - mob.pos.z),
-      makeLiquidStep, moveVector, { turnOk: turnGate });
+      makeLiquidStep, moveVector, { turnOk: turnGateLiq });
+    liq.still = null;
     return;
   }
-  // Pressed against a solid bank at ride level with a wall at hand: follow
+  // Committed exit: the goal side while it is open, else the planned exit
+  // (a wall or a lid shuts the goal side, or a stall shut it). Pressed
+  // against a solid bank on the open goal side with a wall at hand: follow
   // it instead of grinding — the exiting drive re-faces along the free
   // lateral (an incoming corner rounds into its open side, never into the
   // wall). Peer blocks keep their bearing below (separating strafe), which
   // never turns into the meeting.
-  const driveYaw = liquidSolidAhead(mob)
-    ? slideDeflect(mob, dt, yawGoal, supported, floating) : yawGoal;
+  const plan = liquidExitHeading(mob, yawGoal, liq.yield && mob.target == null ? 0.3 : undefined);
+  const driveYaw = plan ? plan.yaw
+    : liquidSolidAhead(mob) ? slideDeflect(mob, dt, yawGoal, supported, floating) : yawGoal;
   // Blocked by another mob (never by a wall here — walls refuse through
   // the lid gate instead): strafe laterally without turning — the nose
   // stays on the exit bearing while the body slides sideways
@@ -2036,7 +2195,7 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // tick (each sidestep unturns the previous one), so the strafe translates
   // instead. The pass-under cap in the vertical plane keeps the slide below
   // the peer.
-  let res = driveToward(mob, dt, driveYaw, makeLiquidStep, moveVector, { turnOk: turnGate });
+  let res = driveToward(mob, dt, driveYaw, makeLiquidStep, moveVector, { turnOk: turnGateLiq });
   if (res.dist <= 1e-9) {
     const bx0 = mob.pos.x, bz0 = mob.pos.z;
     const stride = mob.speed * dt;
@@ -2060,6 +2219,21 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
       moveVector(mob, mob.pos.x - Math.sin(mob.yaw) * back, mob.pos.z - Math.cos(mob.yaw) * back, makeLiquidStep());
       if (Math.hypot(mob.pos.x - bxx, mob.pos.z - bzz) > 1e-9) { mob.stuckT = 0; }
     }
+  }
+  // Regime stillness (see LIQUID_STILL_T): only while an exit is in reach —
+  // a capped body with no way out at its level is queued, not stuck. Read
+  // on a small anchor disc, not per tick: a body rocking back and forth in
+  // a contact (back-out step, forward step) moves every tick and goes
+  // nowhere.
+  const a = liq.still;
+  const left = a != null && Math.hypot(mob.pos.x - a.x, mob.pos.z - a.z) > LIQUID_STILL_R;
+  if (left) liq.fails = 0;
+  if (!liq.exitOpen || a == null || left) {
+    liq.still = { x: mob.pos.x, z: mob.pos.z, t: liq.t };
+  } else if (liq.t - a.t >= LIQUID_STILL_T) {
+    liq.still = null;
+    // High bodies only: low ones keep the legacy pocket clock untouched.
+    if (liquidHigh(mob)) liquidStall(mob, false);
   }
 }
 
@@ -3398,7 +3572,8 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // armed it preempts entry/nav/lottery/touch/grind until the whole body
   // (rear included) leaves the liquid. No drop limit on the way out: the
   // column always drains.
-  mob._liquidCapY = floating ? liquidPeerCapY(mob, peers) : null;
+  mob._liquidCapY = floating ? liquidPeerCapY(mob, peers, _capOut) : null;
+  const capOver = floating && _capOut.over;
   // One release predicate (liquidcolumn.js): the regime holds exactly
   // while the body is committed and clears the tick it is free — the
   // support read stays lazy so unarmed mobs pay no scan.
@@ -3424,6 +3599,10 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   } else {
     mob._liquidQueued = false;
   }
+  // Confined from above (lid or peer cap): the squeeze owner flag, read by
+  // the liquid step/turn gates and by the separation backstop.
+  mob._liquidConfined = mob.liquid != null && floating
+    && (capOver || liquidLidded(mob));
   // An active shore hop owns the whole slice: steering, buoyancy, and
   // navigation all yield until touchdown.
   if (mob.hop) {
@@ -3534,7 +3713,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
       const liquidHold = mob.liquid != null && !liquidSolidAhead(mob);
       const liquidRose = mob.liquid != null
         && Math.abs(mob.pos.y - (mob._liqLastY ?? mob.pos.y)) > (mob.speed ?? 1) * dt * 0.2;
-      const liquidQueued = mob.liquid != null && mob._liquidCapY != null;
+      const liquidQueued = mob.liquid != null && liquidCapBinds(mob);
       mob._adv = stepped;
       if (liquidHold || liquidRose || liquidQueued) mob.stuckT = 0;
       else if (stepped < mob.speed * dt * 0.2) mob.stuckT += dt;
@@ -4178,6 +4357,15 @@ export function separateFarmMobs(list, grid = null) {
         // meeting, so the backstop holds off — same 3D read as the grind
         // scan below.
         if (a.pos.y >= b.pos.y + (b.h ?? 1) - 0.05 || b.pos.y >= a.pos.y + a.h - 0.05) continue;
+        // Two floaters confined from above own their squeeze (the liquid
+        // gates bound it): heads and tails sliding past each other are not
+        // pushed back apart — only merging cores or parts past the passing
+        // budget are.
+        if (a._liquidConfined && b._liquidConfined && w.pen <= PASS_BUDGET) {
+          _sqParts.fill(0);
+          worstPairPenAt(a.pos.x, a.pos.z, Math.sin(a.yaw), Math.cos(a.yaw), a.hw, a.nose, a.tail, b, 0, 0, _sqParts);
+          if (_sqParts[0] <= PUSH_T) continue;
+        }
         // Floating-pile unpeel: two stalled swimmers slide sideways past
         // each other (validated, capped, gliding) instead of shoving along
         // the center axis — the drives own the meeting, the backstop only

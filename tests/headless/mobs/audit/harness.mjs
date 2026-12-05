@@ -175,7 +175,7 @@ function sampleTrack(audit, tr, dt) {
     tr.mode = mode; tr.modeT = 0;
   } else tr.modeT += dt;
   if (!prev) {
-    tr.hist.push({ t, x, z, yaw: m.yaw, path: 0, turn: 0 });
+    tr.hist.push({ t, x, y: m.pos.y, z, yaw: m.yaw, path: 0, turn: 0 });
     return;
   }
   const dx = x - prev.x, dz = z - prev.z;
@@ -219,19 +219,21 @@ function sampleTrack(audit, tr, dt) {
     if (tr.lastD && (dx * tr.lastD[0] + dz * tr.lastD[1]) < -0.3 * d * Math.hypot(tr.lastD[0], tr.lastD[1])) { tr.flips++; tally(audit, "flip", mode); }
     tr.lastD = [dx, dz];
   }
-  tr.hist.push({ t, x, z, yaw: m.yaw, path: tr.path, turn: tr.turn });
+  tr.hist.push({ t, x, y: m.pos.y, z, yaw: m.yaw, path: tr.path, turn: tr.turn });
   while (tr.hist.length > 2 && tr.hist[0].t < t - Math.max(STUCK_WIN, PACE_WIN, SPIN_WIN) - 0.1) tr.hist.shift();
   const where = { mode, x: +x.toFixed(2), y: +m.pos.y.toFixed(2), z: +z.toFixed(2) };
   // Stuck: barely any motion over the window (turning in place included).
+  // Net displacement is 3D, like the unstick ledger: a column climb is
+  // progress, not a stall.
   if (t >= STUCK_WIN) {
     const a = windowStart(tr.hist, t, STUCK_WIN);
-    const net = Math.hypot(x - a.x, z - a.z);
+    const net = Math.hypot(x - a.x, m.pos.y - a.y, z - a.z);
     episode(tr, "stuck", net < STUCK_NET && tr.path - a.path < STUCK_PATH && !m._soakDwell, t, where);
   }
   // Pacing: walking a lot while going nowhere (back and forth).
   if (t >= PACE_WIN) {
     const a = windowStart(tr.hist, t, PACE_WIN);
-    const net = Math.hypot(x - a.x, z - a.z);
+    const net = Math.hypot(x - a.x, m.pos.y - a.y, z - a.z);
     episode(tr, "pace", tr.path - a.path > PACE_PATH && net < PACE_NET, t, where);
   }
   // Spinning: a full turn or more in place.
@@ -334,6 +336,10 @@ export function runScene(scene, { seconds = 60, dt = 1 / 60, seed = 1, jitter = 
     if (jitter) audit.dt = dt * (0.5 + rnd() * 1.5);
     built.beforeTick?.(i, audit);
     auditTick(audit);
+    built.afterTick?.(i, audit);
   }
-  return finishAudit(audit);
+  const res = finishAudit(audit);
+  // Scene-specific counters (e.g. crossings, perches) ride along.
+  if (built.report) res.extra = built.report();
+  return res;
 }
