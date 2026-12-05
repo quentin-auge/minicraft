@@ -16,8 +16,10 @@ import { normYaw } from "./corridor.js";
 import { GRAVITY, TERMINAL_VELOCITY, applyGravity, clampFall, gravityAt } from "../core/launch.js";
 import { MOON_MIN_Y, moonDimHas } from "../world/moon.js";
 import { anyBodyAlive } from "../world/planets.js";
+const noBodyAlive = () => !anyBodyAlive();
 import { mobXZLimit } from "../world/level.js";
 import { floatVelY } from "../core/floatability.js";
+import { WALL_ALLOW } from "./collide.js";
 import {
   liquidDriftLevelAt, liquidLandingBelow, liquidLiddedRideAt,
   liquidSurfaceTopAt, floatRideTargetY, liquidOverlapAt, bodyClearOfLiquid, liquidExitClear,
@@ -76,8 +78,42 @@ const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 // facing read the post-turn yaw exactly like the inline drives did, while
 // probes closing over a pre-turn predicate keep it. Returns {err, dist} —
 // dist 0 covers refused steps and spin-in-place ticks alike.
+// Continuous turn-walk profile (opt-in, `curve: true`): the legacy cos(err)
+// stride below SPIN, then a quadratic fade to zero at TURN_FADE_END instead
+// of the hard cut at SPIN. The cut made every turn past ~70° a halt (36% of
+// the stride to nothing in one tick) and a turn vetoed right at the
+// threshold flickered move/stop every tick; the fade walks a tightening arc
+// into the turn and out of it, and a reversal past ~126° still pivots.
+export const TURN_FADE_END = 2.0;
+export function turnWalk(err) {
+  if (err < SPIN) return Math.cos(err);
+  if (err >= TURN_FADE_END) return 0;
+  const k = (TURN_FADE_END - err) / (TURN_FADE_END - SPIN);
+  return Math.cos(SPIN) * k * k;
+}
+
+// Speed governor: one tick never moves a body further than this many
+// strides horizontally, whatever the drives stacked (a forward stride plus
+// a lateral re-centre plus a wall slide read as a sideways skid at twice
+// the walk). Blast flights, shore hops and the star ride own their own
+// motion and are never governed.
+export const GOVERNOR = 1.35;
+export function governStride(mob, x0, z0, dt) {
+  const cap = GOVERNOR * (mob.speed ?? 0) * dt;
+  const dx = mob.pos.x - x0, dz = mob.pos.z - z0;
+  const d = Math.hypot(dx, dz);
+  if (!(cap > 0) || d <= cap) return false;
+  const k = cap / d;
+  const nx = x0 + dx * k, nz = z0 + dz * k;
+  // The clamped point lies on the segment between two legal poses; it
+  // must still clear rock (graze allowance included), else keep the move.
+  if (aabbIntersectsSolid(nx, mob.pos.y, nz, Math.max(0.05, mob.hw - WALL_ALLOW), mob.h)) return false;
+  mob.pos.x = nx; mob.pos.z = nz;
+  return true;
+}
+
 export function driveToward(mob, dt, yawTarget, makeStep, move, opts = {}) {
-  const { rate = TURN_RATE, gated = true, turnOk = null } = opts;
+  const { rate = TURN_RATE, gated = true, turnOk = null, curve = false } = opts;
   mob.yawTarget = yawTarget;
   if (turnOk) {
     // Peer-gated turn: a yaw step that would swing the nose/tail discs
@@ -97,6 +133,14 @@ export function driveToward(mob, dt, yawTarget, makeStep, move, opts = {}) {
     mob.yaw += step;
   } else turnTo(mob, dt, rate);
   const err = Math.abs(normYaw(mob.yawTarget - mob.yaw));
+  if (curve && gated) {
+    const stride = mob.speed * dt * turnWalk(err);
+    if (stride <= 1e-6) return { err, dist: 0 };
+    const stepOk = makeStep();
+    const bx = mob.pos.x, bz = mob.pos.z;
+    move(mob, bx + Math.sin(mob.yaw) * stride, bz + Math.cos(mob.yaw) * stride, stepOk);
+    return { err, dist: Math.hypot(mob.pos.x - bx, mob.pos.z - bz) };
+  }
   const stride = mob.speed * dt * (gated ? Math.max(0, Math.cos(Math.min(err, Math.PI / 2))) : 1);
   if ((gated && (err >= SPIN || stride <= 1e-6)) || stride <= 0) return { err, dist: 0 };
   const stepOk = makeStep();
@@ -491,34 +535,58 @@ export function shoreExitTarget(mob, dx, dz) {
     const peak = (vy0 * vy0) / (2 * GRAVITY);
     const vx = (tx - mob.pos.x) / Math.max(1e-3, dur);
     const vz = (tz - mob.pos.z) / Math.max(1e-3, dur);
-    // Ballistic clearance along the whole arc, not just its peak: a hop
-    // starting nose-close to the rim must not graze the rim's top corner
-    // on the way up. Sampled poses reject what the midpoint alone misses.
-    let clear = true;
-    for (const k of [0.15, 0.35, 0.6, 0.85]) {
-      const tt = k * dur;
-      const ax = mob.pos.x + vx * tt, az = mob.pos.z + vz * tt;
-      const ay = feetY + vy0 * tt - 0.5 * GRAVITY * tt * tt;
-      if (aabbIntersectsSolid(ax, ay, az, mob.hw, mob.h)) { clear = false; break; }
-    }
-    if (!clear) continue;
-    return { fromX: mob.pos.x, fromY: feetY, fromZ: mob.pos.z, toX: tx, toY: ty, toZ: tz, t: 0, dur, vx, vz, vy0, peak };
+    // Ballistic clearance along the whole arc, densely sampled from the
+    // first instants: a hop starting pressed against the rim must not
+    // graze the rim's top corner on the way up (the old four samples from
+    // 15% of the arc missed exactly that, the body cut into the rim).
+    const base = { fromX: mob.pos.x, fromY: feetY, fromZ: mob.pos.z, toX: tx, toY: ty, toZ: tz, t: 0, dur, vx, vz, vy0, peak, delay: 0 };
+    if (hopArcClear(mob, base)) return base;
+    // Lift-then-go: rise in place until the feet clear the rim top, then
+    // travel — the same parabola, horizontal motion delayed. A swimmer
+    // pressed against a rim level with the water leaves this way.
+    const disc = vy0 * vy0 - 2 * GRAVITY * (top + 0.02 - feetY);
+    if (disc < 0) continue;
+    const delay = (vy0 - Math.sqrt(disc)) / GRAVITY;
+    if (!(delay > 0) || delay > dur * 0.7) continue;
+    const lift = { ...base, delay, vx: (tx - mob.pos.x) / (dur - delay), vz: (tz - mob.pos.z) / (dur - delay) };
+    if (hopArcClear(mob, lift)) return lift;
   }
   return null;
 }
 
+// Hop pose at time t (horizontal motion starts after `delay`).
+function hopPose(hp, t) {
+  const th = Math.max(0, t - (hp.delay ?? 0));
+  return {
+    x: hp.fromX + hp.vx * th,
+    y: hp.fromY + hp.vy0 * t - 0.5 * GRAVITY * t * t,
+    z: hp.fromZ + hp.vz * th,
+  };
+}
+const HOP_SAMPLES = 20;
+function hopArcClear(mob, hp) {
+  for (let i = 1; i < HOP_SAMPLES; i++) {
+    const p = hopPose(hp, (i / HOP_SAMPLES) * hp.dur);
+    if (aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)) return false;
+  }
+  return true;
+}
+
 // Advance a floating shore-hop: constant horizontal velocity plus gravity —
-// a true parabolic jump solved to land exactly on the shore top.
+// a true parabolic jump solved to land exactly on the shore top (the
+// horizontal motion may start after a short lift, see shoreExitTarget).
 // Returns true on touchdown.
 export function stepShoreHop(mob, dt) {
   const hp = mob.hop;
   hp.t += dt;
   const t = Math.min(hp.t, hp.dur);
-  mob.pos.x = hp.fromX + hp.vx * t;
-  mob.pos.z = hp.fromZ + hp.vz * t;
-  mob.pos.y = hp.fromY + hp.vy0 * t - 0.5 * GRAVITY * t * t;
-  mob.vel.x = hp.vx;
-  mob.vel.z = hp.vz;
+  const p = hopPose(hp, t);
+  mob.pos.x = p.x;
+  mob.pos.z = p.z;
+  mob.pos.y = p.y;
+  const moving = t >= (hp.delay ?? 0);
+  mob.vel.x = moving ? hp.vx : 0;
+  mob.vel.z = moving ? hp.vz : 0;
   mob.vel.y = hp.vy0 - GRAVITY * t;
   if (hp.t >= hp.dur) {
     mob.hop = null;
@@ -1276,7 +1344,7 @@ export function stepVertical(mob, dt, surface, floating, supported) {
   } else {
     // One sky, one gravity: plain falls read the same lunar rule as blast
     // flights and the player — no lunar blocks left, no low-g.
-    applyGravity(mob.vel, dt, gravityAt(moonDimHas(mob.dim ?? "over"), !anyBodyAlive(), mob.pos.y, MOON_MIN_Y));
+    applyGravity(mob.vel, dt, gravityAt(moonDimHas(mob.dim ?? "over"), noBodyAlive, mob.pos.y, MOON_MIN_Y));
     clampFall(mob.vel);
     const ny = mob.pos.y + mob.vel.y * dt;
     if (!aabbIntersectsSolid(mob.pos.x, ny, mob.pos.z, mob.hw, mob.h)) {

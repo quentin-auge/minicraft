@@ -75,6 +75,19 @@ function releasePassage(mob) {
   }
 }
 
+// Forfeit every mouth the mob holds (an unstick escape tears the modes
+// down): claims released, a live 2-wide passage closed with its per-mouth
+// cooldown, an entry commit's mouth cooled the same way — so the escape is
+// never drawn straight back into the mouth it is leaving.
+export function forfeitEntry(mob) {
+  if (mob.passage) closePassage(mob, mob.passage);
+  if (mob.roam?.entry === true) {
+    mob.entryCoolT = ENTRY_COOL_T;
+    if (mob.roam.passageKey != null) mob.entryCoolKey = mob.roam.passageKey;
+  }
+  releasePassage(mob);
+}
+
 // Violet-less capture: a mob walking head-on at a 2-wide with no entry
 // commit (refused draws, wander line straight through) gets the 2-wide
 // rules anyway — the crossing passage opens outright (no approach walk:

@@ -2,6 +2,7 @@
 // (store.js), headless (mob.root is null, cosmetics self-skip).
 // Paired rigs — waist-high physical murets vs 1-deep ground trenches — must
 // behave identically: air walls and solid walls share the unified predicate.
+import { UNSTICK_T } from "../../../src/mobs/unstick.js";
 import assert from "node:assert/strict";
 import { AIR, STONE, LOG, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock } from "../../../src/core/store.js";
@@ -745,10 +746,13 @@ console.log("PASS mouth (muret)");
 // walks out) instead of locking a red lane wandering the room — red may
 // only ever read on the axis or in the mouth band (body-wedged mouth
 // cells legitimately rail for a few ticks); the room interior (z>=4)
-// never runs red off-axis. The mob walks the tunnel axis to the back wall. ---
+// never runs red off-axis. The mob walks the tunnel axis into the back row
+// (the fixed target lies past the back wall: pressing there makes no
+// progress, so the unstick guarantee turns the mob away instead of letting
+// it grind until a stall slides it a few centimetres further). ---
 for (const kind of ["muret", "trench"]) {
-  const trace = runTrial(kind, "room", { goal: (m) => m.pos.z >= 4.4, maxTicks: 1500 });
-  assert.ok(trace.length < 1500, `${kind}/room: reached the back wall`);
+  const trace = runTrial(kind, "room", { goal: (m) => m.pos.z >= 4.25, maxTicks: 1500 });
+  assert.ok(trace.length < 1500, `${kind}/room: reached the back row`);
   assertClean(trace, `${kind}/room`);
   const offAxis = trace.filter((p) => p.ow && Math.floor(p.x) !== 0);
   const interior = offAxis.filter((p) => p.z >= 4);
@@ -1567,7 +1571,9 @@ console.log("PASS entry-oblique-hold");
     for (let s = 1; s <= 8; s++) {
       const r = runExit(penRingHole(), 2.5, 2, s, 200);
       assert.ok(r.minDx >= -0.5, `tunnel-exit pen seed${s}: never back in (minDx=${r.minDx.toFixed(2)})`);
-      if (r.maxDx > 1.0) crossed++;
+      // Out: the body centre reached the exterior face line (x = 3.5) —
+      // a ride glued exactly on it counts (no pull overshoot needed).
+      if (r.maxDx >= 1.0 - 1e-6) crossed++;
       if (r.rideRel != null) {
         rides++;
         assert.ok(r.rideAxis != null, `tunnel-exit pen seed${s}: turned ride has an axis`);
@@ -2462,8 +2468,10 @@ console.log("PASS exit-arms");
     assert.ok(minZ >= 2.5 - 1e-9, "straight-smooth: never steps back");
     assert.ok(mob.pos.z > 3.6, `straight-smooth: advances (z=${mob.pos.z.toFixed(2)})`);
   }
-  // Blocked nose: waits in place (no latch, still locked), then the span
-  // watchdog releases to a fresh decide.
+  // Blocked nose: waits in place (no latch, still locked) through the
+  // unstick window, then the progress guarantee releases it — well before
+  // the commit's own span watchdog: a blocked line never parks a body for
+  // seconds.
   {
     setupSmooth();
     const mob = makeTestMob("pig", 1.0, FEET, 5.4, 0);
@@ -2472,16 +2480,19 @@ console.log("PASS exit-arms");
     exitMouth(mob, 0, DT, true, false, mob.rand, () => null, null, HOLD);
     assert.equal(mob.roam?.smooth, true, "straight-smooth hold: marker");
     const trace = [];
+    let releasedAt = -1;
     for (let t = 0; t < 240; t++) {
       tickFarmMob(mob, DT, () => ({ x: 1, z: 9 }), mob.rand);
       trace.push({ x: mob.pos.x, y: mob.pos.y, z: mob.pos.z });
+      if (releasedAt < 0 && mob.roam?.smooth !== true) releasedAt = t;
+      if (releasedAt >= 0) continue;
       assert.ok(mob.lane == null, `straight-smooth hold: no latch @tick${t}`);
-      assert.ok(mob.roam?.smooth === true, `straight-smooth hold: still locked @tick${t}`);
+      assert.ok(Math.abs(mob.pos.z - 5.4) < 0.3, `straight-smooth hold: waits @tick${t} (dz=${Math.abs(mob.pos.z - 5.4).toFixed(3)})`);
     }
-    assert.ok(Math.abs(mob.pos.z - 5.4) < 0.3, `straight-smooth hold: waits (dz=${Math.abs(mob.pos.z - 5.4).toFixed(3)})`);
+    const win = Math.round(UNSTICK_T / DT);
+    assert.ok(releasedAt >= win - 2, `straight-smooth hold: locked through the unstick window (released @tick${releasedAt})`);
+    assert.ok(releasedAt <= win + 5, `straight-smooth hold: released by the progress guarantee (released @tick${releasedAt})`);
     assertClean(trace, "straight-smooth hold");
-    for (let t = 0; t < 120; t++) tickFarmMob(mob, DT, () => ({ x: 1, z: 9 }), mob.rand);
-    assert.ok(mob.roam?.smooth !== true, "straight-smooth hold: watchdog released");
   }
 }
 console.log("PASS straight-smooth");

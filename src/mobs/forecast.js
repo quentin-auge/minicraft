@@ -897,6 +897,15 @@ function engagePhase(cx, intent, hit) {
   // detach); 0 FREE keeps the legacy peer-only deal. Speed never drops
   // past PLAN_SLOW, headings bend at most ±90° — no freeze, no stops.
   const rank = mobRank(mob);
+  // Two plans meeting: a mob on a plan (rank 5) holds its line against
+  // every other tier, but two plans head-on would both hold and grind
+  // snout to snout (gate refuses, backstop pushes, one step passes — a
+  // three-tick sawtooth). The plan reserved first keeps its line; this
+  // later one bends with a voxel-gated dodge (walkable, off cooled
+  // mouths), which the mover expresses over its plan commit.
+  if (rank === 5 && rankedThreatAhead(mob, intent, peers, 5, hit) && cx.dealDetach(intent, hit, 1)) {
+    return true;
+  }
   if (rank >= 3) {
     cx.holdLine(intent);
     return true;

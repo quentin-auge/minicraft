@@ -11,6 +11,8 @@ import { dimBound, dimInfinite } from "../core/store.js";
 import { mobXZLimit, mobLevelHalf } from "../world/level.js";
 import { MOON_MIN_Y, moonDimHas } from "../world/moon.js";
 import { anyBodyAlive } from "../world/planets.js";
+import { progressTick, holdProgress, unstick } from "./unstick.js";
+const noBodyAlive = () => !anyBodyAlive();
 import { narrowPoseOk, narrowSide, narrowSense, activeNarrowPeer } from "./narrow.js";
 import { FARM_WALK_DIVISOR } from "./livestock.js";
 import {
@@ -24,7 +26,7 @@ import { mobCanFloat } from "./registry.js";
 import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
-import { navTick, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND } from "./nav.js";
+import { navTick, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick } from "./nav.js";
 import { maybeStepCommit, isStepCommit } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
 import {
@@ -33,7 +35,7 @@ import {
   makeCellFree, makeCellSolid, makeStepOk, descendOk, turnTo,
   moveClamped, moveVector, driveToward, dropLane, spawnRng, stepVertical,
   mobFloatDrive, shoreExitTarget, stepShoreHop, floatLevelAt, floatEntryOkAt, waterSurfaceTopAt, centerHeadroom,
-  SERVO_STEP, VIRTUAL_W, NO_EXPIRY, slideDeflect, segmentWalkable, TURN_RATE,
+  SERVO_STEP, VIRTUAL_W, NO_EXPIRY, slideDeflect, segmentWalkable, TURN_RATE, governStride,
 } from "./step.js";
 import {
   upkeepFollowLine, roamStep, roamSpan, ARRIVE_D, FOLLOW_COOL,
@@ -208,6 +210,9 @@ function stallReleaseArmed(mob) {
 // cannot pass (sim-seconds). After that the rail is released: the seek is
 // a way out, not a prison.
 export const DEAD_END_STALL_T = 1.5;
+// A planner heading this far off a plan commit is a bend (a dodge), not
+// the line held.
+const NAV_BEND_MIN = 0.2;
 // Grind-episode window (s): re-grinding the same peer inside this counts
 // the next episode (escalating yield); past it the slate is clean.
 export const GRIND_WINDOW = 4;
@@ -1345,6 +1350,9 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // a rail mid-maneuver would kill the away commit the very next tick and
   // ram the peer again at full stride the tick after.
   if (mob._turnAway > 0 && !mob.lane) return false;
+  // An unstick escape flies lane-less for its span too (unstick.js): a
+  // rail or touch latch would re-capture the mob into the trap it leaves.
+  if (mob._escapeT > 0 && !mob.lane) return false;
   // The step commit (stairs.js) owns a lane-less mob that walks a drop:
   // the stairs read as a 1-wide passage (the drop edges are walls), so a
   // rail would engage there and take the drive over the step commit.
@@ -3282,7 +3290,7 @@ function tickBlastFlight(mob, dt, pickTarget, rand) {
   const floor = (dimInfinite(dimName) || half == null || outsideLevel) ? -Infinity : 1;
   // One sky, one gravity: the Moon low-g rule reads through the same shared
   // helper as the player.
-  const G = gravityAt(moonDimHas(dimName), !anyBodyAlive(), mob.pos.y, MOON_MIN_Y);
+  const G = gravityAt(moonDimHas(dimName), noBodyAlive, mob.pos.y, MOON_MIN_Y);
   const speed = Math.hypot(b.x, b.y, b.z);
   const n = Math.max(1, Math.min(32, Math.ceil((speed * dt) / BLAST_SUBSTEP)));
   const s = dt / n;
@@ -3490,12 +3498,15 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // hold the next draw off. The veto timers make ignore/ride decisions
   // survive until the stuck detector re-picks the mob away.
   tickTransitionTimers(mob, dt);
-  const entryHold = supported && !floating && !mob.liquid && !frozen ? entryTick(mob, dt, rand, { supported, floating, pickTarget }) : false;
+  // An unstick escape mutes the mouth machinery (no draw, no capture, no
+  // crossing note) until its commit lands.
+  const escaping = (mob._escapeT ?? 0) > 0;
+  const entryHold = supported && !floating && !mob.liquid && !frozen && !escaping ? entryTick(mob, dt, rand, { supported, floating, pickTarget }) : false;
   // 2-wide crossing state: maintained while the mouth holds, draws the exit
   // at the first hold tick and closes with cooldown at the leave
   // (passageTick owns it; lane owners and entry commits are exempt).
   // A live water-door passage also ticks while floating.
-  if (!frozen && ((supported && !floating) || mob.passage)) passageTick(mob, dt, supported, floating, rand, pickTarget);
+  if (!frozen && !escaping && ((supported && !floating) || mob.passage)) passageTick(mob, dt, supported, floating, rand, pickTarget);
   const peersEff = peers;
   if (!entryHold && !navHold && !frozen) {
     mob.wanderT -= dt;
@@ -3571,7 +3582,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
       // persists (the soak timeout bounds a truly blocked stride), so the
       // quit walk is never re-picked into a wall ride.
       if (mob.stuckT >= stuckNeed && mob.roam?.smooth !== true && !isStepCommit(mob)
-          && mob.roam?.noRide !== true && mob.liquid == null && !liquidHold) {
+          && mob.roam?.noRide !== true && mob.roam?.escape !== true && mob.liquid == null && !liquidHold) {
           mob.target = pickTarget(mob, rand);
           mob.wanderT = roamSpan(rand);
           mob.stuckT = 0;
@@ -3589,7 +3600,8 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
       // committed liquid bodies never maneuver here either: the regime's
       // own pocket escape owns wedges instead of stealing its exit bearing.
       if ((mob.stuckT >= stuckNeed || progStuck) && mob.roam?.smooth !== true
-        && !isStepCommit(mob) && mob.roam?.noRide !== true && mobRank(mob) < 3 && mob.liquid == null && !liquidHold) {
+        && !isStepCommit(mob) && mob.roam?.noRide !== true && mob.roam?.escape !== true
+        && mobRank(mob) < 3 && mob.liquid == null && !liquidHold) {
         // Shuffle within snout-sweep range of walls: no forced maneuver —
         // its turn would sweep the snout along the rock — hand decide a
         // fresh wall-aware commit instead (open headings read clearance),
@@ -3682,7 +3694,10 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // only): a refused step stops at contact range instead of overlapping
   // past the brush budget, and the stuck re-pick below routes around true
   // blockers. Picks and detection stay exact; only real steps may brush.
-  const blockedByMob = peersEff && !mob.lane
+  // A ghost escape (unstick.js, gridlock) walks through peers: no peer
+  // step or turn gate for its span.
+  const ghost = mob.roam?.ghost === true;
+  const blockedByMob = peersEff && !mob.lane && !ghost
     ? (nx, nz) => {
         if (!mobBlockedAt(mob, nx, nz, mob.pos.y, peersEff, 0, grid, CROSS_BUDGET)) return false;
         // Already overlapped: a step that separates (or holds depth) walks —
@@ -3719,7 +3734,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // deepening unfreezes broad-snount deadlocks without freeing sweeps.
   // Laned flip turns stay strict — the line re-measures every tick, so a
   // strict turn converges instead of freezing, and the sweep stays clean.
-  const turnGate = peersEff
+  const turnGate = peersEff && !ghost
     ? makeTurnGate(mob, peersEff, grid, 0)
     : null;
   const turnGiveGate = peersEff && mob._turnAway > 0
@@ -3826,7 +3841,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   if (supported && !floating && !mob.nav && !mob.liquid && !frozen &&
       (mob.followLine?.touch !== true || (mob.stuckT ?? 0) >= STUCK_T) &&
       mob.roam?.entry !== true && !mob.passage && !isStepCommit(mob) &&
-      (mob._turnAway ?? 0) <= 0) {
+      (mob._turnAway ?? 0) <= 0 && !escaping) {
     maybeStepCommit(mob, rand, true);
   }
   // The column regime drives itself (enter + cruise + exit, see
@@ -3856,8 +3871,13 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     // and pivot hold no commit at all: latched keeps decide off them too,
     // so the frozen turn below is the only yaw writer.
     const latched = navHold || frozen;
+    // A planned mob takes a planner bend (two plans meeting: the later one
+    // dodges) over its plan commit; a plan that only holds the line is
+    // not a bend, the plan's own steer stays exact.
+    const navBend = navHold && !frozen && plan && mob.roam?.heading != null &&
+      Math.abs(normYaw(plan.heading - mob.roam.heading)) > NAV_BEND_MIN ? plan.heading : null;
     roamed = roamStep(mob, dt, supported, floating, rand, pickTarget, blockedByMob,
-      latched ? null : (plan ? plan.heading : cruise), turnGiveGate, latched);
+      latched ? navBend : (plan ? plan.heading : cruise), turnGiveGate, latched);
   }
   }
   // Lane-less peer-grind watch (same discipline as the laned cruise,
@@ -3969,6 +3989,33 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     if (mob.vel) { mob.vel.x = 0; mob.vel.z = 0; }
     mob.legPhase = leg0;
     turnTo(mob, dt, TURN_RATE * 2);
+  }
+  // Speed governor (step.js): whatever the drives stacked this tick, the
+  // body never moves faster than GOVERNOR strides — no sideways skid.
+  if (!frozen) governStride(mob, fx0, fz0, dt);
+  // Escape window bookkeeping: the mute lasts while the escape commit
+  // itself drives (arrival, expiry or any replacement ends it).
+  if (escaping) {
+    mob._escapeT -= dt;
+    if (mob.roam?.escape !== true) mob._escapeT = 0;
+  }
+  // Universal progress guarantee (unstick.js): whatever mode drove this
+  // tick, a body that stopped making progress is unstuck. Legitimate holds
+  // re-anchor the ledger instead (soak freeze, shaft queue, a parked body
+  // with no speed); the liquid-column regime keeps its own ledger (a body
+  // waiting under a peer cap is queued, not stuck).
+  if (frozen || mob._liquidQueued || mob.liquid != null || !((mob.speed ?? 0) > 0)) {
+    holdProgress(mob);
+  } else {
+    const trip = progressTick(mob, dt);
+    if (trip) {
+      unstick(mob, trip, {
+        supported, floating,
+        peerBlocked: peersEff ? (x, z) => mobBlockedAt(mob, x, z, mob.pos.y, peersEff, 0, grid, CROSS_BUDGET) : null,
+        navUnstick: (m) => navUnstick(m, peersEff),
+        hop: (m, dx, dz) => !m.hop && installShoreHop(m, dx, dz),
+      });
+    }
   }
   // One-tick plan: consumed above (roam or wander) or ignored (servo) —
   // never carried over, the planner re-runs (and re-latches holds) every
