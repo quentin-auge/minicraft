@@ -459,25 +459,38 @@ export function liquidEntryProbe(mob, floating = null, peers = null) {
   return { wet: true };
 }
 
-// Unified release decision: one predicate behind the three release
-// rules, so the regime holds exactly while the body is committed and
-// releases the tick it is free — no stale commits, no mid-exit drops:
-// - float: the whole body (rear included, within the tail overlap) left
-//   the liquid AND truly landed, and no wet commitment holds anymore
-//   (a straddle landing with the tail in tall/lidded liquid stays
-//   engaged and walks fully clear instead of becalming mid-exit);
-// - enter walk-away: dry, no tall liquid ahead, supported — the commit
-//   paraded past its water;
-// - rim graze: floating but every disc dry, with the surface at/below
-//   the feet — a graze walks/falls past like a wall.
+// Unified release decision: one predicate behind the release rules, so
+// the regime holds exactly while the body is immersed and releases the
+// tick it is free — no stale commits, no mid-exit drops. Positional,
+// never provenance: a body floating at its surface with no wet commitment
+// whose full footprint fits at the natural float level is a float swimmer
+// even mid-water (a deep spawn risen to the surface releases here — walk
+// at the surface needs no ground, only the column drain needs a wall to
+// climb). A lid the shrunk footprint still grazes, or a tall column
+// overhead, keeps the regime until the body truly clears it.
+// Then the legacy rules: the whole body (rear included) left the liquid
+// AND truly landed with no wet commitment (a straddle landing with the
+// tail in tall/lidded liquid stays engaged and walks fully clear instead
+// of becalming mid-exit); a dry enter paraded past its water; a floating
+// rim graze with the surface at/below the feet walks/falls past like a wall.
 // The support read stays lazy (a closure): unarmed mobs pay no scan.
 // Pure reads; the stepper owns the physics.
 export function liquidShouldRelease(mob, floating, isGrounded) {
-  const liq = mob.liquid;
-  if (liq == null) return false;
-  if (liq.phase === "float" && liquidExitClear(mob) && isGrounded()
+  if (mob.liquid == null) return false;
+  if (floating && !liquidWetCommit(mob, floating) && !liquidHigh(mob)) {
+    // Truly out from under any lid: the full footprint fits at the natural
+    // float level (a shrunk miss at a lintel edge still holds the regime,
+    // so threading finishes rear-clear exactly like the free fall). High
+    // bodies (shafts, deep drops) stay engaged — only the column drain
+    // owns their exit, the float roam cannot take a rim it cannot step down.
+    const ts = liquidSurfaceTopAt(mob.pos.x, mob.pos.z, mob.hw, mob.pos.y)
+      ?? liquidTouchSurface(mob);
+    const ride = ts == null ? null : floatTargetY(ts, mob.h);
+    if (ride != null && liquidBodyFitsAt(mob.pos.x, ride, mob.pos.z, mob.hw, mob.h)) return true;
+  }
+  if (mob.liquid.phase === "float" && liquidExitClear(mob) && isGrounded()
     && !liquidWetCommit(mob, floating)) return true;
-  if (liq.phase === "enter" && !floating && !liquidEntryProbe(mob, false)
+  if (mob.liquid.phase === "enter" && !floating && !liquidEntryProbe(mob, false)
     && isGrounded()) return true;
   if (floating && bodyClearOfLiquid(mob)) {
     const tsBelow = liquidSurfaceTopBelow(mob.pos.x, mob.pos.z, mob.hw, mob.pos.y + mob.h + 1);
