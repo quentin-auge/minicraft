@@ -8,7 +8,7 @@
 // commits, the roam commit, and the wander fallback, the vertical plane
 // (stepVertical), and the shared lane teardown (dropLane). Three-free;
 // positions are plain {x, y, z}.
-import { BLOCK_INFO, LOG, isLiquid, isSolidId } from "../core/blocks.js";
+import { BLOCK_INFO, LOG, LEAVES, isLiquid, isSolidId } from "../core/blocks.js";
 import { getBlock, dimInfinite } from "../core/store.js";
 import { dropAllowed, floatTargetY } from "./livestock.js";
 import { mobCanFloat } from "./registry.js";
@@ -246,8 +246,8 @@ export function aabbIntersectsSolid(px, py, pz, hw, h) {
 // centre column like the step probes.
 //
 // The raw sweep ({bodyFree, headFree, free per heading}) lets callers rank
-// stances instead of just vetoing them: `spinClearAt` is the all-free case,
-// `spinFacingClear` the one-pose case (the dwell facing toward the block).
+// stances instead of just vetoing them; `spinFacingClear` is the one-pose
+// case (the dwell facing toward the block).
 function sweepBoxHits(py, h, ign, cx, cz, r) {
   const x0 = Math.floor(cx - r), x1 = Math.floor(cx + r);
   const z0 = Math.floor(cz - r), z1 = Math.floor(cz + r);
@@ -286,11 +286,6 @@ export function spinSweep(px, py, pz, hw, h, nose, tail, ignore = null, samples 
     headFree: centerHeadroom(px, py, pz, h),
     free,
   };
-}
-
-export function spinClearAt(px, py, pz, hw, h, nose, tail, ignore = null, samples = 12) {
-  const s = spinSweep(px, py, pz, hw, h, nose, tail, ignore, samples);
-  return s.bodyFree && s.headFree && s.free.every((f) => f);
 }
 
 // One-pose check along a single yaw (the dwell facing toward the block):
@@ -468,6 +463,97 @@ export function mobFloatDrive(mob, floating = null) {
   return wet && mobCanFloat(mob);
 }
 
+// Commit datum (normative): a floating mob decides as if walking at the
+// middle of its float cell. Dry stance cell L = feet cell, float stance
+// cell C = water cell (surface S - 1), mid = cell + 0.5. Deltas measure
+// mid-to-mid: dry target g gives dy = g - L, wet target S2 gives
+// dy = S2 - S afloat (S2 - L - 1 from dry). Step down -maxDrop <= dy < 0,
+// flat dy == 0, step up 0 < dy <= effStepUp. Floating grants virtual
+// stepUp 1 (the hop executes it); walkers keep their registry stepUp.
+export function commitStanceCellY(mob) {
+  if (mobFloatDrive(mob)) {
+    const s = liquidSurface(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h);
+    if (s != null) return s - 1;
+  }
+  return Math.floor(mob.pos.y + 1e-3);
+}
+export function effStepUp(mob) {
+  return Math.max(mob.stepUp ?? 0, mobFloatDrive(mob) ? 1 : 0);
+}
+// Stance support at (x, z) measured from an explicit stance cell: dry
+// ground within [-maxDrop, +up] with fit + headroom, or a float surface in
+// the same mid-to-mid window ridden at the float level. One rule wet or dry:
+// a bank top at the surface reads as step up +1, sunken water as step
+// down -1, a rise entry as flat. Tall water above the window is not
+// support (the volume rule still reads it traversable).
+// up defaults to the datum step-up (virtual +1 afloat); lateral wall reads
+// pass up = 0 so a bank stays a wall face to parade while staying steppable
+// for commits.
+export function supportCellAt(mob, x, z, fromCell, upMax = null) {
+  const maxDrop = mob.maxDrop ?? 1, up = upMax ?? effStepUp(mob);
+  const g = groundBelow(x, fromCell + 1 + 1e-3, z);
+  if (g != null) {
+    const dy = g - fromCell;
+    if (dy >= -maxDrop - 1e-3 && dy <= up + 1e-3
+      && !isLiquid(getBlock(Math.floor(x), Math.floor(g), Math.floor(z)))
+      && !aabbIntersectsSolid(x, g + 0.01, z, mob.hw, mob.h)
+      && centerHeadroom(x, g + 0.01, z, mob.h)) {
+      return { cell: g, y: g + 0.01, dry: true };
+    }
+  }
+  if (!mobCanFloat(mob)) return null;
+  const topY = fromCell + 1 + up;
+  const s2 = waterSurfaceTopAt(x, z, mob.hw, topY, maxDrop + up + 4);
+  if (s2 == null) return null;
+  // Wet window runs one deeper than dry: a surface one below the feet rides
+  // mid-to-mid at dy = -2 (the float cell sits a full cell below the dry
+  // tread), so step down onto water one below needs dy >= -(maxDrop + 1).
+  // Rise entries read flat (dy = 0 from dry, +1 afloat) like before.
+  const dy = s2 - fromCell - 1;
+  if (dy < -maxDrop - 1 - 1e-3 || dy > up + 1e-3) return null;
+  const y = floatTargetY(s2, mob.h);
+  if (aabbIntersectsSolid(x, y, z, mob.hw, mob.h)) return null;
+  if (!centerHeadroom(x, y, z, mob.h)) return null;
+  return { cell: s2 - 1, y, wet: true, surface: s2 };
+}
+export function datumSupportAt(mob, x, z, upMax = null) {
+  return supportCellAt(mob, x, z, commitStanceCellY(mob), upMax);
+}
+// A whole cell walkable by a body standing at feet level feetLv (integer
+// stance cell): standable exactly there (support cell == feetLv, wet or
+// dry), laterally passable (no solid overlap over the body column,
+// headroom clear) — or plain water volume with fit at feetLv (tall water
+// threads like dry geometry; the rise owns the height). Feeds the
+// level-aware mouth scan: every pattern row reads at the candidate floor.
+export function levelFreeAt(mob, bx, bz, feetLv) {
+  const x = bx + 0.5, z = bz + 0.5;
+  if (supportCellAt(mob, x, z, feetLv)?.cell === feetLv) {
+    for (let by = feetLv; by <= Math.floor(feetLv + mob.h - 1e-4); by++) {
+      if (isSolidCell(bx, by, bz)) return false;
+    }
+    return centerHeadroom(x, feetLv, z, mob.h);
+  }
+  if (mobCanFloat(mob) && isLiquid(getBlock(bx, feetLv, bz))
+    && !aabbIntersectsSolid(x, feetLv, z, mob.hw, mob.h)
+    && centerHeadroom(x, feetLv, z, mob.h)) return true;
+  return false;
+}
+// Solid-only wall test over the body column standing at feetLv (no
+// liquid/ground clauses): feeds the level-aware mouth scan, so flanks read
+// at the candidate floor and bank doors (+1, deck plus wall) count while
+// open shores and lone stones never do. Dry scans keep the mob-level read.
+export function levelSolidAt(mob, bx, bz, feetLv) {
+  for (let by = feetLv; by <= Math.floor(feetLv + mob.h - 1e-4); by++) {
+    if (isSolidCell(bx, by, bz)) return true;
+  }
+  return false;
+}
+// Datum cell at (x, z): the stance cell the commit would stand on there,
+// or null when neither dry ground nor float surface holds in the window.
+export function datumCellAt(mob, x, z) {
+  return datumSupportAt(mob, x, z)?.cell ?? null;
+}
+
 // Tolerance when comparing a liquid surface against ground level: feet and
 // surfaces are integer tops, this only absorbs float dust — never a drop.
 export const SWIM_LEVEL_EPS = 0.05;
@@ -483,93 +569,124 @@ export function floatLevelAt(mob, x, z, refY) {
   return { surface, y: floatTargetY(surface, mob.h) };
 }
 
-// Reachable float surface under a cell: the windowed read behind the
-// liquid-blind detectors — a surface at/below the feet within sink reach,
-// or at most a block above, with fit + headroom at the float level. Dry
-// cells keep the exact legacy rule. Tall water above the window reads
-// through the volume rule in makeCellFree instead (rise owns it).
-export function supportLevelAt(mob, x, z, refY) {
-  if (!mobCanFloat(mob)) return null;
-  const maxSink = (mob.maxDrop ?? 1) + 1;
-  const depth = Math.ceil(mob.h) + 2 + maxSink + 1;
-  const surface = waterSurfaceTopAt(x, z, mob.hw, refY + mob.h + 1, depth);
-  if (surface == null) return null;
-  if (surface > refY + 1 + SWIM_LEVEL_EPS || surface < refY - maxSink - SWIM_LEVEL_EPS) return null;
-  const y = floatTargetY(surface, mob.h);
-  if (aabbIntersectsSolid(x, y, z, mob.hw, mob.h)) return null;
-  if (!centerHeadroom(x, y, z, mob.h)) return null;
-  return { y, wet: true, surface };
-}
-
 // Exact shore-height tolerance for floating exits: the shore top may touch
 // the water surface level, but never stand above it.
 export const SHORE_EXIT_EPS = 1e-3;
 
-// Ballistic hop duration: a leap is a burst, not a cruise — horizontal
-// speed runs well above walk pace and the arc stays short, so the peak
-// clears the shore with the minimum the physics demands, never a moon
-// jump. Longer exits simply leap faster, not longer.
-export function shoreHopDuration(dist) {
-  return Math.max(0.25, Math.min(0.5, dist / 4.0));
+// Peak clearance above the highest rim on the arc (m): the arc must carry
+// the feet past the obstacle with room to spare. Scales lightly with body
+// height so tall mobs read as clearing, never grazing — the arc validator
+// below owns the exact fit. A leap is a burst, not a cruise: the duration
+// is solved from the required launch velocity, so longer or higher exits
+// leap faster, never moon-jump.
+function hopClearance(mob) {
+  return 0.25 + (mob.h ?? 1) * 0.1;
 }
 
-// Player-style water exit for a floating mover: the first solid column
-// ahead whose top is at most the water surface level, with dry support and
-// headroom for the body. Returns a ballistic hop descriptor (constant
-// horizontal velocity plus gravity, solved to land exactly on the shore)
-// or null.
+// Generalized step-up hop: the ballistic executor behind every +1 (bank
+// +0.5 out of water, stair +1 dry, future +2/+3 jumpers). The first solid
+// column ahead within the step window decides: above it is a wall, never
+// an exit — the scan ends instead of looking past it. Dry takeoffs hop
+// from the feet, floating takeoffs from the water (top at most at the
+// surface — a higher rim is a wall). The arc is solved for a clearance
+// peak above the highest rim on the way (mob-height adjusted), landing
+// exactly on the target top; a pressed start falls back to lift-then-go.
+// Returns a hop descriptor or null.
 export function shoreExitTarget(mob, dx, dz) {
   const len = Math.hypot(dx, dz) || 1;
   const nx = dx / len, nz = dz / len;
-  const surface = liquidSurface(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h)
-    ?? waterSurfaceTopAt(mob.pos.x, mob.pos.z, mob.hw, mob.pos.y + mob.h + 1);
-  if (surface == null) return null;
+  const afloat = mobFloatDrive(mob);
+  const surface = afloat
+    ? liquidSurface(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h)
+      ?? waterSurfaceTopAt(mob.pos.x, mob.pos.z, mob.hw, mob.pos.y + mob.h + 1)
+    : null;
+  if (afloat && surface == null) return null;
   const feetY = mob.pos.y;
-  const maxDrop = mob.maxDrop ?? 1;
+  const maxDrop = mob.maxDrop ?? 1, up = mob.stepUp ?? 0;
+  // Window ceiling: the surface for a swimmer (a rim above it is a wall),
+  // feet + stepUp for a walker.
+  const hi = afloat ? surface + SHORE_EXIT_EPS : feetY + up;
+  const lo = feetY - maxDrop;
   for (let t = mob.hw + 0.05; t <= mob.hw + 1.5; t += 0.15) {
     const px = mob.pos.x + nx * t, pz = mob.pos.z + nz * t;
     let top = null;
-    for (let by = Math.ceil(surface + 0.1); by >= Math.floor(surface - 2); by--) {
+    for (let by = Math.ceil(hi + mob.h); by >= Math.floor(lo) - 1; by--) {
       if (isSolidCell(Math.floor(px), by, Math.floor(pz))) { top = by + 1; break; }
     }
     if (top == null) continue;
-    // The first solid column ahead decides: a shore standing above the
-    // surface is a wall, never an exit — the scan ends here instead of
-    // looking past it for land further out.
-    if (top > surface + SHORE_EXIT_EPS) return null;
-    if (top < feetY - maxDrop - 1e-3) continue;
+    // The first solid column ahead decides: standing above the window is
+    // a wall, never an exit — the scan ends here instead of looking past
+    // it for land further out.
+    if (top > hi + 1e-3) return null;
+    if (top < lo - 1e-3) continue;
     const tx = Math.floor(px) + 0.5, tz = Math.floor(pz) + 0.5, ty = top + 0.01;
-    if (aabbIntersectsSolid(tx, ty, tz, mob.hw, mob.h)) continue;
-    const gx = tx + Math.sin(mob.yaw) * mob.nose.along;
-    const gz = tz + Math.cos(mob.yaw) * mob.nose.along;
-    if (aabbIntersectsSolid(gx, ty, gz, mob.nose.r, mob.h)) continue;
-    if (liquidSurface(tx, ty, tz, mob.hw, mob.h) != null) continue;
-    if (!centerHeadroom(tx, ty, tz, mob.h)) continue;
-    // A perch is not a shore: a landing with no dry way on (a 1x1 pillar
-    // top level with the water, an islet) would strand the mob up there.
-    if (!landingHasWayOn(mob, tx, ty, tz)) continue;
-    // Ballistic clearance: solve the arc first, then require the body to
-    // clear the mid-flight column at the arc's own predicted peak.
-    const dist = Math.hypot(tx - mob.pos.x, tz - mob.pos.z);
-    const dur = shoreHopDuration(dist);
-    const vy0 = (ty - feetY + 0.5 * GRAVITY * dur * dur) / Math.max(1e-3, dur);
+    // A hop must change cells: hopping onto the stance cell's own centre
+    // walks in place (the old 1 s re-arm cool used to mask it by forcing
+    // a walk between attempts — now the scan skips it outright, so the
+    // first dock attempt already threads the wall top instead of
+    // stuttering on the spot).
+    if (Math.floor(tx) === Math.floor(mob.pos.x) && Math.floor(tz) === Math.floor(mob.pos.z)) continue;
+    // Hop target: the cell centre, exact — or, when the centre fails, the
+    // lip-scramble fallback below (climbs only: flat hops walk, they are
+    // never hopped).
+    let hx = tx, hz = tz;
+    if (!landingFitsAt(mob, tx, ty, tz, 0)) {
+      if (!(top > feetY + 1e-3)) continue;
+      // A 1-deep tread never fits a centred landing (the snout reaches
+      // past the next riser), but the tread's mob-side lip does: feet
+      // just inside, body in rear overhang over the lower tread, snout
+      // grazing the riser within the per-body lip allowance (arc graze,
+      // or just enough for that snout to clear a 1-deep tread — pigs read
+      // exactly the old allowance, longer snouts the extra they need).
+      // Feet still touch the tread, so support, stance, chain and dock
+      // all follow with no other change. Never into living foliage,
+      // which the shove cannot free a mob from.
+      const ex = Math.floor(px), ez = Math.floor(pz);
+      const qx = Math.min(Math.max(mob.pos.x, ex + 0.01), ex + 0.99);
+      const qz = Math.min(Math.max(mob.pos.z, ez + 0.01), ez + 0.99);
+      if ((qx !== tx || qz !== tz) && !noseTouchesFoliage(mob, qx, ty, qz)
+        && landingFitsAt(mob, qx, ty, qz, lipGraze(mob))) {
+        hx = qx; hz = qz;
+      } else continue;
+    }
+    // A perch is not a landing: a landing with no dry way on (a 1x1 pillar
+    // top, an islet) would strand the mob up there.
+    if (!landingHasWayOn(mob, hx, ty, hz)) continue;
+    // Highest rim on the way out: the arc must peak past it with clearance.
+    let rim = top;
+    for (const s of [0.25, 0.5, 0.75]) {
+      const qx = mob.pos.x + (hx - mob.pos.x) * s, qz = mob.pos.z + (hz - mob.pos.z) * s;
+      const qt = groundBelow(qx, hi + mob.h + 1, qz);
+      if (qt != null && qt > rim) rim = qt;
+    }
+    // Ballistic solve for a clearance peak above the rim (mob-height
+    // adjusted), landing exactly on the target: duration follows from the
+    // required launch velocity, so +1 stairs arc higher and longer than a
+    // +0.5 bank without ever moon-jumping.
+    const dist = Math.hypot(hx - mob.pos.x, hz - mob.pos.z);
+    const dy = ty - feetY;
+    const peakNeed = Math.max(dy, rim - feetY, 0) + hopClearance(mob);
+    const vy0 = Math.sqrt(Math.max(1e-6, 2 * GRAVITY * peakNeed));
+    const disc0 = vy0 * vy0 - 2 * GRAVITY * dy;
+    if (disc0 < 0) continue;
+    const dur = Math.min(0.6, Math.max(0.25, (vy0 + Math.sqrt(disc0)) / GRAVITY));
     const peak = (vy0 * vy0) / (2 * GRAVITY);
-    const vx = (tx - mob.pos.x) / Math.max(1e-3, dur);
-    const vz = (tz - mob.pos.z) / Math.max(1e-3, dur);
+    const vx = (hx - mob.pos.x) / Math.max(1e-3, dur);
+    const vz = (hz - mob.pos.z) / Math.max(1e-3, dur);
     // Ballistic clearance along the whole arc, densely sampled from the
     // first instants: a hop starting pressed against the rim must not
     // graze the rim's top corner on the way up (the old four samples from
     // 15% of the arc missed exactly that, the body cut into the rim).
-    const base = { fromX: mob.pos.x, fromY: feetY, fromZ: mob.pos.z, toX: tx, toY: ty, toZ: tz, t: 0, dur, vx, vz, vy0, peak, delay: 0 };
+    const base = { fromX: mob.pos.x, fromY: feetY, fromZ: mob.pos.z, toX: hx, toY: ty, toZ: hz, t: 0, dur, vx, vz, vy0, peak, delay: 0 };
     if (hopArcClear(mob, base)) return base;
     // Lift-then-go: rise in place until the feet clear the rim top, then
     // travel — the same parabola, horizontal motion delayed. A swimmer
     // pressed against a rim level with the water leaves this way.
-    const disc = vy0 * vy0 - 2 * GRAVITY * (top + 0.02 - feetY);
+    const disc = vy0 * vy0 - 2 * GRAVITY * (rim + 0.02 - feetY);
     if (disc < 0) continue;
     const delay = (vy0 - Math.sqrt(disc)) / GRAVITY;
     if (!(delay > 0) || delay > dur * 0.7) continue;
-    const lift = { ...base, delay, vx: (tx - mob.pos.x) / (dur - delay), vz: (tz - mob.pos.z) / (dur - delay) };
+    const lift = { ...base, delay, vx: (hx - mob.pos.x) / (dur - delay), vz: (hz - mob.pos.z) / (dur - delay) };
     if (hopArcClear(mob, lift)) return lift;
   }
   return null;
@@ -592,6 +709,47 @@ export function landingHasWayOn(mob, tx, ty, tz) {
   return false;
 }
 
+// Landing fit at a hop target: the body fits exactly, the nose fits
+// within an allowance (0 keeps the legacy exact read), no liquid under
+// the feet, headroom clear. One rule behind the centre read and the lip
+// fallback below.
+function landingFitsAt(mob, tx, ty, tz, noseAllow) {
+  if (aabbIntersectsSolid(tx, ty, tz, mob.hw, mob.h)) return false;
+  const gx = tx + Math.sin(mob.yaw) * mob.nose.along;
+  const gz = tz + Math.cos(mob.yaw) * mob.nose.along;
+  if (aabbIntersectsSolid(gx, ty, gz, Math.max(0.05, mob.nose.r - noseAllow), mob.h)) return false;
+  if (liquidSurface(tx, ty, tz, mob.hw, mob.h) != null) return false;
+  if (!centerHeadroom(tx, ty, tz, mob.h)) return false;
+  return true;
+}
+
+// Lip-scramble never grazes living crowns: a snout buried past the
+// graze in foliage strands the mob where the shove machinery cannot
+// free it (growth only pushes frontier cells, and a grown crown never
+// lets go). Stone riser faces graze fine — the trunk evicts upward,
+// the canopy traps.
+function noseTouchesFoliage(mob, tx, ty, tz) {
+  const gx = tx + Math.sin(mob.yaw) * mob.nose.along;
+  const gz = tz + Math.cos(mob.yaw) * mob.nose.along;
+  const r = mob.nose.r;
+  for (let bx = Math.floor(gx - r); bx <= Math.floor(gx + r); bx++)
+    for (let by = Math.floor(ty); by <= Math.floor(ty + mob.h); by++)
+      for (let bz = Math.floor(gz - r); bz <= Math.floor(gz + r); bz++)
+        if (getBlock(bx, by, bz) === LEAVES) return true;
+  return false;
+}
+
+// Lip-scramble allowance, per body: the arc graze, or just enough for
+// the body's own snout to clear a 1-deep tread lip — whichever is
+// bigger. Pigs land exactly on the old allowance (bit-identical
+// behaviour); longer snouts (cows) get the extra they need to thread
+// the same lips instead of grinding below them. The arc keeps the
+// shared graze; only the lip landing reads this.
+function lipGraze(mob) {
+  const reach = (mob.nose?.along ?? 0) + (mob.nose?.r ?? 0);
+  return Math.max(HOP_GRAZE, reach - 1 + 0.02);
+}
+
 // Hop pose at time t (horizontal motion starts after `delay`).
 function hopPose(hp, t) {
   const th = Math.max(0, t - (hp.delay ?? 0));
@@ -602,10 +760,16 @@ function hopPose(hp, t) {
   };
 }
 const HOP_SAMPLES = 20;
+// Mid-flight graze allowance (m): the arc is a fast ballistic sweep, so a
+// sub-cell graze of a jamb face reads as clear — like the nose and passing
+// graces elsewhere. Real intersections (deep overlap) still refuse, and the
+// landing fit below stays exact.
+const HOP_GRAZE = 0.03;
 function hopArcClear(mob, hp) {
+  const hw = Math.max(0.05, mob.hw - HOP_GRAZE);
   for (let i = 1; i < HOP_SAMPLES; i++) {
     const p = hopPose(hp, (i / HOP_SAMPLES) * hp.dur);
-    if (aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)) return false;
+    if (aabbIntersectsSolid(p.x, p.y, p.z, hw, mob.h)) return false;
   }
   return true;
 }
@@ -628,7 +792,12 @@ export function stepShoreHop(mob, dt) {
   mob.vel.y = hp.vy0 - GRAVITY * t;
   if (hp.t >= hp.dur) {
     mob.hop = null;
-    mob.hopCd = 1.0;
+    // A dock-installed climb hop chains tread to tread with no re-arm
+    // cool, so a multi-riser flight hops at once instead of grinding a
+    // second per tread — yellow, violet and nav alike (the marker is set
+    // where the dock installs the hop, one rule for every commit).
+    // Every other hop keeps the 1 s cool.
+    mob.hopCd = hp.stepClimb === true ? 0 : 1.0;
     mob.pos.x = hp.toX;
     mob.pos.z = hp.toZ;
     mob.pos.y = hp.toY;
@@ -810,34 +979,6 @@ export function treadWide(mob, cx, cz, level, yaw) {
   return false;
 }
 
-// Dry bank within hop reach for floating detectors: ground strictly above
-// the feet and at most a block above it, with fit + headroom at the bank
-// top. Geometry only (the shore hop owns the exact physics): a floating
-// mob detects a bank-level mouth like a water-level one, then hops onto
-// the bank before threading. Water cells never read here (any water volume
-// reads free through the liquid-blind rule above); dry callers keep the
-// exact legacy rule.
-export function bankLevelAt(mob, x, z, refY) {
-  if (!mobCanFloat(mob)) return null;
-  const g = groundBelow(x, refY + 1 + SWIM_LEVEL_EPS, z);
-  if (g == null) return null;
-  if (g <= refY + 1e-3 || g > refY + 1 + SWIM_LEVEL_EPS) return null;
-  if (isLiquid(getBlock(Math.floor(x), Math.floor(g), Math.floor(z)))) return null;
-  if (aabbIntersectsSolid(x, g + 0.01, z, mob.hw, mob.h)) return null;
-  if (!centerHeadroom(x, g + 0.01, z, mob.h)) return null;
-  return { y: g + 0.01, dry: true, surface: g };
-}
-
-// A bank slot for a floating entry commit: dry ground above the swim feet
-// within hop reach — not water, not level ground. Water slots swim in and
-// level slots walk in with no hop; only bank slots need the dock-and-hop.
-export function isBankSlot(mob, x, z) {
-  const refY = mob.pos.y;
-  if (liquidSurface(x, refY, z, mob.hw, mob.h) != null) return false;
-  const g = groundBelow(x, refY + 1 + SWIM_LEVEL_EPS, z);
-  return g != null && g > refY + 1e-3 && g <= refY + 1 + SWIM_LEVEL_EPS;
-}
-
 // Whole-cell walkability for branch classification. One rule, wet or dry:
 // commits never read liquid as an obstacle — for float-capable movers any
 // water volume counts as traversable, whatever its height (wading, rising
@@ -850,28 +991,24 @@ export function isBankSlot(mob, x, z) {
 //       the regime drifts under lids, commits never aim through one).
 // Dry cells keep the strict legacy rule (legal drop, headroom), so a
 // staircase never passes for a tunnel mouth. Floating-blind reads pass
-// floating = true: mouth, rail and crossing detectors pass it so flooded
-// geometry detects like dry geometry; the bank hop-aware mode (bank = true)
-// additionally counts a dry bank within hop reach, so a floating mob draws
-// a bank-level mouth it will hop onto. Wall sensing keeps the live float
-// drive, so banks still latch.
-export function makeCellFree(mob, floating = false, bank = false) {
+// floating = true so flooded geometry detects like dry geometry. The step
+// mode (step = true) counts datum support including step up/down, so
+// bank-level mouths draw with no hop-aware special case; lateral reads
+// (walls, rails, census) keep up = 0, so banks stay wall faces to parade.
+// Wall sensing keeps the live float drive, so banks still latch.
+export function makeCellFree(mob, floating = false, step = false) {
   const floatDrive = floating && mobCanFloat(mob);
-  const bankDrive = bank && floatDrive;
+  const up = step ? effStepUp(mob) : 0;
   return (bx, bz) => {
     const refY = mob.pos.y;
     if (floatDrive) {
-      // Bank-level mouths read first (hop-aware, bankLevelAt): a dry bank
-      // within hop reach counts even when its stone sits in the swim body
-      // column (the hop clears it) — but only where the entry scan asks
-      // (bank=true). Then any reachable float surface (supportLevelAt:
-      // flush runs, sunken water), then tall water above the shared window
-      // as plain traversable volume (the mob wades or rises through it —
-      // the window belongs to execution, never to commit geometry): the
-      // hull must still fit at the current level, exactly like the
-      // stepper's own pose gate.
-      if (bankDrive && bankLevelAt(mob, bx + 0.5, bz + 0.5, refY)?.dry) return true;
-      if (supportLevelAt(mob, bx + 0.5, bz + 0.5, refY)?.wet) return true;
+      // Datum support first (dry bank as step up +1, flush runs, sunken
+      // water as step down -1, rise entries as flat), then tall water above
+      // the datum window as plain traversable volume (the mob wades or
+      // rises through it — the window belongs to execution, never to
+      // commit geometry): the hull must still fit at the current level,
+      // exactly like the stepper's own pose gate.
+      if (datumSupportAt(mob, bx + 0.5, bz + 0.5, up) != null) return true;
       if (isLiquid(getBlock(bx, Math.floor(refY), bz)) &&
         !aabbIntersectsSolid(bx + 0.5, refY, bz + 0.5, mob.hw, mob.h) &&
         centerHeadroom(bx + 0.5, refY, bz + 0.5, mob.h)) return true;
@@ -880,8 +1017,8 @@ export function makeCellFree(mob, floating = false, bank = false) {
       if (isSolidCell(bx, by, bz)) return false;
     }
     // Feet-row water already returned above when reachable; anything wet
-    // left here is unreachable for a floater (no bank, no surface, no
-    // volume fit) — and always a wall for a dry mover. Falls through to
+    // left here is out of the datum window with no volume fit — and always
+    // a wall for a dry mover. Falls through to
     // the strict rule below, so stairs never read as mouths.
     if (!floatDrive && isLiquid(getBlock(bx, Math.floor(refY), bz))) return false;
     const g = groundBelow(bx + 0.5, refY + 1, bz + 0.5);
@@ -911,9 +1048,9 @@ export function makeCellSolid(mob, dy = 0) {
 }
 
 // Tall-flank solidity for afloat entry scans: solid over the swim span AND
-// over the bank span (a bank door cuts a wall standing two high — deck plus
-// wall — while pool stones and open shores stand one high at most, so they
-// never count as door flanks). Dry scans keep the single-span rule.
+// over the step-up span (a bank door cuts a wall standing two high — deck
+// plus wall — while pool stones and open shores stand one high at most, so
+// they never count as door flanks). Dry scans keep the single-span rule.
 export function makeCellSolidTall(mob) {
   const base = makeCellSolid(mob), up = makeCellSolid(mob, 1);
   return (bx, bz) => base(bx, bz) && up(bx, bz);

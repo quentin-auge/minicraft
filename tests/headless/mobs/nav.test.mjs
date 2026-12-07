@@ -12,6 +12,7 @@ import {
 } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { diagonalSweepFree } from "../../../src/mobs/step.js";
+import { scanStep as scanStepParity } from "../../../src/mobs/stairs.js";
 
 const CAPS = { walk: true };
 const FEET = 1;
@@ -344,5 +345,86 @@ floor(-6, -6, 10, 10);
   assert.equal(p2.cells[0].y, 4, "stair: the plan starts from the tread that supports the mob");
 }
 console.log("nav.test.mjs: PASS stair-plan");
+
+// --- step up/down parity: the plan climbs what the step scan draws ---
+// Climbers (stepUp 1): straight hills with 1/2/3-long treads plan up and
+// down, a void-flank diagonal plans straight through the corner (the old
+// rule refused every diagonal rise), and what neither can take — a 2-deep
+// pit, a +2 wall — refuses on both sides.
+function hillHeights(L) {
+  const h = {};
+  for (let i = 0; i < 3; i++) {
+    for (let k = 0; k < L; k++) h[`${3 + i * L + k},0`] = 5 + i;
+  }
+  return h;
+}
+function buildHill(L, floorH = 4) {
+  resetWorld("over");
+  setDimension("over");
+  for (let x = -8; x <= 8 + 3 * L; x++) for (let z = -6; z <= 6; z++) {
+    const s = hillHeights(L)[`${x},0`] ?? floorH;
+    for (let y = 0; y < s; y++) setBlock(x, y, z, STONE);
+  }
+}
+for (const L of [1, 2, 3]) {
+  // Up: mob at the foot, target block on the top tread.
+  buildHill(L);
+  const topX = 3 + 3 * L - 1;
+  const up = makeMob(0.5, 4, 0.5, Math.PI / 2);
+  up.stepUp = 1;
+  const upTarget = createTarget("block", { x: topX, y: 6, z: 0 });
+  const upPlan = plan(up, upTarget);
+  assert.ok(upPlan, `parity L=${L}: the plan climbs the hill`);
+  assert.equal(Math.max(...upPlan.cells.map((c) => c.y)), 7, `parity L=${L}: the plan reaches the top`);
+  assert.ok(scanStepParity(up) != null, `parity L=${L}: the step scan draws the climb too`);
+  // Down: mob on the top tread, target block at the foot.
+  const down = makeMob(topX + 0.5, 7, 0.5, -Math.PI / 2);
+  down.stepUp = 1;
+  const downTarget = createTarget("block", { x: 0, y: 3, z: 0 });
+  const downPlan = plan(down, downTarget);
+  assert.ok(downPlan, `parity L=${L}: the plan descends the hill`);
+  assert.equal(Math.min(...downPlan.cells.map((c) => c.y)), 4, `parity L=${L}: the plan reaches the foot`);
+}
+{
+  // Void-flank diagonal rise: only the diagonal goes (both orthogonals
+  // are void), the yellow sweep walks it — the plan must route straight
+  // through, not around and not refuse.
+  resetWorld("over");
+  setDimension("over");
+  for (let y = 0; y < 4; y++) setBlock(0, y, 0, STONE);
+  for (let y = 0; y < 5; y++) { setBlock(1, y, 1, STONE); setBlock(2, y, 1, STONE); }
+  const mob = makeMob(0.5, 4, 0.5, Math.PI / 4);
+  mob.stepUp = 1;
+  assert.ok(scanStepParity(mob) != null, "parity diag-up: the step scan draws the sweep");
+  const p = plan(mob, createTarget("block", { x: 2, y: 4, z: 1 }));
+  assert.ok(p, "parity diag-up: the plan exists");
+  assert.deepEqual(p.cells.map((c) => [c.x, c.y, c.z]),
+    [[0, 4, 0], [1, 5, 1], [2, 5, 1]], "parity diag-up: the plan crosses straight through");
+  // And back down the same way.
+  const back = makeMob(2.5, 5, 1.5, -3 * Math.PI / 4);
+  back.stepUp = 1;
+  const p2 = plan(back, createTarget("block", { x: 0, y: 3, z: 0 }));
+  assert.ok(p2, "parity diag-down: the plan exists");
+}
+{
+  // Refusals both sides agree on: a 2-deep pit (no way back up) and a +2
+  // wall (past the stepUp window) plan nothing and draw nothing.
+  resetWorld("over");
+  setDimension("over");
+  for (let x = -6; x <= 10; x++) for (let z = -6; z <= 6; z++) {
+    const s = (x === 3 && z === 0) ? 2 : 4;
+    for (let y = 0; y < s; y++) setBlock(x, y, z, STONE);
+  }
+  const pit = makeMob(0.5, 4, 0.5, Math.PI / 2);
+  pit.stepUp = 1;
+  assert.equal(plan(pit, createTarget("block", { x: 3, y: 1, z: 0 })), null, "parity pit: no plan into a 2-deep pit");
+  assert.equal(scanStepParity(pit), null, "parity pit: no step draw either");
+  for (let z = -6; z <= 6; z++) for (let y = 4; y < 6; y++) setBlock(5, y, z, STONE); // +2 wall, no bypass
+  const wall = makeMob(4.5, 4, 0.5, Math.PI / 2);
+  wall.stepUp = 1;
+  assert.equal(plan(wall, createTarget("block", { x: 7, y: 3, z: 0 })), null, "parity wall: no plan over a +2 wall");
+  assert.equal(scanStepParity(wall), null, "parity wall: no step draw either");
+}
+console.log("nav.test.mjs: PASS step-parity");
 
 console.log("nav.test.mjs: ALL PASS");

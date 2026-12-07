@@ -14,8 +14,8 @@
 // re-face only where the stairs turn (a spiral tours its central column).
 // With nothing left the commit drops and regular movement resumes. A
 // blocked drop releases instead of grinding (the next decide re-offers).
-// A lone drop into a pit never commits; neither does a +1 climb for
-// walkers (stepUp 0 — no mob can jump).
+// A lone drop into a 2-deep pit never commits (no way back up); a 1-deep
+// pit is walked in and climbed back out of.
 import assert from "node:assert/strict";
 import { STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -141,9 +141,11 @@ function maxStepTurn(trace) {
   assert.equal(ignorer.roam, null, "commit: ignore leaves roam alone");
 }
 {
-  // A lone drop into a hole: no same-level continuation and no onward
-  // drop, so it is a trap and never commits.
-  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "3,1": 4, "3,-1": 4, "4,0": 4 };
+  // A lone 2-deep drop into a hole: no same-level continuation and no
+  // onward drop within reach, so it is a trap and never commits. (A 1-deep
+  // pit is no trap for step-up walkers — they climb back out — so the trap
+  // needs the second level.)
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 2, "3,1": 4, "3,-1": 4, "4,0": 4 };
   buildRig(h, { floor: 4 });
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   mob.stepRng = () => 0;
@@ -151,13 +153,65 @@ function maxStepTurn(trace) {
   assert.equal(maybeStepCommit(mob, () => 0), false, "commit: a pit never commits");
 }
 {
-  // A +1 wall with a landing on top: walkers (stepUp 0) never climb it.
+  // A +1 wall with a landing on top: step-up walkers (stepUp 1) draw the
+  // climb, dock head-on at the lip, hop up through the generalized step
+  // hop, thread the top and chain on — no parasite rotation, no grind.
   const h = { ...platform(-14, 2, -14, 14), "3,0": 5, "4,0": 5 };
   buildRig(h, { floor: 4 });
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   mob.stepRng = () => 0;
-  assert.equal(scanStep(mob), null, "scan: a +1 wall is not a step for walkers");
-  assert.equal(maybeStepCommit(mob, () => 0), false, "commit: walkers never climb");
+  const found = scanStep(mob);
+  assert.ok(found != null, "scan: a +1 wall reads as a step-up");
+  assert.deepEqual([found.x, found.z, found.y], [3.5, 0.5, 5],
+    "scan: the climb aims the wall-top centre and level");
+  assert.equal(maybeStepCommit(mob, () => 0), true, "commit: walkers climb +1");
+  assert.equal(mob.roam?.step, true, "commit: yellow while stepping up");
+  const trace = run(mob, { x: 20.5, z: 0.5 }, 900);
+  assert.ok(trace.some((p) => p.step), "climb: the step commit owns the ascent");
+  assert.ok(Math.max(...trace.map((p) => p.y)) >= 5 - 1e-3, "climb: hopped onto the wall top");
+  assert.ok(!trace[trace.length - 1].step, "climb: the commit releases after threading");
+  const last = trace[trace.length - 1];
+  assert.ok(Math.hypot(last.x - 0.5, last.z - 0.5) > 8, "climb: regular movement walks on after release");
+  assert.ok(Math.abs(last.y - TOP) <= 0.5, "climb: back at platform level after release");
+}
+{
+  // 1-deep treads up: a centred landing never fits the snout past the
+  // next riser, but the tread-side lip does (rear overhang, snout
+  // grazing within the arc allowance) — the flight chains lip to lip
+  // instead of grinding at the first riser and leaving.
+  const h = {
+    ...platform(-14, 2, -14, 14), "3,0": 5, "4,0": 6, "5,0": 7,
+    "6,0": 6, "7,0": 5,
+  };
+  buildRig(h, { floor: 4 });
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  mob.stepRng = () => 0;
+  const found = scanStep(mob);
+  assert.ok(found != null, "scan: the 1-deep climb draws");
+  assert.equal(maybeStepCommit(mob, () => 0), true, "commit: walkers climb 1-deep");
+  const trace = run(mob, { x: 20.5, z: 0.5 }, 1500);
+  assert.ok(trace.some((p) => p.step), "climb-1: the step commit owns the ascent");
+  assert.ok(Math.max(...trace.map((p) => p.y)) >= 7 - 1e-3, "climb-1: threads all three lips to the top");
+  const last1 = trace[trace.length - 1];
+  assert.ok(Math.hypot(last1.x - 0.5, last1.z - 0.5) > 8, "climb-1: regular movement walks on after release");
+}
+{
+  // Same flight, biggest snout (cow): the per-body lip graze threads it
+  // exactly like the pig — if the cow climbs, every snout does.
+  const h = {
+    ...platform(-14, 2, -14, 14), "3,0": 5, "4,0": 6, "5,0": 7,
+    "6,0": 6, "7,0": 5,
+  };
+  buildRig(h, { floor: 4 });
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7), "cow");
+  mob.stepRng = () => 0;
+  assert.ok(scanStep(mob) != null, "scan: the 1-deep climb draws for cows too");
+  assert.equal(maybeStepCommit(mob, () => 0), true, "commit: cows climb 1-deep");
+  const trace = run(mob, { x: 20.5, z: 0.5 }, 1500);
+  assert.ok(trace.some((p) => p.step), "climb-1-cow: the step commit owns the ascent");
+  assert.ok(Math.max(...trace.map((p) => p.y)) >= 7 - 1e-3, "climb-1-cow: threads all three lips to the top");
+  const lastC = trace[trace.length - 1];
+  assert.ok(Math.hypot(lastC.x - 0.5, lastC.z - 0.5) > 8, "climb-1-cow: regular movement walks on after release");
 }
 {
   // A diagonal drop whose corner sticks up above the takeoff: the body
@@ -337,10 +391,17 @@ console.log("PASS no-chase");
   const trace = run(mob, target, 1200);
   assert.ok(trace.some((p) => p.step), "spiral: the step commit walks");
   assert.ok(minY(trace) <= 1 + 1e-3, "spiral: the mob tours down to the bottom");
-  assert.ok(stepFrames(trace).length > 100, "spiral: the commit holds through the turns");
-  assert.ok(trace.every((p) => p.stepping === p.step), "spiral: yellow iff the step drives");
-  assert.ok(!trace[trace.length - 1].step, "spiral: the commit releases at the bottom");
-  assert.ok(maxStepTurn(trace) < 0.35, `spiral: no parasite rotation (worst tick ${maxStepTurn(trace).toFixed(2)})`);
+  // The down-flight ends at the bottom: the first release after stepping
+  // (later re-draws are new flights — with step-up walkers the stairs go
+  // both ways, so the bottom is no longer quiet).
+  const releasedAt = trace.findIndex((p) => !p.step);
+  assert.ok(releasedAt >= 0, "spiral: the down flight releases at the bottom");
+  assert.ok(trace.slice(0, releasedAt).some((p) => p.y <= 1 + 1e-3),
+    "spiral: release happens once the bottom is reached");
+  const descent = trace.slice(0, releasedAt + 1);
+  assert.ok(stepFrames(descent).length > 100, "spiral: the commit holds through the turns");
+  assert.ok(descent.every((p) => p.stepping === p.step), "spiral: yellow iff the step drives");
+  assert.ok(maxStepTurn(descent) < 0.35, `spiral: no parasite rotation (worst tick ${maxStepTurn(descent).toFixed(2)})`);
 }
 console.log("PASS spiral");
 
@@ -413,6 +474,31 @@ console.log("PASS wall-quit");
   assert.ok(!ignorer.roam?.step, "decide: the ignore path keeps ordinary roam");
 }
 console.log("PASS decide");
+
+// --- encounter take: a live roam commit walking past stairs draws the
+// flight mid-stride instead of waiting for the next decide — the coin
+// still applies off the head-on line (always-take stream here), while
+// far misses keep walking on by.
+{
+  const h = {
+    ...platform(-14, 14, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1,
+  };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(0.5, 4, 0.5, 0.5, mulberry32(7));
+  mob.stepRng = () => 0;
+  // Walking north-north-east on a long stride: the stairs sit east,
+  // oblique-ahead, never head-on, and decide never re-fires mid-stride.
+  const hx = 0.5 + Math.sin(0.5) * 30, hz = 0.5 + Math.cos(0.5) * 30;
+  mob.target = { x: hx, z: hz };
+  mob.roam = {
+    mode: "commit", heading: 0.5, target: mob.target, tgt: mob.target,
+    t: 0, span: NO_EXPIRY, runT: 0,
+  };
+  const trace = run(mob, { x: hx, z: hz }, 900);
+  assert.ok(trace.some((p) => p.step), "encounter: the passing flight is drawn mid-stride");
+  assert.ok(minY(trace) <= 1 + 1e-3, "encounter: the flight walks down the treads");
+}
+console.log("PASS encounter");
 
 // --- no step commit mid-air: falling mobs do not re-decide onto stairs.
 {

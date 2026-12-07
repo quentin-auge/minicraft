@@ -361,8 +361,9 @@ export const LIQUID_REARM_T = 1.5;
 // watches targetless tops.
 export const LIQUID_YIELD_T = 5;
 // Wet commitment: the body overlaps liquid it cannot freely float on —
-// either the true surface stands above the shared window (a tall column
-// to rise), or the natural float level has no headroom (a lidded drift:
+// either the true surface stands above the step-up window (a tall column
+// to rise: water height above the feet beyond stepUp belongs to the regime,
+// never to commits), or the natural float level has no headroom (a lidded drift:
 // the lid, not the surface, owns the ride, so the body never reaches the
 // arm line by itself). A body already free-floating at its surface (pool,
 // rim, open bank) is pool business and never commits: the headroom read,
@@ -381,7 +382,7 @@ export function liquidWetCommit(mob, floating = null) {
   const ts = liquidSurfaceTopAt(mob.pos.x, mob.pos.z, mob.hw, mob.pos.y)
     ?? liquidTouchSurface(mob);
   if (ts == null) return false;
-  if (ts > mob.pos.y + 1 + LIQUID_SWIM_EPS) return true;
+  if (ts > mob.pos.y + (mob.stepUp ?? 1) + LIQUID_SWIM_EPS) return true;
   return liquidLidOver(mob, ts);
 }
 
@@ -402,11 +403,11 @@ function shaftNewcomer(mob, span) {
   return mob.pos.y <= span.bottom + 1 + LIQUID_SWIM_EPS;
 }
 // Lateral-entry trigger: tall liquid only. Pools, lake rims, and shallow
-// banks (surface within the shared ±1 window) keep the legacy contact
+// banks (surface within the step-up window) keep the legacy contact
 // lottery in transitions.js/mover.js; walls and columns standing above it
 // arm this regime instead, so the pool rules never change.
 //   dry: a frontal-cone probe ahead touches liquid whose surface stands
-//   above the shared window (a wall/column face, never a pool rim);
+//   above the step-up window (a wall/column face, never a pool rim);
 //   wet: the body commits through liquidWetCommit above (tall column or
 //   lidded drift — pool floaters at the surface level never arm).
 // Returns {wet, qx?, qz?} or null.
@@ -424,7 +425,7 @@ export function liquidEntryProbe(mob, floating = null, peers = null) {
       const pz = mob.pos.z + Math.cos(yaw) * (mob.hw + LIQUID_PROBE_AHEAD);
       if (!liquidOverlapAt(px, mob.pos.y, pz, 0.05, mob.h)) continue;
       const surface = liquidSurfaceTopBelow(px, pz, 0.05, mob.pos.y + mob.h + 1);
-      if (surface == null || surface <= mob.pos.y + 1 + LIQUID_SWIM_EPS) continue;
+      if (surface == null || surface <= mob.pos.y + (mob.stepUp ?? 1) + LIQUID_SWIM_EPS) continue;
       // Entry metering (ground queue): a shaft only holds so many rungs —
       // when the neighborhood ahead is full, the newcomer waits outside
       // where the full ground avoidance still runs instead of piling in.
@@ -606,15 +607,7 @@ export const EXIT_ANGLE_W = 1.5;
 export const EXIT_AVOID_HALF = Math.PI / 8;
 export const EXIT_AVOID_T = 3.0;
 
-// Distance along yaw until the body leaves the liquid over a real landing
-// at its current level (core and nose dry), or null when a wall or a lid
-// shuts the way first, no landing exists, or the exit lies out of range.
-export function liquidExitRay(mob, yaw, range = EXIT_PLAN_RANGE) {
-  const r = liquidRayVerdict(mob, yaw, range);
-  return r.kind === "exit" ? r.d : null;
-}
-
-// The march behind liquidExitRay, with its verdict: "exit" (dry over a real
+// March out from the body and classify the way: "exit" (dry over a real
 // landing at d), "open" (still in liquid at the range: open water ahead),
 // or "blocked" (a wall or a lid shuts the way, or the exit has no landing).
 export function liquidRayVerdict(mob, yaw, range = EXIT_PLAN_RANGE) {

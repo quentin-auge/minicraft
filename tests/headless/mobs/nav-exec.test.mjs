@@ -668,4 +668,155 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
   assert.equal(mob.nav, null);
 }
 
+// --- step up/down parity (execution): the nav climbs what a yellow flight walks ---
+// Same geometries as the plan matrix, driven through the real mover: the
+// nav must arrive wherever the step scan draws (1/2/3-long straight
+// flights both ways, the void-flank diagonal both ways).
+function buildHillExec(L) {
+  resetWorld("over");
+  setDimension("over");
+  for (let x = -8; x <= 14 + 3 * L; x++) for (let z = -8; z <= 8; z++) {
+    let s = 4;
+    for (let i = 0; i < 3; i++) if (x >= 3 + i * L && x < 3 + (i + 1) * L) s = 5 + i;
+    for (let y = 0; y < s; y++) setBlock(x, y, z, STONE);
+  }
+}
+function runStair(mob, tx, tz, maxTicks = 3000) {
+  let maxY = mob.pos.y, minY = mob.pos.y, ticks = 0;
+  for (; ticks < maxTicks; ticks++) {
+    tickFarmMob(mob, DT, () => ({ x: tx, z: tz }), mob.rand, null);
+    maxY = Math.max(maxY, mob.pos.y);
+    minY = Math.min(minY, mob.pos.y);
+    if (!mob.nav) break;
+  }
+  return { ticks, maxY, minY, arrived: !mob.nav };
+}
+function climbMob(x, y, z, yaw, kind = "pig") {
+  const mob = makeMob(x, y, z, yaw, kind);
+  mob.stepUp = 1;
+  mob.rand = mulberry32(7);
+  return mob;
+}
+{
+  // 1-long treads up: the lip-scramble chains tread to tread.
+  // Biggest snout first (cow): if it threads the lips, every mob does.
+  buildHillExec(1);
+  for (const kind of ["cow", "pig"]) {
+    const up = climbMob(0.5, 4, 0.5, Math.PI / 2, kind);
+    assert.ok(assignNav(up, createTarget("block", { x: 5, y: 6, z: 0 }), { capabilities: CAPS }), `exec L1 up (${kind}): a path exists`);
+    const r = runStair(up, 18.5, 0.5);
+    assert.ok(r.arrived, `exec L1 up (${kind}): the nav arrives (${r.ticks} ticks)`);
+    assert.ok(r.maxY >= 7 - 1e-3, `exec L1 up (${kind}): climbs all three lips to the top (${r.maxY.toFixed(2)})`);
+    assertClean(up, `exec L1 up (${kind})`);
+  }
+}
+{
+  // Misaligned starts: the mob faces the rise before hopping instead of
+  // grinding into it — the drive steers to the dock bearing (not the
+  // plan heading) while a climb waits on alignment, so dock and drive
+  // agree and the first hop fires instead of tripping the stall clocks.
+  buildHillExec(2);
+  const starts = [
+    [0.5, 0.5, 0, "90off"],
+    [0.5, 0.5, -Math.PI / 2, "180off"],
+    [0.5, 1.3, Math.PI / 2, "offset"],
+  ];
+  for (const [sx, sz, syaw, label] of starts) {
+    const mob = climbMob(sx, 4, sz, syaw);
+    assert.ok(assignNav(mob, createTarget("block", { x: 7, y: 6, z: 0 }), { capabilities: CAPS }), `exec face-up (${label}): a path exists`);
+    const r = runStair(mob, 18.5, 0.5);
+    assert.ok(r.arrived, `exec face-up (${label}): the nav arrives (${r.ticks} ticks)`);
+    assert.ok(r.maxY >= 7 - 1e-3, `exec face-up (${label}): climbs to the top (${r.maxY.toFixed(2)})`);
+    assertClean(mob, `exec face-up (${label})`);
+  }
+}
+{
+  // 2-long treads, up then down the same hill.
+  buildHillExec(2);
+  const up = climbMob(0.5, 4, 0.5, Math.PI / 2);
+  assert.ok(assignNav(up, createTarget("block", { x: 7, y: 6, z: 0 }), { capabilities: CAPS }), "exec L2 up: a path exists");
+  const rUp = runStair(up, 18.5, 0.5);
+  assert.ok(rUp.arrived, `exec L2 up: the nav arrives (${rUp.ticks} ticks)`);
+  assert.ok(rUp.maxY >= 7 - 1e-3, `exec L2 up: climbs to the top (${rUp.maxY.toFixed(2)})`);
+  assertClean(up, "exec L2 up");
+  const down = climbMob(8.5, 7, 0.5, -Math.PI / 2);
+  assert.ok(assignNav(down, createTarget("block", { x: 0, y: 3, z: 0 }), { capabilities: CAPS }), "exec L2 down: a path exists");
+  const rDown = runStair(down, 0.5, 0.5);
+  assert.ok(rDown.arrived, `exec L2 down: the nav arrives (${rDown.ticks} ticks)`);
+  assert.ok(Math.abs(down.pos.y - 4) <= 0.5, `exec L2 down: ends at the foot (${down.pos.y.toFixed(2)})`);
+  assertClean(down, "exec L2 down");
+}
+{
+  // 3-long treads up: the dock range still catches the next riser.
+  buildHillExec(3);
+  const up = climbMob(0.5, 4, 0.5, Math.PI / 2);
+  assert.ok(assignNav(up, createTarget("block", { x: 11, y: 6, z: 0 }), { capabilities: CAPS }), "exec L3 up: a path exists");
+  const r = runStair(up, 18.5, 0.5);
+  assert.ok(r.arrived, `exec L3 up: the nav arrives (${r.ticks} ticks)`);
+  assert.ok(r.maxY >= 7 - 1e-3, `exec L3 up: climbs to the top (${r.maxY.toFixed(2)})`);
+  assertClean(up, "exec L3 up");
+}
+{
+  // Void-flank diagonal, up and back down the same way.
+  resetWorld("over");
+  setDimension("over");
+  for (let y = 0; y < 4; y++) setBlock(0, y, 0, STONE);
+  for (let y = 0; y < 5; y++) { setBlock(1, y, 1, STONE); setBlock(2, y, 1, STONE); }
+  const up = climbMob(0.5, 4, 0.5, Math.PI / 4);
+  assert.ok(assignNav(up, createTarget("block", { x: 2, y: 4, z: 1 }), { capabilities: CAPS }), "exec diag up: a path exists");
+  const rUp = runStair(up, 2.5, 1.5);
+  assert.ok(rUp.arrived, `exec diag up: the nav arrives (${rUp.ticks} ticks)`);
+  assert.ok(rUp.maxY >= 5 - 1e-3, `exec diag up: climbs the corner (${rUp.maxY.toFixed(2)})`);
+  assertClean(up, "exec diag up");
+  const down = climbMob(2.5, 5, 1.5, -3 * Math.PI / 4);
+  assert.ok(assignNav(down, createTarget("block", { x: 0, y: 3, z: 0 }), { capabilities: CAPS }), "exec diag down: a path exists");
+  const rDown = runStair(down, 0.5, 0.5);
+  assert.ok(rDown.arrived, `exec diag down: the nav arrives (${rDown.ticks} ticks)`);
+  assertClean(down, "exec diag down");
+}
+
+// --- step up with peers crowding the stair head (parity execution) ---
+// Three peers mill around the first riser and hold the climber back; the
+// pursuit carrot then parks against the riser face (no fitting stance,
+// null datum) while the mob grinds. The dock reads the next planned rise
+// instead, so the mob hops out of the scrum rather than grinding until
+// unstick drops the plan. Deterministic seeds: the same rig releases the
+// nav at the riser without the dock-aim read.
+{
+  resetWorld("over");
+  setDimension("over");
+  const prof = (x) => x === 3 || x === 4 ? 5 : x === 5 || x === 6 ? 6
+    : x === 7 || x === 8 ? 7 : x === 9 || x === 10 ? 6 : x === 11 || x === 12 ? 5 : 4;
+  for (let x = -6; x <= 20; x++) for (let z = 0; z <= 1; z++) {
+    for (let y = 0; y < prof(x); y++) setBlock(x, y, z, STONE);
+  }
+  for (let x = -6; x <= 20; x++) for (const z of [-1, 2]) for (let y = 0; y <= 10; y++) setBlock(x, y, z, STONE);
+  const mob = climbMob(0.5, 4, 0.5, Math.PI / 2);
+  mob._peerIdx = 0;
+  const peers = [[1.5, 0.2, 0, 101], [2.0, 1.3, 2, 102], [0.0, 1.0, 1, 103]].map(([x, z, yaw, seed], i) => {
+    const p = climbMob(x, 4, z, yaw);
+    p.rand = mulberry32(seed);
+    p._peerIdx = i + 1;
+    return p;
+  });
+  const all = [mob, ...peers];
+  assert.ok(assignNav(mob, createTarget("block", { x: 16, y: 3, z: 0 }), { capabilities: CAPS }), "exec peers up: a path exists");
+  let maxY = 4, ticks = 0;
+  for (; ticks < 2500 && mob.nav; ticks++) {
+    const grid = buildMobGrid(all);
+    for (const m of all) {
+      const ps = all.filter((o) => o !== m);
+      if (m === mob) tickFarmMob(m, DT, () => ({ x: 16.5, z: 0.5 }), m.rand, ps, grid);
+      else tickFarmMob(m, DT, () => ({
+        x: 1.5 + Math.sin(ticks / 37 + m._peerIdx) * 1.5,
+        z: 0.5 + Math.cos(ticks / 29 + m._peerIdx) * 0.8,
+      }), m.rand, ps, grid);
+    }
+    maxY = Math.max(maxY, mob.pos.y);
+  }
+  assert.ok(!mob.nav, `exec peers up: the nav arrives (${ticks} ticks)`);
+  assert.ok(maxY >= 7 - 1e-3, `exec peers up: climbs out of the scrum (${maxY.toFixed(2)})`);
+  assertClean(mob, "exec peers up");
+}
+
 console.log("nav-exec.test.mjs: ALL PASS");

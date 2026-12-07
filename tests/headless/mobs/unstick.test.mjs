@@ -138,7 +138,7 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
 }
 
 // --- bank-veto ------------------------------------------------------------
-// A dry mob holding "don't dive" whose centre hangs over the water column
+// A dry mob holding "don't enter" whose centre hangs over the water column
 // (a bank slide left it there, footprint still on the bank) may step back
 // off; the nose still refuses heading further in.
 {

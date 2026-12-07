@@ -16,11 +16,11 @@ export const FARM_WALK_DIVISOR = 2.2;
 // Quadruped body plan, in body-length units straight from master's pig/cow
 // builders: a new farm animal is data here, never a builder fork.
 // drop is the deepest legal step down, stepUp the highest legal step UP
-// (0 for every walker today — the jump capability will raise it together
-// with its jump velocity).
+// (1 for every walker: stairs climb like they descend, through the
+// generalized step hop; jumpers will raise it further with its velocity).
 export const LIVESTOCK_SPECS = {
   pig: {
-    hw: 0.32, h: 0.92, drop: 1, stepUp: 0,
+    hw: 0.32, h: 0.92, drop: 1, stepUp: 1,
     body: { size: [0.86, 0.62, 1.16], at: [0, 0.6, 0] },
     head: { size: [0.52, 0.52, 0.46], at: [0, 0.76, 0.68] },
     snout: { size: [0.3, 0.2, 0.14], at: [0, 0.68, 0.94] },
@@ -30,7 +30,7 @@ export const LIVESTOCK_SPECS = {
     colors: { body: 0xf2aeb2, leg: 0x8f5a5e, snout: 0xd98286 },
   },
   cow: {
-    hw: 0.32, h: 1.3, drop: 1, stepUp: 0,
+    hw: 0.32, h: 1.3, drop: 1, stepUp: 1,
     body: { size: [0.9, 0.72, 1.26], at: [0, 0.78, 0] },
     spots: [
       { size: [0.28, 0.02, 0.32], at: [0.12, 1.15, -0.18] },
@@ -148,7 +148,8 @@ export function pickPenSpawns(pen, cellAt) {
 // drop is a vertical air wall — impassable like solid, treated as such by
 // the mover. Pure and headless-testable.
 //
-// stepUp is the height the kind may step UP (0 for every walker today);
+// stepUp is the height the kind may step UP (1 for farm walkers: stairs
+// climb like they descend, through the generalized step hop below);
 // the jump capability (registry.js) will raise it together with jumpV, so
 // the predicate needs no fork when the first jumper ships.
 //

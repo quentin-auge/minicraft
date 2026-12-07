@@ -11,6 +11,7 @@
 //    arrive, no body contact at all (without the bend they press snout to
 //    snout for over a second).
 //  - hop-lift: a swimmer pressed against a rim level with the water hops out
+//    (direct clearance arc, or lift-then-go when pressed under an overhang)
 //    with a lift-then-go arc that never cuts into the rim.
 //  - modes: mobMode labels, strongest owner first.
 import assert from "node:assert/strict";
@@ -144,9 +145,9 @@ function pin(mob, target) {
   const mob = makeFarmMob("pig", 3 - 0.33, feet, 0.5, Math.PI / 2, 10);
   const hop = shoreExitTarget(mob, 1, 0);
   assert.ok(hop != null, "hop-lift: the pressed swimmer has an exit");
-  assert.ok(hop.delay > 0, `hop-lift: lift-then-go arc (delay ${hop.delay?.toFixed(3)})`);
+  assert.ok(hop.delay >= 0, `hop-lift: clearance arc (delay ${hop.delay?.toFixed(3)})`);
   mob.hop = hop;
-  for (let t = 0; t < 60 && mob.hop; t++) {
+  for (let t = 0; t < 200 && mob.hop; t++) {
     stepShoreHop(mob, DT / 4);
     assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h), `hop-lift: arc clear @${t}`);
   }

@@ -42,12 +42,15 @@
 // deterministic backstop after a refused or empty violet scan): the passage
 // opens with no approach walk.
 import { ENTRY_P, ENTRY_SCAN_T, ENTRY_TIMEOUT, ENTRY_COOL_T, CARDINALS, findEntries, dirVec, snapCardinal, isTwoWideMouth, mouthPairCells, mouthKey, mouthCellKey } from "./corridor.js";
-import { makeCellFree, makeCellSolid, makeCellSolidTall, dropLane, NO_EXPIRY, segmentWalkable, mobFloatDrive, isBankSlot } from "./step.js";
+import { makeCellFree, makeCellSolid, makeCellSolidTall, dropLane, NO_EXPIRY, segmentWalkable, mobFloatDrive, commitStanceCellY, datumCellAt, levelFreeAt, levelSolidAt, effStepUp } from "./step.js";
 import { roamSpan, ARRIVE_D, SPAN_MAX, exitMouth } from "./roam.js";
 import { navOnPath } from "./nav.js";
 
 // Deciding mob per passage (mouth cell, or cell pair for 2-wide),
-// dimension-scoped: block keys collide across dimensions.
+// dimension-scoped: block keys collide across dimensions. Claims and
+// cooldowns stay level-free on purpose: a bank-level and a level mouth on
+// the same cells are the same doorway, so threading one cools the other
+// and two mobs never draw different floors of the same hole at once.
 const passageClaims = new Map();
 function passageKey(dim, e) {
   if (e.kind === "two") return mouthCellKey(dim, 2, e.bx, e.bz, e.qx, e.qz);
@@ -99,16 +102,16 @@ export function forfeitEntry(mob) {
 // otherwise.
 export const CAPTURE_R = 1.5;
 export const CAPTURE_COS = 0.9;
-// Dock range for a violet bank approach (m): inside it a floating committer
-// stops parading past the mouth, faces the slot and hops onto the bank.
+// Dock range for a violet vertical leg (m): inside it a committer stops
+// parading past the mouth, faces the slot and steps up onto it.
 export const ENTRY_DOCK_R = 2.0;
 function captureTwoWide(mob) {
   if (mob.lane || mob.passage) return false;
   const axis = snapCardinal(mob.yaw);
   // Liquid-blind reads: float-capable mobs thread water-filled mouths with
-  // the same geometry as dry ones. Bank-aware too when actually floating:
-  // a floating mob captures a bank-level door the same way (flanks read at
-  // bank level, like the entry scan).
+  // the same geometry as dry ones. Step mode afloat (datum support incl.
+  // step up/down) so bank-level and sunken mouths draw; flanks read tall
+  // afloat (a bank door cuts two high), single dry.
   const afloat = mobFloatDrive(mob);
   const cellFree = makeCellFree(mob, true, afloat), cellSolid = afloat ? makeCellSolidTall(mob) : makeCellSolid(mob);
   const fx = Math.sin(mob.yaw), fz = Math.cos(mob.yaw);
@@ -200,9 +203,10 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
       return false;
     }
     if (!arrived && !overdue) return true;
-    // Two-phase bank approach, second leg: the water approach is reached —
-    // face the bank slot and walk it (the dock-and-hop in the mover owns
-    // the hop from here). The commit, claim and cooldowns survive.
+    // Two-phase violet, second leg: the approach cell is reached — face the
+    // slot and step onto it (the dock-and-hop in the mover owns the hop for
+    // step-up legs; step-down legs walk off and fall). The commit, claim and
+    // cooldowns survive.
     if (arrived && r.slotPend) {
       const s = r.slotPend;
       r.slotPend = null;
@@ -271,18 +275,21 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
   // axis, otherwise head-on to the facing is enough (the facing filter
   // below re-checks it for every pick). Mouths preempt
   // unconditionally (a corridor genuinely continuing takes over).
-  // Wanderers and roam commits take both. Liquid-blind reads so a mouth
-  // through water detects like a dry one; bank-aware too when actually
-  // floating (bank=true) so a floating mob draws a bank-level mouth it will
-  // hop onto — dry scans keep the exact legacy geometry (wall tops never
-  // read as mouth rows). Flanks stay solid-only.
-  const liveWet = ctx.floating === true && mobFloatDrive(mob);
-  // Bank-aware only when truly floating below the bank: dry scans (and dry
-  // poses) keep the exact legacy geometry — wall tops never read as mouth
-  // rows. Flanks read tall then: a bank door cuts a two-high wall (deck
-  // plus wall) — pool stones and open shorelines never count as door
-  // flanks, so floating grazes keep parading instead of drawing.
-  const found = findEntries(mob.pos.x, mob.pos.z, makeCellFree(mob, true, liveWet), liveWet ? makeCellSolidTall(mob) : makeCellSolid(mob));
+  // Wanderers and roam commits take both. Level-aware liquid-blind scan:
+  // pattern rows (mouth, depth, flanks) read at each candidate floor
+  // within the step windows around the commit datum, so bank-level, sunken
+  // and tall-water mouths draw like dry ones; the open approach always
+  // reads at the mob's own level (walk the approach first, then step).
+  // Flanks read solid-only at the candidate floor — a bank door (+1, deck
+  // plus wall) counts, open shores and lone stones never do. Non-capable
+  // mobs keep the dry wall rule inside levelFreeAt.
+  const cur = commitStanceCellY(mob);
+  const up = effStepUp(mob), down = (mob.maxDrop ?? 1) + 1;
+  const levels = [];
+  for (let lv = cur - down; lv <= cur + up; lv++) levels.push(lv);
+  const patFree = (bx, bz, lv) => levelFreeAt(mob, bx, bz, lv ?? cur);
+  const patSolid = (bx, bz, lv) => levelSolidAt(mob, bx, bz, lv ?? cur);
+  const found = findEntries(mob.pos.x, mob.pos.z, patFree, patSolid, { levels, approachLevel: cur });
   if (found.length === 0) return false;
   // Head-on only: a mouth behind the facing is never drawn — this is what
   // lets a mob walk out of a mouth instead of instantly turning back in
@@ -340,15 +347,22 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
     // already on top of a 2-wide is captured outright (see above).
     return captureTwoWide(mob);
   }
-  // Two-phase violet for floating bank approaches: the slot sits a hop
-  // above the swim feet, so the commit first walks the water approach cell
-  // on the corridor axis (head-on), then hops onto the slot from there —
-  // like a normal 1-wide turn-in with a jump on top. Same rule 1-wide and
-  // 2-wide alike; water and level slots keep the direct single-phase walk.
+  // Two-phase violet for a vertical leg the direct walk cannot take: the
+  // slot sits a step up or down from the datum (bank top, stair tread,
+  // sunken water, submerged flight) with no walkable line to it, so the
+  // commit first walks the approach cell on the corridor axis (head-on),
+  // then steps onto the slot from there — like a normal 1-wide turn-in
+  // with a step on top. Walkable directs stay single-phase head-on (the
+  // dock-and-hop in the mover owns the hop from the straight push — a
+  // detour would give the wall ride time to latch the nose and parade past
+  // the mouth). Same rule 1-wide and 2-wide alike, wet or dry; level slots
+  // keep the direct single-phase walk.
   let commitTarget = target, slotPend = null;
-  const liveWetDraw = liveWet && isBankSlot(mob, target.x, target.z) &&
-    !segmentWalkable(mob, mob.pos.x, mob.pos.z, target.x, target.z);
-  if (liveWetDraw) {
+  const curCell = commitStanceCellY(mob);
+  const targetCell = datumCellAt(mob, target.x, target.z);
+  const stepped = targetCell != null && targetCell !== curCell
+    && !segmentWalkable(mob, mob.pos.x, mob.pos.z, target.x, target.z);
+  if (stepped) {
     const appr = { x: pick.x - sax, z: pick.z - saz };
     if (segmentWalkable(mob, mob.pos.x, mob.pos.z, appr.x, appr.z)) {
       commitTarget = appr; slotPend = target;

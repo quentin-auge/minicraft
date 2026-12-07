@@ -135,12 +135,12 @@ console.log(`PASS dwell-hold (${dwellS.toFixed(2)} s)`);
 fresh();
 floor(-10, -10, 10, 10);
 wet(0, 1, 0);
-// Wall all eight neighbours (sides + corners): no stance slot stands,
-// top is never an option.
-setBlock(-1, 1, 0, STONE); setBlock(1, 1, 0, STONE);
-setBlock(0, 1, -1, STONE); setBlock(0, 1, 1, STONE);
-setBlock(-1, 1, -1, STONE); setBlock(1, 1, -1, STONE);
-setBlock(-1, 1, 1, STONE); setBlock(1, 1, 1, STONE);
+// Wall all eight neighbours (sides + corners) two high: no stance slot
+// stands at the block's level or a step-up above it, and the top stays
+// out of reach too.
+for (const [ox, oz] of [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+  setBlock(ox, 1, oz, STONE); setBlock(ox, 2, oz, STONE);
+}
 const stuck = makeMob(-4.5, 1, 0.5, 44);
 for (let t = 0; t < 120; t++) stepAll([stuck]);
 assert.ok(!stuck._soakQueue, "sealed: no mob is assigned");
@@ -150,7 +150,7 @@ assert.equal(variantAt(0, 1, 0), "wet_water", "sealed: still soaked-marked");
 console.log("PASS sealed-give-up-stays-pending");
 
 // --- opening the world retries the pending block ---
-setBlock(1, 1, 0, AIR); // worldRevision bumps: the retry gate reopens
+setBlock(1, 1, 0, AIR); setBlock(1, 2, 0, AIR); // worldRevision bumps: the retry gate reopens
 let assigned = false;
 for (let t = 0; t < 120; t++) {
   stepAll([stuck]);
@@ -527,9 +527,10 @@ wet(-27, 1, 11); // B: behind-west off the path, no swap at stacking
 for (let t = 0; t < 10; t++) stepAll([wl]);
 assert.ok(wl._soakQueue?.length === 2, "wallswap: stacked");
 assert.equal(wl._soakQueue[0].x, -10, "wallswap: H stays head before the wall");
-// Wall between the mob and H (open ends far north/south): H stays
+// Wall between the mob and H (open ends far north/south, two high so it
+// stays a wall with step-up walkers): H stays
 // reachable around the end, B keeps open ground behind the mob.
-for (let z = -6; z <= 6; z++) setBlock(-12, 1, z, STONE);
+for (let z = -6; z <= 6; z++) { setBlock(-12, 1, z, STONE); setBlock(-12, 2, z, STONE); }
 let swappedAt = -1;
 for (let t = 0; t < 120 && swappedAt < 0; t++) {
   stepAll([wl]);
@@ -561,9 +562,10 @@ wet(8, 1, 0); // B: far east, no swap at stacking
 for (let t = 0; t < 10; t++) stepAll([sd]);
 assert.ok(sd._soakQueue?.length === 2, "sealswap: stacked");
 assert.equal(sd._soakQueue[0].x, -10, "sealswap: H stays head before the seal");
-// Seal H on all eight neighbours after stacking: unreachable, still soaked.
+// Seal H on all eight neighbours after stacking (two high, so no stance
+// at the block's level or a step-up above it): unreachable, still soaked.
 for (const [sx, sz] of [[-11, 0], [-9, 0], [-10, -1], [-10, 1],
-    [-11, -1], [-11, 1], [-9, -1], [-9, 1]]) setBlock(sx, 1, sz, STONE);
+    [-11, -1], [-11, 1], [-9, -1], [-9, 1]]) { setBlock(sx, 1, sz, STONE); setBlock(sx, 2, sz, STONE); }
 let tookB = -1;
 for (let t = 0; t < 120 && tookB < 0; t++) {
   stepAll([sd]);
@@ -710,9 +712,10 @@ stepAll([exc]);
 wet(4, 1, 0);
 for (let t = 0; t < 10; t++) stepAll([exc]);
 assert.ok(exc._soakQueue?.length === 2, "exclude: stacked");
-// Seal B before A dries: the recompute at A's drying must exclude it.
+// Seal B before A dries: the recompute at A's drying must exclude it
+// (two high, so no stance at its level or a step-up above it).
 for (const [sx, sz] of [[3, 0], [5, 0], [4, -1], [4, 1],
-    [3, -1], [3, 1], [5, -1], [5, 1]]) setBlock(sx, 1, sz, STONE);
+    [3, -1], [3, 1], [5, -1], [5, 1]]) { setBlock(sx, 1, sz, STONE); setBlock(sx, 2, sz, STONE); }
 for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([exc]);
 assert.ok(variantAt(0, 1, 0) == null, "exclude: A dried");
 // Exclusion lands when the pivot ends and the head assign fails.
@@ -726,7 +729,7 @@ assert.equal(soakPending("over").length, 1, "exclude: sealed B stays pending");
 assert.ok(!exc._soakQueue, "exclude: nobody re-takes sealed B");
 // Open B with spin room: the east face needs its flanking diagonals clear
 // to turn 360° (a lone side cell wedged between walls stays ineligible).
-setBlock(5, 1, 0, AIR);
+setBlock(5, 1, 0, AIR); setBlock(5, 2, 0, AIR);
 const near2 = makeMob(6.5, 1, 0.5, 304);
 let took = null;
 for (let t = 0; t < 300 && !took; t++) {
@@ -1072,11 +1075,13 @@ console.log("PASS pressed-arrival");
 
 // --- pressed fallback: planner refused (low slab roof over the stance),
 // the pressed mob is assigned directly with no nav, faces and dries ---
+// (Walls two high: with step-up walkers a 1-high ring is walkable wall-top,
+// so the seal — and the planner refusal — needs the second storey.)
 fresh();
 floor(-10, -10, 10, 10);
 wet(0, 1, 0);
 for (const [sx, sz] of [[1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
-  setBlock(sx, 1, sz, STONE); // every stance but west sealed
+  setBlock(sx, 1, sz, STONE); setBlock(sx, 2, sz, STONE); // every stance but west sealed
 }
 setBlock(-1, 2, 0, STONE); // slab roof over the west stance: no headroom, no plan
 const roof = makeMob(-1.04, 1, 0.5, 704); // pressed against the west stance
@@ -1100,7 +1105,7 @@ fresh();
 floor(-10, -10, 10, 10);
 wet(0, 1, 0);
 for (const [sx, sz] of [[-1, 0], [1, 0], [0, -1], [0, 1],
-    [-1, -1], [-1, 1], [1, -1], [1, 1]]) setBlock(sx, 1, sz, STONE); // A sealed
+    [-1, -1], [-1, 1], [1, -1], [1, 1]]) { setBlock(sx, 1, sz, STONE); setBlock(sx, 2, sz, STONE); } // A sealed two high
 wet(5, 1, 0); // B open, queued behind A
 const fairM = makeMob(-4.5, 1, 0.5, 801);
 let fairTook = -1;
@@ -1145,7 +1150,7 @@ floor(-10, -10, 10, 10);
 wet(0, 1, 0);
 for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
   if (Math.max(Math.abs(x), Math.abs(z)) !== 2) continue;
-  setBlock(x, 1, z, STONE); // sealed ring, stances only inside
+  setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); // sealed ring two high, stances only inside
 }
 const tp = makeMob(10.5, 1, 0.5, 804);
 for (let t = 0; t < 10; t++) stepAll([tp]);
@@ -1203,7 +1208,7 @@ floor(-10, -10, 10, 10);
 wet(0, 1, 0);
 for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
   if (Math.max(Math.abs(x), Math.abs(z)) !== 2) continue;
-  setBlock(x, 1, z, STONE); // sealed ring, stances only inside
+  setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); // sealed ring two high, stances only inside
 }
 const gd = makeMob(10.5, 1, 0.5, 807);
 for (let t = 0; t < 10; t++) stepAll([gd]);
@@ -1264,7 +1269,7 @@ floor(-60, -60, 60, 60);
 wet(0, 1, 0);
 for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
   if (Math.max(Math.abs(x), Math.abs(z)) !== 2) continue;
-  setBlock(x, 1, z, STONE);
+  setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE);
 }
 const rp = makeMob(10.5, 1, 0.5, 809);
 let rpFailsAt = -1;
@@ -1283,11 +1288,10 @@ const repeatMs = performance.now() - rt0;
 assert.ok(repeatMs < 150, `repeat: retries cost nothing (${repeatMs.toFixed(1)} ms for 5 ticks)`);
 console.log("PASS repeat-cheap");
 
-// --- border stance: a block whose only face slot sits past the level
-// walls never assigns (the executor could never centre there) — honest
-// pending, no wedged nav, retries cost nothing. The wall is the outer
-// face of the edge columns, so the honest case is a slot one column
-// further out; a slot ON the edge columns assigns (see border-face).
+// --- border stance: the face slot past the old wall line is reached over
+// the wall top (step-up walkers climb 1-high walls) and the block dries —
+// no wedged nav, no invisible-wall pacing (pre-wall-fix this assigned then
+// wedged at the invisible wall forever).
 fresh();
 floor(80, -8, 97, 8);
 wet(96, 1, 0);
@@ -1299,13 +1303,13 @@ setBlock(95, 1, -1, STONE);
 setBlock(97, 1, 1, STONE);
 setBlock(97, 1, -1, STONE);
 const bw = makeMob(85.5, 1, 0.5, 810);
-for (let t = 0; t < 150; t++) stepAll([bw]);
-assert.ok(!bw._soakQueue, "border: never assigned");
-assert.ok(!bw.nav, "border: no nav to wedge on");
-assert.equal(soakPending("over").length, 1, "border: stays honestly pending");
-assert.ok(variantAt(96, 1, 0) != null, "border: block stays soaked");
-assert.ok((soakPending("over")[0]?.fails ?? 0) >= 1, "border: backed off, not spinning");
-console.log("PASS border-honest");
+let bwTopDry = -1;
+for (let t = 0; t < 1500 && variantAt(96, 1, 0) != null; t++) {
+  stepAll([bw]);
+  if (variantAt(96, 1, 0) == null) { bwTopDry = t; break; }
+}
+assert.ok(bwTopDry >= 0, `border: the face slot past the old wall still dries (took ${bwTopDry} ticks)`);
+console.log("PASS border-walltop");
 
 // --- border face slot: the stance past the old wall line is serviceable ---
 // (the wall is the outer face of the edge columns, so the body never
@@ -1328,7 +1332,8 @@ for (let t = 0; t < 1500 && variantAt(95, 1, 0) != null; t++) {
 assert.ok(bwDry >= 0, `border: the face slot past the old wall still dries (took ${bwDry} ticks)`);
 console.log("PASS border-face");
 
-// --- rim-only stances (no step-up): honestly pending, never wedged ---
+// --- rim stances: with step-up the ring top is a stance, so the mob climbs
+// the rim, works the block from the top and dries it — no wedge, no spin ---
 fresh();
 floor(80, -8, 97, 8);
 wet(95, 1, 0);
@@ -1341,13 +1346,13 @@ setBlock(94, 1, -1, STONE);
 setBlock(96, 1, 1, STONE);
 setBlock(96, 1, -1, STONE);
 const rm = makeMob(85.5, 1, 0.5, 812);
-for (let t = 0; t < 150; t++) stepAll([rm]);
-assert.ok(!rm._soakQueue, "rim: never assigned without step-up");
-assert.ok(!rm.nav, "rim: no nav to wedge on");
-assert.equal(soakPending("over").length, 1, "rim: stays honestly pending");
-assert.ok(variantAt(95, 1, 0) != null, "rim: block stays soaked");
-assert.ok((soakPending("over")[0]?.fails ?? 0) >= 1, "rim: backing off, not spinning");
-console.log("PASS rim-honest");
+let rimDry = -1;
+for (let t = 0; t < 1500 && variantAt(95, 1, 0) != null; t++) {
+  stepAll([rm]);
+  if (variantAt(95, 1, 0) == null) { rimDry = t; break; }
+}
+assert.ok(rimDry >= 0, `rim: the ring top works the block (took ${rimDry} ticks)`);
+console.log("PASS rim-walltop");
 
 // --- concave corner mid-map: the mob rounds it and the block dries ---
 fresh();

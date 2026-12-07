@@ -19,8 +19,8 @@
 //
 // Three-free: plain cell math over the voxel store.
 import {
-  groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, liquidSurface, spawnRng, NO_EXPIRY,
-  cellFitsLevel, floatLevelAt,
+  groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, spawnRng, NO_EXPIRY,
+  cellFitsLevel, floatLevelAt, commitStanceCellY, mobFloatDrive,
 } from "./step.js";
 import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
@@ -37,7 +37,15 @@ export const STEP_DIRS = [
 export const STEP_SCAN = 3;
 // Chain window (radians): a continuation must lie within ±90° of the
 // facing the last step was walked with — stairs turn, never reverse.
+// Straight-ahead window: a flight keeps its heading while the stairs
+// continue straight — a nearer side pocket never hijacks it mid-flight.
+// Encounter window: an incidental draw only fires strictly ahead — a
+// side pocket at exactly ±90° sits beside the mob, not ahead of it,
+// and stays the decide's business (a fresh draw on arrival, never a
+// mid-stride hijack).
 export const STEP_TURN_MAX = Math.PI / 2;
+export const STEP_STRAIGHT = 0.15;
+export const STEP_ENCOUNTER_TURN = Math.PI / 2 - 0.05;
 // A stalled step drive (blocked target, e.g. a peer parked on the tread)
 // releases instead of grinding: the next decide re-scans (maybe a fresh
 // 50/50 commit) or walks on.
@@ -195,14 +203,20 @@ function landingHolds(mob, cx, cy, cz) {
 // continuation straight ahead, so a mob never turns onto a side pocket.
 // Whether the landing continues the flight: a fitting same-level neighbour
 // walks on, or another eligible drop/jump lies within scan range of it.
-// The level change itself is checked by the caller.
-function flightContinues(mob, cx, cz, g, climbs) {
+// The level change itself is checked by the caller. The takeoff cell never
+// counts (walking back out is not a flight going on): a lone drop stays a
+// dead end and never draws, even though the mob could climb back out. A +1
+// step counts as continuation only for a flight that arrived climbing (an
+// ascending flight keeps climbing; a drop landing with a +1 way out is a
+// pit, not a staircase — the mob walks on instead of turning into it).
+function flightContinues(mob, cx, cz, g, climbs, exX = null, exZ = null, dlArrival = -1) {
   // A wet landing continues only downward (a real submerged flight), never
   // sideways: flat water is a swim, not a stair — the pool entry stays a
   // roam/lottery affair, never a yellow commit.
   const landingWet = isLiquid(getBlock(cx, Math.floor(g), cz));
   for (const [dx, dz] of STEP_DIRS) {
     const nx = cx + dx, nz = cz + dz;
+    if (nx === exX && nz === exZ) continue;
     const ng = surfaceAt(nx, nz, g);
     if (ng == null) continue;
     if (Math.abs(ng - g) <= 1e-3) {
@@ -213,16 +227,16 @@ function flightContinues(mob, cx, cz, g, climbs) {
       if (landingHolds(mob, nx, ng, nz)) return true;
       continue;
     }
-    if (climbs && ng > g + 1e-3 && Math.abs(ng - g - 1) <= 1e-3) {
+    if (climbs && dlArrival > -1e-3 && ng > g + 1e-3 && Math.abs(ng - g - 1) <= 1e-3) {
       if (landingHolds(mob, nx, ng, nz)) return true;
     }
   }
   return false;
 }
 
-function landingOk(mob, cx, cz, g, climbs, allowEnd = false) {
+function landingOk(mob, cx, cz, g, climbs, allowEnd = false, exX = null, exZ = null, dlArrival = -1) {
   if (!landingHolds(mob, cx, g, cz)) return false;
-  if (flightContinues(mob, cx, cz, g, climbs)) return true;
+  if (flightContinues(mob, cx, cz, g, climbs, exX, exZ, dlArrival)) return true;
   return allowEnd;
 }
 
@@ -279,7 +293,11 @@ function mayEndFlight(turn, via, aheadBlocked, allowEnd) {
 
 // One commit install behind the opportunistic draw and the chain: a step
 // commit owns a lane-less mob (a rail would otherwise keep the servo
-// driving and starve the commit).
+// driving and starve the commit). The mob-level trail remembers where it
+// stepped lately (takeoffs and landings, flight after flight): neither a
+// chain nor a fresh draw steps back onto it, so a wall top surrounded by
+// drops walks through instead of orbiting them, and a fresh draw right
+// after a flight never reverses straight back into it.
 function installStepCommit(mob, found, heading) {
   const target = { x: found.x, z: found.z };
   mob.target = target;
@@ -288,6 +306,11 @@ function installStepCommit(mob, found, heading) {
   mob.lane = null;
   mob.followLine = null;
   mob.turnHold = 0;
+  const trail = [...(mob.stepTrail ?? [])];
+  const here = { x: mob.pos.x, z: mob.pos.z };
+  if (!trail.some((t) => Math.hypot(here.x - t.x, here.z - t.z) < 0.6)) trail.push(here);
+  trail.push({ x: found.x, z: found.z });
+  mob.stepTrail = trail.slice(-8);
   mob.roam = {
     mode: "commit", heading, target, tgt: target, stepY: found.y,
     t: 0, span: NO_EXPIRY, runT: 0, step: true, stallT: 0,
@@ -302,14 +325,16 @@ function installStepCommit(mob, found, heading) {
 // its `via`. Intermediate cells walk flat at L.
 export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false) {
   const cx0 = Math.floor(mob.pos.x), cz0 = Math.floor(mob.pos.z);
-  // The stance level, not the raw feet: a supported mob stands up to 1e-3
-  // above its tread (the support touch tolerance), and measuring an
-  // exact one-block drop from the fractional feet refuses it at a float
-  // epsilon — the staircase then reads as un-walkable at any height. All
-  // callers scan from a supported stance, so the floor is the tread.
-  const L = Math.floor(mob.pos.y + 1e-3);
+  // Stance level from the commit datum, not the raw feet: a floating mob
+  // scans from the middle of its float cell like a walker scans from its
+  // tread, so step down -1 and step up +1 read identically wet or dry.
+  const L = commitStanceCellY(mob);
   const yaw = refYaw ?? mob.yaw;
-  const climbs = (mob.stepUp ?? 0) >= 1;
+  // Step up (ex-climb): registry jumpers climb solid ground; floating mobs
+  // step up through the datum too — dry banks stay violet/hop business, so
+  // yellow steps only climb onto wet landings (buoyancy executes the rise).
+  const afloat = mobFloatDrive(mob);
+  const climbs = (mob.stepUp ?? 0) >= 1 || afloat;
   const aheadBlocked = flightAxisBlocked(mob, cx0, cz0, yaw, L);
   let best = null;
   for (const [dx, dz] of STEP_DIRS) {
@@ -323,9 +348,25 @@ export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = 
       if (g == null) break;
       if (Math.abs(g - L) <= 1e-3) continue;
       const dl = g - L;
-      const isDrop = dl < -1e-3 && Math.abs(dl + 1) <= 1e-3;
-      const isJump = dl > 1e-3 && Math.abs(dl - 1) <= 1e-3 && climbs;
+      // A drop must land below the feet, never just below the datum: a rim
+      // graze lifts the float datum a cell over ground the mob already
+      // stands on, and the flat field around it would read as -1 drops —
+      // no-op commits that own the mob and steer it off its line (e.g. past
+      // a liquid mouth instead of grazing into it). Real descents land
+      // below the feet wet or dry.
+      const isDrop = dl < -1e-3 && Math.abs(dl + 1) <= 1e-3 && g < mob.pos.y - 1e-3;
+      // Dry banks never go yellow afloat (violet + hop owns them): a
+      // floating step up without registry climb only rises onto wet.
+      const wetTarget = isLiquid(getBlock(cx, Math.floor(g), cz));
+      const solidClimbs = (mob.stepUp ?? 0) >= 1;
+      const isJump = dl > 1e-3 && Math.abs(dl - 1) <= 1e-3
+        && (solidClimbs || (afloat && wetTarget));
       if (!isDrop && !isJump) break;
+      // Step trail: never step back onto ground stood on lately — chains
+      // keep their direction instead of orbiting, and a fresh draw right
+      // after a flight never reverses straight back into it.
+      const stepped = mob.stepTrail ?? [];
+      if (stepped.some((t) => Math.hypot(cx + 0.5 - t.x, cz + 0.5 - t.z) < 0.6)) break;
       // A diagonal around a core: the body cannot sweep the corner, so the
       // mob takes it wide (the crossing point clear of the core) and drops
       // onto the tread beyond. The planner reads the same rule.
@@ -336,7 +377,10 @@ export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = 
         via = stair.via;
       }
       const endOk = mayEndFlight(turn, via, aheadBlocked, allowEnd);
-      if (!landingOk(mob, cx, cz, g, climbs, endOk)) break;
+      // First draws never walk back out: the takeoff cell is not a
+      // continuation (a chain owns onward flight, with allowEnd for bottoms).
+      const ex = allowEnd ? null : { x: cx0, z: cz0 };
+      if (!landingOk(mob, cx, cz, g, climbs, endOk, ex?.x ?? null, ex?.z ?? null, dl)) break;
       if (via && !cornerLegFree(mob, via, cx, cz, L)) break;
       const d = Math.hypot(cx + 0.5 - mob.pos.x, cz + 0.5 - mob.pos.z);
       if (!best || d < best.d - 1e-9 ||
@@ -370,10 +414,22 @@ export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = 
 // The standing offer takes it as well — the flight is walked, not ridden
 // as a rail — but it keeps the coin out of it, so the offer never pulls
 // the mob off its line.
-export function maybeStepCommit(mob, rand = Math.random, clearOnly = false) {
-  if (liquidSurface(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h) != null) return false;
-  if (!hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw)) return false;
-  const found = scanStep(mob);
+export function maybeStepCommit(mob, rand = Math.random, clearOnly = false, turnMax = STEP_TURN_MAX) {
+  // Yellow yields to every other commit: violet entries, 2-wide crossings
+  // and latched plans own the mob — a step only draws with no other reason
+  // to walk somewhere. (Callers already offer steps at free-choice points
+  // only; this is the backstop that makes the priority structural.)
+  if (mob.roam?.entry === true || mob.passage != null || mob.nav != null) return false;
+  // Datum stance holds wet or dry: floating counts as supported, so a mob
+  // at the surface draws the same yellow steps as a walker (drops, wet
+  // rises, sunken descents) instead of staying step-blind afloat.
+  const held = hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw) || mobFloatDrive(mob);
+  if (!held) return false;
+  // Fresh draws never reverse the mob (turns past 90° belong to chains,
+  // which own onward flight, and to the unstick escape — never to an
+  // opportunistic draw): a flight that just ended never immediately walks
+  // back into itself.
+  const found = scanStep(mob, STEP_SCAN, turnMax, mob.yaw);
   if (!found) return false;
   const clear = found.turn <= STEP_CLEAR_TURN && found.d <= STEP_CLEAR_DIST;
   const head = found.via != null && found.d <= STEP_CLEAR_DIST;
@@ -388,16 +444,25 @@ export function maybeStepCommit(mob, rand = Math.random, clearOnly = false) {
 
 // Chain on arrival: another eligible drop/jump within scan range and the
 // ±90° window re-commits (deterministic — the stairs own the walk until
-// they run out). A continuation straight ahead keeps the heading: no
+// they run out). Straight first: a flight keeps its heading while the
+// stairs continue straight ahead, and only turns where the flight itself
+// turns (nothing straight to walk on) — a side pocket off the flight
+// never hijacks the chain, exactly like the nav plan never leaves its
+// line for one. A continuation straight ahead keeps the heading: no
 // re-facing, no parasite rotation — straight and diagonal stairs walk
 // without ever turning. Returns false when nothing continues (the caller
 // drops the commit back to regular movement).
 export function chainStepCommit(mob) {
-  const found = scanStep(mob, STEP_SCAN, STEP_TURN_MAX, mob.yaw, true);
+  // Same priority as the draw: a violet, crossing or plan that arrived
+  // mid-flight aborts the flight instead of chaining it.
+  if (mob.roam?.entry === true || mob.passage != null || mob.nav != null) return false;
+  const straight = scanStep(mob, STEP_SCAN, STEP_STRAIGHT, mob.yaw, true);
+  const found = straight ?? scanStep(mob, STEP_SCAN, STEP_TURN_MAX, mob.yaw, true);
   if (!found) return false;
   // Same profile straight ahead: keep walking the line we are on. A face
-  // change here would read as a stutter step mid-flight.
-  const keep = found.turn <= 0.15;
+  // change here would read as a stutter step mid-flight. (Back-tracks are
+  // already filtered by the step trail inside the scan.)
+  const keep = found.turn <= STEP_STRAIGHT;
   installStepCommit(mob, found, keep ? mob.yaw : found.yaw);
   return true;
 }

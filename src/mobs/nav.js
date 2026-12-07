@@ -26,13 +26,14 @@ import { isLiquid } from "../core/blocks.js";
 import { mobXZLimit } from "../world/level.js";
 import {
   groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, floatLevelAt,
-  SHORE_EXIT_EPS, liquidSurface, NO_EXPIRY,
+  SHORE_EXIT_EPS, liquidSurface, NO_EXPIRY, commitStanceCellY, effStepUp,
   diagonalSweepFree, treadWide,
 } from "./step.js";
 import { liquidDriftLevelAt, liquidLandingBelow } from "./liquidcolumn.js";
 import { dropAllowed } from "./livestock.js";
 import { dirVec, normYaw } from "./corridor.js";
 import { cornerCrossing, stairDiagonal, VIA_LEAVE_DROP } from "./stairs.js";
+import { ARRIVE_D } from "./roam.js";
 import { mobType, mobCanFloat } from "./registry.js";
 import { contactGoalTiers, targetCells, targetKind } from "./targets.js";
 
@@ -63,9 +64,9 @@ const DIRS8 = [
   [1, 0], [-1, 0], [0, 1], [0, -1],
   [1, 1], [1, -1], [-1, 1], [-1, -1],
 ];
-// A corner crossing is a detour: the mob walks wide around the core and
-// drops, so it costs more than the straight diagonal and the planner
-// prefers the cardinal way whenever one exists.
+// A corner crossing is a detour: the mob walks wide around the core,
+// so it costs more than the straight diagonal and the planner prefers
+// the cardinal way whenever one exists.
 const STAIR_DETOUR_COST = 0.6;
 
 // One floating step from a plan node: water, dry, or a plain lateral air
@@ -167,8 +168,9 @@ registerTraversalStrategy({
   neighbors: floatWalkNeighbors,
 });
 
-// Ground walk: flat and step-down ground only (never up — walkers have
-// no jump capability yet), dry feet, body and headroom clear. All its
+// Ground walk: flat ground plus step-down and step-up ground within the
+// mob's windows (stairs climb like they descend, through the step hop),
+// dry feet, body and headroom clear. All its
 // cells are dry, so the overlay draws slabs on the level and cubes on
 // changes — the one nav-debug.js rule. Diagonal
 // moves never cut a corner: both orthogonal neighbours must walk from
@@ -193,18 +195,19 @@ registerTraversalStrategy({
       if (!ctx.walkable(node.x + dx, g, node.z + dz)) continue;
       let stair = null;
       if (dx && dz) {
-        // A stair diagonal: the flight turns around a solid corner (a
-        // newel post), and the mob walks the crossing point clear of it
-        // and drops onto the tread beyond. The corner cells do not walk,
-        // so the plain corner rule would refuse the whole staircase.
-        // Only a DROP is a staircase: a flat corner (the end of a wall)
-        // keeps the plain rule, its body would never fit the crossing.
+        // A stair diagonal in either direction: the flight turns around
+        // a solid corner (a newel post), and the mob walks the crossing
+        // point clear of it and steps onto the tread beyond — up as well
+        // as down. The corner cells do not walk, so the plain corner
+        // rule would refuse the whole staircase. A flat diagonal (the
+        // end of a wall) keeps the plain rule, its body would never fit
+        // the crossing.
         //
         // The same rule the step scan reads (stairs.js): the diagonal is
         // walkable whenever the body can sweep the corner, and around a
         // core it takes the crossing point. Both must agree, or the plan
-        // would refuse a staircase the yellow commit walks.
-        if (g < node.y) {
+        // would refuse a staircase the yellow commit climbs.
+        if (g !== node.y) {
           stair = stairDiagonal(ctx.mob, node.x, node.z, dx, dz, node.y);
           if (!stair) continue;
         } else {
@@ -316,7 +319,7 @@ function makeCtx(mob, maxDrop, obstacles = null) {
     maxDrop,
     obstacles,
     // Ground top under a cell, when the step from `fromY` is legal
-    // (never up for a walker, at most maxDrop down).
+    // (at most stepUp up, at most maxDrop down — symmetric windows).
     groundLevel: (x, z, fromY) => {
       const g = groundBelow(x + 0.5, fromY + 1, z + 0.5);
       if (g == null) return null;
@@ -370,6 +373,26 @@ export function peerObstacles(peers, mob) {
     out.push({ x: o.pos.x, z: o.pos.z, r: (o.hw ?? 0.32) + 0.18 });
   }
   return out;
+}
+
+// Next planned stance above the datum: a nav commit chases a pursuit
+// carrot, not a stance — a mob held back (peers) parks its carrot
+// against the riser face where no body fits (null datum) and the dock
+// starves while the mob grinds. The next rise cell is a real stance
+// the planner guaranteed walkable, whatever holds the mob back.
+// Integer levels only (dry ground walk): fractional float-ride nodes
+// are not steps — steering at one would pull a floater off its plan.
+export function nextNavRiseCell(mob, curCell) {
+  const cells = mob.nav?.path;
+  if (!cells) return null;
+  const up = effStepUp(mob);
+  const from = Math.max(0, mob.nav.index ?? 0);
+  for (let j = from; j < cells.length; j++) {
+    const c = cells[j];
+    if (!Number.isInteger(c.y)) continue;
+    if (c.y > curCell + 1e-3 && c.y - curCell <= up + 1e-3) return c;
+  }
+  return null;
 }
 
 // Minimal binary heap (f, then insertion order): deterministic pops, so
@@ -1001,18 +1024,23 @@ export function navOnPath(mob, x, z, radius = 1.2) {
 }
 
 // The stair diagonal the plan takes at the mob's position: the next
-// planned cell is a diagonal DROP. The body must cross that corner
+// planned cell is a diagonal step. The body must cross that corner
 // OBLIQUELY — an axis-separated move would put the core over the void
-// corner and stall there — so the commit targets the landing tread and
-// drives diagonally, exactly as the step commit does.
+// corner and stall there (down) or grind the riser face nose-first
+// (up) — so the commit targets the landing tread and drives diagonally,
+// exactly as the step commit does.
 //
 // The step is the one the mob is STANDING on: a spiral's legs share a
 // footprint one floor apart, so the nearest diagonal is not always the
 // mob's own (it straddles a corner, both are equally near). The takeoff
 // the mob's feet rest on decides it; the nearest one is the fallback.
 //
+// Rises stay dry-only (integer levels): wet fractional nodes keep the
+// legacy float reads, never the stair crossing. Drops keep their exact
+// legacy behaviour, wet or dry.
+//
 // When a solid core stands in the corner (a newel post), the mob walks
-// the crossing point clear of it and drops onto the tread beyond.
+// the crossing point clear of it and steps onto the tread beyond.
 function planStair(nav, mob) {
   const cells = nav.path;
   if (!cells || cells.length < 2) return null;
@@ -1025,9 +1053,11 @@ function planStair(nav, mob) {
     const from = cells[j], to = cells[j + 1];
     const dx = to.x - from.x, dz = to.z - from.z;
     if (!dx || !dz) continue;
-    // Only a DROP is a staircase: a flat diagonal is walked as a plain
-    // diagonal, its body never leaves the level.
-    if (to.y >= from.y) continue;
+    // Only a level change is a staircase: a flat diagonal is walked as
+    // a plain diagonal, its body never leaves the level.
+    if (to.y === from.y) continue;
+    // Rises read integer levels only (dry ground walk — see above).
+    if (to.y > from.y && (!Number.isInteger(from.y) || !Number.isInteger(to.y))) continue;
     // Only the step the mob is at (or just before it).
     const d = Math.hypot((from.x + 0.5) - mob.pos.x, (from.z + 0.5) - mob.pos.z);
     if (d > 1.6) continue;
@@ -1065,25 +1095,31 @@ export function navCommit(mob) {
   if (!nav || !nav.steer) return false;
   if (mob.roam?.entry === true) return false;
   // The stair diagonal the plan takes at the mob's position: the next
-  // planned cell is a diagonal DROP. The body must cross that corner
+  // planned cell is a diagonal step. The body must cross that corner
   // OBLIQUELY — an axis-separated move would put the core over the void
-  // corner and stall there — so the commit targets the landing tread and
-  // drives diagonally, exactly as the step commit does.
+  // corner and stall there (down) or grind the riser face nose-first
+  // (up) — so the commit targets the landing tread and drives diagonally,
+  // exactly as the step commit does.
   const stair = planStair(nav, mob);
   // A core crossing in progress is kept until the mob lands on the tread
   // beyond: the plan republishes its commit every tick, and the crossing
-  // point must survive those republications.
+  // point must survive those republications. Descents end the keep by
+  // falling below the takeoff; ascents would stay above it forever, so
+  // the keep also ends on arrival at the landing stance.
   const cur = mob.roam;
+  const landed = cur && cur.cross === true && cur.land && cur.landY != null &&
+    Math.hypot(cur.land.x - mob.pos.x, cur.land.z - mob.pos.z) < ARRIVE_D + 0.35 &&
+    commitStanceCellY(mob) === cur.landY;
   const crossing = cur && cur.cross === true && cur.via && cur.land &&
-    mob.pos.y > cur.viaY - VIA_LEAVE_DROP
-    ? { via: cur.via, land: cur.land, level: cur.viaY }
+    !landed && mob.pos.y > cur.viaY - VIA_LEAVE_DROP
+    ? { via: cur.via, land: cur.land, level: cur.viaY, landY: cur.landY }
     : null;
   const tx = nav.steer.x, tz = nav.steer.z;
   if (crossing) {
     // The crossing point first, the tread beyond after: the mob steps off
-    // the tread and drops onto it.
+    // the tread and onto it (down through gravity, up through the dock hop).
     return publishNavCommit(mob, crossing.via.x, crossing.via.z,
-      { via: { x: crossing.via.x, z: crossing.via.z }, land: crossing.land, viaY: crossing.level, cross: true });
+      { via: { x: crossing.via.x, z: crossing.via.z }, land: crossing.land, viaY: crossing.level, landY: crossing.landY, cross: true });
   }
   if (!stair) return publishNavCommit(mob, tx, tz);
   // The mob must STAND on the takeoff tread before it crosses the
@@ -1097,9 +1133,9 @@ export function navCommit(mob) {
   }
   if (stair.via) {
     // A core stands in the corner: the mob walks the crossing point
-    // clear of it and drops onto the tread beyond.
+    // clear of it and steps onto the tread beyond.
     return publishNavCommit(mob, stair.via.x, stair.via.z,
-      { via: { x: stair.via.x, z: stair.via.z }, land: stair.land, viaY: stair.from.y, cross: true });
+      { via: { x: stair.via.x, z: stair.via.z }, land: stair.land, viaY: stair.from.y, landY: stair.to.y, cross: true });
   }
   // A clear corner: the body crosses it on the diagonal, and the void
   // it passes over is the way down (not a wall).

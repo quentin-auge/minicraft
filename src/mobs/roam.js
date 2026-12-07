@@ -20,7 +20,7 @@ import {
 import {
   makeStepOk, makeCellFree, makeCellSolid, turnTo, moveClamped, moveVector, driveToward, strideTarget,
   dropLane, TURN_RATE, VIRTUAL_W, NO_EXPIRY, SPIN, descendOk, slideDeflect,
-  segmentWalkable, aabbIntersectsSolid, mobFloatDrive, STRADDLE_POP_VY,
+  segmentWalkable, aabbIntersectsSolid, mobFloatDrive, commitStanceCellY,
 } from "./step.js";
 import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
@@ -931,23 +931,18 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
       ? Math.hypot(r.land.x - mob.pos.x, r.land.z - mob.pos.z) < ARRIVE_D + 0.35
       : Math.hypot(r.target.x - mob.pos.x, r.target.z - mob.pos.z) < ARRIVE_D);
     const arrived = r && r.mode === "commit" && mob.target && near &&
-      (!isStepCommit(mob) || (supported && !floating && Math.abs(mob.pos.y - (r.stepY ?? mob.pos.y)) <= 0.5));
+      (!isStepCommit(mob) || commitStanceCellY(mob) === (r.stepY ?? commitStanceCellY(mob)));
     const expired = r && r.mode && mob.wanderT <= 0;
     // Entry commits never time out into a decide (that U-turns a committed
     // mob): arrival or the ENTRY_TIMEOUT backstop in entryTick closes them.
     const timedOut = r && r.mode && !r.entry && (r.t ?? 0) > (r.span ?? SPAN_MAX);
     let chained = false;
-    if (isStepCommit(mob) && arrived && supported && !floating) {
-      // Step landing: chain onto the next drop/jump when one waits within
-      // ±90° (the commit owns the mob until the stairs run out); else the
-      // commit drops here and regular movement resumes below via decide.
-      if (chainStepCommit(mob)) chained = true;
-      else { mob.roam = null; mob.target = null; }
-    } else if (isStepCommit(mob) && floating && Math.abs(mob.vel?.y ?? 0) <= STRADDLE_POP_VY) {
-      // A step commit ends where buoyancy begins: floating calmly means the
-      // commit delivered — chain from the float level when the submerged
-      // flight continues, else hand back to roam (the float plane owns the
-      // body from here). A ballistic fall/pop keeps flying its locked line.
+    if (isStepCommit(mob) && arrived && (supported || floating)) {
+      // Step landing in datum cells: arrived means standing on the landing
+      // stance (dry tread or float cell), wet or dry alike — chain onto the
+      // next drop/rise within ±90° or hand back to roam. No ballistic
+      // special: mid-air stance never equals the landing cell, so falls and
+      // pops keep flying their locked line until touchdown.
       if (chainStepCommit(mob)) chained = true;
       else { mob.roam = null; mob.target = null; }
     }

@@ -206,12 +206,30 @@ export function pairOpenCells(bx, bz, qx, qz, fx, fz, cellFree) {
     cellFree(bx + 2 * fx, bz + 2 * fz) && cellFree(qx + 2 * fx, qz + 2 * fz);
 }
 
-export function findEntries(px, pz, cellFree, cellSolid) {
+export function findEntries(px, pz, cellFree, cellSolid, opts = {}) {
   const out = [];
   const seen = new Set();
-  const cf = makeCache(cellFree, Math.floor(px), Math.floor(pz));
-  const cs = cellSolid ?? ((bx, bz) => !cf(bx, bz));
+  // Level-aware scan: pattern rows (mouth, depth, flanks) read at each
+  // candidate floor level, the open approach at the mob's own level (the
+  // mob walks the approach first, then steps up or down into the mouth).
+  // Predicates take (bx, bz, level); 2-arg readers keep working (the level
+  // is just ignored). Without opts.levels the scan runs once, exactly like
+  // before, and entries carry no level.
+  const levels = opts.levels ?? [undefined];
+  const approachLevel = opts.approachLevel;
   const cx = Math.floor(px), cz = Math.floor(pz);
+  const caches = new Map();
+  const cfFor = (lv) => {
+    let cf = caches.get(lv);
+    if (!cf) {
+      cf = makeCache((bx, bz) => cellFree(bx, bz, lv), cx, cz);
+      caches.set(lv, cf);
+    }
+    return cf;
+  };
+  const csFor = (lv) => (cellSolid
+    ? (bx, bz) => cellSolid(bx, bz, lv)
+    : (bx, bz) => !cfFor(lv)(bx, bz));
   const R = Math.ceil(ENTRY_R_2W) + 1;
   // Prefilter on the widest radius plus the pair half-step: a 2-wide
   // midpoint can read in range while its cells sit up to half a cell past
@@ -237,54 +255,62 @@ export function findEntries(px, pz, cellFree, cellSolid) {
   // row and be backed by a walled run of at least MIN_FLANK cells — either
   // down its depth file (a bank, notches tolerated) or along the mouth row
   // (an ended wall tip: the setback gap). A lone pillar is neither and
-  // never holds an opening.
-  const flanksWalled = (bx, bz, fx, fz, lx, lz, w, qx, qz) => {
+  // never holds an opening. Reads solidity (cs), falling back to
+  // non-walkability when no solid reader is injected — so open air above
+  // lower ground never counts as a wall face in a leveled scan.
+  const flanksWalled = (cf, cs, bx, bz, fx, fz, lx, lz, w, qx, qz) => {
     for (const [ox, oz] of outerCells(bx, bz, lx, lz, w, qx, qz)) {
-      if (cf(ox, oz)) return false;
+      if (!cs(ox, oz)) return false;
       let file = 0;
       for (let k = 0; k <= 2; k++) {
-        if (!cf(ox + fx * k, oz + fz * k)) file++;
+        if (cs(ox + fx * k, oz + fz * k)) file++;
       }
       let row = 1;
       for (const s of [1, -1]) {
-        for (let k = 1; row < MIN_FLANK && !cf(ox + lx * k * s, oz + lz * k * s); k++) row++;
+        for (let k = 1; row < MIN_FLANK && cs(ox + lx * k * s, oz + lz * k * s); k++) row++;
       }
       if (file < MIN_FLANK && row < MIN_FLANK) return false;
     }
     return true;
   };
-  const approachOpen = (bx, bz, fx, fz, lx, lz, w, qx, qz) => {
+  const approachOpen = (cfApp, bx, bz, fx, fz, lx, lz, w, qx, qz) => {
     // Every approach cell walks, with at least one outer side open. The
     // outer sides are the span's outer flanks shifted one row forward, so
     // the 1-wide and 2-wide clauses are the same test.
-    for (const [cx, cz] of spanCells(bx, bz, w, qx, qz)) {
-      if (!cf(cx - fx, cz - fz)) return false;
+    for (const [acx, acz] of spanCells(bx, bz, w, qx, qz)) {
+      if (!cfApp(acx - fx, acz - fz)) return false;
     }
     return outerCells(bx, bz, lx, lz, w, qx, qz)
-      .some(([ox, oz]) => cf(ox - fx, oz - fz));
+      .some(([ox, oz]) => cfApp(ox - fx, oz - fz));
   };
-  const mouthMatch = (bx, bz, fx, fz, lx, lz, w, qx, qz) => {
+  const mouthMatch = (cf, cs, cfApp, bx, bz, fx, fz, lx, lz, w, qx, qz) => {
     const cells = spanCells(bx, bz, w, qx, qz);
     // Mouth row.
-    for (const [cx, cz] of cells) if (!cf(cx, cz)) return false;
-    if (!flanksWalled(bx, bz, fx, fz, lx, lz, w, qx, qz)) return false;
+    for (const [mcx, mcz] of cells) if (!cf(mcx, mcz)) return false;
+    if (!flanksWalled(cf, cs, bx, bz, fx, fz, lx, lz, w, qx, qz)) return false;
     // Two depth rows behind the mouth, same width, just free.
     for (let k = 1; k <= 2; k++) {
-      for (const [cx, cz] of cells) if (!cf(cx + fx * k, cz + fz * k)) return false;
+      for (const [mcx, mcz] of cells) if (!cf(mcx + fx * k, mcz + fz * k)) return false;
     }
     // Open approach: the row in front walks with at least one open side.
-    return approachOpen(bx, bz, fx, fz, lx, lz, w, qx, qz);
+    return approachOpen(cfApp, bx, bz, fx, fz, lx, lz, w, qx, qz);
   };
   // 2-wide entry = hardened crossing geometry plus the open-approach
   // boundary filter (the crossing detector itself requires nothing behind).
-  const mouthMatch2 = (bx, bz, fx, fz, lx, lz, qx, qz) => {
+  const mouthMatch2 = (cf, cs, cfApp, bx, bz, fx, fz, lx, lz, qx, qz) => {
     if (!pairOpenCells(bx, bz, qx, qz, fx, fz, cf)) return false;
     const s = pairSign(bx, bz, qx, qz, lx, lz);
     const o1x = bx - lx * s, o1z = bz - lz * s;
     const o2x = qx + lx * s, o2z = qz + lz * s;
     if (!pairFlanksHardened(o1x, o1z, o2x, o2z, fx, fz, lx, lz, cs)) return false;
-    return approachOpen(bx, bz, fx, fz, lx, lz, 2, qx, qz);
+    return approachOpen(cfApp, bx, bz, fx, fz, lx, lz, 2, qx, qz);
   };
+  const leveled = opts.levels != null;
+  for (const lv of levels) {
+    const cf = cfFor(lv), cs = csFor(lv);
+    const cfApp = approachLevel != null ? cfFor(approachLevel) : cf;
+    const tag = leveled ? `|${lv}` : null;
+    const withLevel = (e) => (leveled ? { ...e, level: lv } : e);
   for (let bx = cx - R; bx <= cx + R; bx++) {
     for (let bz = cz - R; bz <= cz + R; bz++) {
       // Distance first: voxel reads only happen for in-range mouths.
@@ -295,13 +321,13 @@ export function findEntries(px, pz, cellFree, cellSolid) {
         const lx = -fz, lz = fx;
         // --- 1-wide mouth at (bx, bz), corridor toward +axis ---
         {
-          const key = `1:${bx},${bz},${axis}`;
-          if (!seen.has(key) && mouthMatch(bx, bz, fx, fz, lx, lz, 1)) {
+          const key = `1:${bx},${bz},${axis}${tag ?? ""}`;
+          if (!seen.has(key) && mouthMatch(cf, cs, cfApp, bx, bz, fx, fz, lx, lz, 1)) {
             const x = bx + 0.5, z = bz + 0.5;
             const dist = entryDist(px, pz, x, z);
             if (dist <= ENTRY_R_1W + 1e-9) {
               seen.add(key);
-              out.push({ kind: "one", bx, bz, x, z, axis, dist });
+              out.push(withLevel({ kind: "one", bx, bz, x, z, axis, dist }));
             }
           }
         }
@@ -312,20 +338,21 @@ export function findEntries(px, pz, cellFree, cellSolid) {
           const hix = Math.max(bx, qx), hiz = Math.max(bz, qz);
           // One key per pair + travel line (both approach sides attract).
           const lineAxis = fx === 0 ? "ns" : "ew";
-          const key = `2:${lox},${loz}|${hix},${hiz}|${lineAxis}`;
+          const key = `2:${lox},${loz}|${hix},${hiz}|${lineAxis}${tag ?? ""}`;
           if (seen.has(key)) continue;
-          if (!mouthMatch2(bx, bz, fx, fz, lx, lz, qx, qz)) continue;
+          if (!mouthMatch2(cf, cs, cfApp, bx, bz, fx, fz, lx, lz, qx, qz)) continue;
           const x = (bx + 0.5 + qx + 0.5) / 2, z = (bz + 0.5 + qz + 0.5) / 2;
           const dist = entryDist(px, pz, x, z);
           if (dist > ENTRY_R_2W + 1e-9) continue;
           seen.add(key);
-          out.push({
+          out.push(withLevel({
             kind: "two", bx, bz, qx, qz, x, z, axis, dist,
             ax: bx + 0.5, az: bz + 0.5, bx2: qx + 0.5, bz2: qz + 0.5,
-          });
+          }));
         }
       }
     }
+  }
   }
   out.sort((a, b) => a.dist - b.dist);
   return out;

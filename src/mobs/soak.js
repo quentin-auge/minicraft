@@ -238,7 +238,11 @@ registerTargetKind({
       f.x + 0.5 <= lim && f.x + 0.5 >= -lim && f.z + 0.5 <= lim && f.z + 0.5 >= -lim);
     if (!ranked.length) return;
     const top = ranked[0];
-    const first = ranked.filter((f) => f.face === top.face && f.full === top.full);
+    // Tiers split on level too: every level stance is tried before any +1
+    // rim stance, so the planner only climbs when nothing at the block's
+    // own level routes.
+    const topLevel = top.y === t.y;
+    const first = ranked.filter((f) => f.face === top.face && f.full === top.full && (f.y === t.y) === topLevel);
     yield first.map(goalCellOf);
     if (first.length < ranked.length) {
       yield ranked.slice(first.length).map(goalCellOf);
@@ -349,7 +353,7 @@ function soakStanceSlotsFor(c, caps) {
 }
 
 // Stance slots of a soaked block (mob-agnostic): the eligibility set behind
-// soakPlacement, the arrival predicates and the leg departures.
+// the same checks.
 function soakStanceSlots(c) {
   return soakSlotCells(c).filter(soakStanceStands);
 }
@@ -410,10 +414,16 @@ export function soakRankSlots(c, dims, caps = null) {
     ranked.push({ ...slot, face, full, count });
   }
   ranked.sort((a, b) =>
+    ((a.y === c.y ? 0 : 1) - (b.y === c.y ? 0 : 1)) ||
     ((b.face ? 1 : 0) - (a.face ? 1 : 0)) || ((b.full ? 1 : 0) - (a.full ? 1 : 0)) ||
     (b.count - a.count) ||
     (a.dy - b.dy) || ((a.corner ? 1 : 0) - (b.corner ? 1 : 0)) ||
     (a.dz - b.dz) || (a.dx - b.dx));
+  // Level stances rank before +1 rim stances: an in-lane mob dwells in its
+  // lane instead of climbing the walls, while a flush rim with no level
+  // stance still serves through its later tier (and the step hop up to it).
+  // Wet slots always read at the base level, so they stay with the level
+  // group. Fixed order per input, same as before.
   faceCacheSet(c, dims, caps, ranked);
   return ranked;
 }
@@ -765,9 +775,6 @@ function pushLeg(mob, from, to, leg, rev) {
 }
 function shiftLegs(mob) {
   mob._soakLegs?.shift();
-}
-function clearLegs(mob) {
-  mob._soakLegs = null;
 }
 
 // Order the blocks past the pinned head by shortest nav path through all
@@ -1160,7 +1167,12 @@ function assignHead(st, mob, c, preplan = null, stats = null) {
   // No time box rides on the nav: a stall-triggered mid-route replan must
   // not abandon a reachable route on a timeout.
   const opts = { capabilities: caps, maxRadius: Infinity, maxNodes: SOAK_MAX_NODES };
-  return assignNav(mob, target, opts, plan) != null ? plan : null;
+  const ok = assignNav(mob, target, opts, plan) != null;
+  // Yellow yields to the soak commit: a step drawn before the dispatch
+  // assigned (the standing offer runs before the soak tick) must not carry
+  // the mob off the nav line — the nav owns the mob from here.
+  if (ok && mob.roam?.step === true) mob.roam = null;
+  return ok ? plan : null;
 }
 
 // Cheapest nav cost among the K Euclidean-closest candidates (null: none
