@@ -483,6 +483,24 @@ export function floatLevelAt(mob, x, z, refY) {
   return { surface, y: floatTargetY(surface, mob.h) };
 }
 
+// Reachable float surface under a cell: the windowed read behind the
+// liquid-blind detectors — a surface at/below the feet within sink reach,
+// or at most a block above, with fit + headroom at the float level. Dry
+// cells keep the exact legacy rule. Tall water above the window reads
+// through the volume rule in makeCellFree instead (rise owns it).
+export function supportLevelAt(mob, x, z, refY) {
+  if (!mobCanFloat(mob)) return null;
+  const maxSink = (mob.maxDrop ?? 1) + 1;
+  const depth = Math.ceil(mob.h) + 2 + maxSink + 1;
+  const surface = waterSurfaceTopAt(x, z, mob.hw, refY + mob.h + 1, depth);
+  if (surface == null) return null;
+  if (surface > refY + 1 + SWIM_LEVEL_EPS || surface < refY - maxSink - SWIM_LEVEL_EPS) return null;
+  const y = floatTargetY(surface, mob.h);
+  if (aabbIntersectsSolid(x, y, z, mob.hw, mob.h)) return null;
+  if (!centerHeadroom(x, y, z, mob.h)) return null;
+  return { y, wet: true, surface };
+}
+
 // Exact shore-height tolerance for floating exits: the shore top may touch
 // the water surface level, but never stand above it.
 export const SHORE_EXIT_EPS = 1e-3;
@@ -792,25 +810,80 @@ export function treadWide(mob, cx, cz, level, yaw) {
   return false;
 }
 
-// Whole-cell walkability for branch classification: column solid-free over
-// the body height, dry feet, legal ground underfoot with headroom above it.
-// Same unified rule as the stepper, cell-quantized for neighbourhood tests.
-// Floating movers may pass floating = true: reachable water counts as free
-// here, while mouth classification keeps calling the dry default.
-export function makeCellFree(mob, floating = false) {
+// Dry bank within hop reach for floating detectors: ground strictly above
+// the feet and at most a block above it, with fit + headroom at the bank
+// top. Geometry only (the shore hop owns the exact physics): a floating
+// mob detects a bank-level mouth like a water-level one, then hops onto
+// the bank before threading. Water cells never read here (any water volume
+// reads free through the liquid-blind rule above); dry callers keep the
+// exact legacy rule.
+export function bankLevelAt(mob, x, z, refY) {
+  if (!mobCanFloat(mob)) return null;
+  const g = groundBelow(x, refY + 1 + SWIM_LEVEL_EPS, z);
+  if (g == null) return null;
+  if (g <= refY + 1e-3 || g > refY + 1 + SWIM_LEVEL_EPS) return null;
+  if (isLiquid(getBlock(Math.floor(x), Math.floor(g), Math.floor(z)))) return null;
+  if (aabbIntersectsSolid(x, g + 0.01, z, mob.hw, mob.h)) return null;
+  if (!centerHeadroom(x, g + 0.01, z, mob.h)) return null;
+  return { y: g + 0.01, dry: true, surface: g };
+}
+
+// A bank slot for a floating entry commit: dry ground above the swim feet
+// within hop reach — not water, not level ground. Water slots swim in and
+// level slots walk in with no hop; only bank slots need the dock-and-hop.
+export function isBankSlot(mob, x, z) {
+  const refY = mob.pos.y;
+  if (liquidSurface(x, refY, z, mob.hw, mob.h) != null) return false;
+  const g = groundBelow(x, refY + 1 + SWIM_LEVEL_EPS, z);
+  return g != null && g > refY + 1e-3 && g <= refY + 1 + SWIM_LEVEL_EPS;
+}
+
+// Whole-cell walkability for branch classification. One rule, wet or dry:
+// commits never read liquid as an obstacle — for float-capable movers any
+// water volume counts as traversable, whatever its height (wading, rising
+// and sinking are execution business: stepper, float plane, liquid-column
+// regime — never commit geometry). Named exceptions only:
+//   (1) capability gate — non-float-capable mobs keep the dry wall rule;
+//   (2) contact-lottery veto — a ride/ignore draw re-walls the water until
+//       stuck re-picks (transitions.js, open roam only);
+//   (3) solid overlap — rock is rock, lids included (no headroom, no match;
+//       the regime drifts under lids, commits never aim through one).
+// Dry cells keep the strict legacy rule (legal drop, headroom), so a
+// staircase never passes for a tunnel mouth. Floating-blind reads pass
+// floating = true: mouth, rail and crossing detectors pass it so flooded
+// geometry detects like dry geometry; the bank hop-aware mode (bank = true)
+// additionally counts a dry bank within hop reach, so a floating mob draws
+// a bank-level mouth it will hop onto. Wall sensing keeps the live float
+// drive, so banks still latch.
+export function makeCellFree(mob, floating = false, bank = false) {
   const floatDrive = floating && mobCanFloat(mob);
+  const bankDrive = bank && floatDrive;
   return (bx, bz) => {
     const refY = mob.pos.y;
+    if (floatDrive) {
+      // Bank-level mouths read first (hop-aware, bankLevelAt): a dry bank
+      // within hop reach counts even when its stone sits in the swim body
+      // column (the hop clears it) — but only where the entry scan asks
+      // (bank=true). Then any reachable float surface (supportLevelAt:
+      // flush runs, sunken water), then tall water above the shared window
+      // as plain traversable volume (the mob wades or rises through it —
+      // the window belongs to execution, never to commit geometry): the
+      // hull must still fit at the current level, exactly like the
+      // stepper's own pose gate.
+      if (bankDrive && bankLevelAt(mob, bx + 0.5, bz + 0.5, refY)?.dry) return true;
+      if (supportLevelAt(mob, bx + 0.5, bz + 0.5, refY)?.wet) return true;
+      if (isLiquid(getBlock(bx, Math.floor(refY), bz)) &&
+        !aabbIntersectsSolid(bx + 0.5, refY, bz + 0.5, mob.hw, mob.h) &&
+        centerHeadroom(bx + 0.5, refY, bz + 0.5, mob.h)) return true;
+    }
     for (let by = Math.floor(refY); by <= Math.floor(refY + mob.h - 1e-4); by++) {
       if (isSolidCell(bx, by, bz)) return false;
     }
-    if (isLiquid(getBlock(bx, Math.floor(refY), bz))) {
-      if (!floatDrive) return false;
-      const fl = floatLevelAt(mob, bx + 0.5, bz + 0.5, refY);
-      if (!fl) return false;
-      if (aabbIntersectsSolid(bx + 0.5, fl.y, bz + 0.5, mob.hw, mob.h)) return false;
-      return centerHeadroom(bx + 0.5, fl.y, bz + 0.5, mob.h);
-    }
+    // Feet-row water already returned above when reachable; anything wet
+    // left here is unreachable for a floater (no bank, no surface, no
+    // volume fit) — and always a wall for a dry mover. Falls through to
+    // the strict rule below, so stairs never read as mouths.
+    if (!floatDrive && isLiquid(getBlock(bx, Math.floor(refY), bz))) return false;
     const g = groundBelow(bx + 0.5, refY + 1, bz + 0.5);
     if (g == null) return false;
     // The cell rule stays strict: a cell one level below the feet reads
@@ -824,14 +897,26 @@ export function makeCellFree(mob, floating = false) {
 // Solid-only wall test over the body column (no liquid/ground clauses): a
 // 1-high fence reads as a wall, water and drops never do. Feeds the 2-wide
 // mouth detector, whose flanks must be solid, never merely unwalkable.
-export function makeCellSolid(mob) {
+// dy lifts the read span (entry scan from the water reads flanks at bank
+// level: the wall a bank door cuts through stands above the swim body,
+// while open shorelines and pool stones below it must not count).
+export function makeCellSolid(mob, dy = 0) {
   return (bx, bz) => {
-    const refY = mob.pos.y;
+    const refY = mob.pos.y + dy;
     for (let by = Math.floor(refY); by <= Math.floor(refY + mob.h - 1e-4); by++) {
       if (isSolidCell(bx, by, bz)) return true;
     }
     return false;
   };
+}
+
+// Tall-flank solidity for afloat entry scans: solid over the swim span AND
+// over the bank span (a bank door cuts a wall standing two high — deck plus
+// wall — while pool stones and open shores stand one high at most, so they
+// never count as door flanks). Dry scans keep the single-span rule.
+export function makeCellSolidTall(mob) {
+  const base = makeCellSolid(mob), up = makeCellSolid(mob, 1);
+  return (bx, bz) => base(bx, bz) && up(bx, bz);
 }
 
 // One unified blocked predicate: solid overlap OR illegal ground under the
@@ -943,20 +1028,21 @@ export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = 
       if (cand > cur + 1e-9) return false;
       return centerHeadroom(nx, y, nz, mob.h);
     }
-    // Water entry for float-capable movers still on dry land: validate the
-    // whole step (core + nose columns) with buoyancy as support, so deep
-    // water reads as swimmable instead of a floor-depth air wall. The hull
-    // itself stays checked at the current dry level above, so walking onto
-    // the edge never clips: the descent below the bank top happens through
-    // the vertical plane once the body overlaps water. A liquid-regime
-    // enter (tall wall ahead) is never lottery-vetoed: the regime walks
-    // straight in by rule.
-    if (!floating && mobCanFloat(mob) && ((mob._transNoDiveT ?? 0) <= 0 || mob.liquid != null)
+    // Unified water-blind entry for float-capable movers still on dry land:
+    // validate the whole step (core + nose columns) with buoyancy as
+    // support, so water reads as free instead of a floor-depth air wall.
+    // The refusal gate lives in the contact lottery (transitions.js): a
+    // ride/ignore draw arms the veto below and the veto turns the
+    // same water back into a wall until stuck re-picks the mob away.
+    // The hull itself stays checked at the current dry level above, so
+    // walking onto the edge never clips: the descent below the bank top
+    // happens through the vertical plane once the body overlaps water.
+    if (!floating && mobCanFloat(mob) && ((mob._transNoEntryT ?? 0) <= 0 || mob.liquid != null)
       && floatEntryOkAt(mob, nx, nz, mob.pos.y, yaw, foot)) return true;
-    // Vetoed dive (lottery ignore): the mob never steps onto liquid — a
-    // shallow pool reads as a wall, not a staircase, until stuck re-picks
-    // it away. Covers the core and nose columns alike.
-    if (!floating && (mob._transNoDiveT ?? 0) > 0) {
+    // Vetoed entry (lottery refusal): the mob never steps onto liquid — the
+    // vetoed bank reads as a wall until it runs out. Covers the core and
+    // nose columns alike.
+    if (!floating && (mob._transNoEntryT ?? 0) > 0) {
       const wetBelow = (x, z) => {
         const bx = Math.floor(x), bz = Math.floor(z);
         for (let by = Math.floor(mob.pos.y); by >= Math.floor(mob.pos.y) - (mob.maxDrop ?? 1) - 1; by--) {

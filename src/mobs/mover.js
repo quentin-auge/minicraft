@@ -23,7 +23,7 @@ import {
   CARDINALS, classifyExits, updateLane, laneTunneled, isTwoWideMouth, mouthKey,
   ENTRY_COOL_T, LEAVE_FRESH_T, mobHeadsToCooledMouth, insideCooledMouth,
 } from "./corridor.js";
-import { entryTick, passageTick } from "./entry.js";
+import { entryTick, passageTick, ENTRY_DOCK_R } from "./entry.js";
 import { transitionTick, armTransitionVeto, tickTransitionTimers, exitVetoed } from "./transitions.js";
 import { mobCanFloat } from "./registry.js";
 import { targetKind } from "./targets.js";
@@ -37,7 +37,7 @@ import {
   liquidSurface, footingOk, footingOkAt, groundBelow, headroomOk,
   makeCellFree, makeCellSolid, makeStepOk, descendOk, turnTo,
   moveClamped, moveVector, driveToward, dropLane, spawnRng, stepVertical,
-  mobFloatDrive, shoreExitTarget, stepShoreHop, floatLevelAt, floatEntryOkAt, waterSurfaceTopAt, centerHeadroom,
+  mobFloatDrive, shoreExitTarget, stepShoreHop, floatLevelAt, floatEntryOkAt, waterSurfaceTopAt, centerHeadroom, isBankSlot,
   SERVO_STEP, VIRTUAL_W, NO_EXPIRY, slideDeflect, segmentWalkable, TURN_RATE, governStride,
 } from "./step.js";
 import {
@@ -45,7 +45,7 @@ import {
   latchTouchWall, latchFlankTouch, measureWallTake, cornerTurn,
   sameWallFace, connectedTake, tipOuterCorner, wallGone, wallQuitHeading, wallQuitCommit,
   exitMouth, tryGuidedErect, guidedDock, entryStallLatch, faceIsLiquid,
-  GENTLE_RATE, GENTLE_FRESH_TICKS, HEADON_TOL,
+  GENTLE_RATE, GENTLE_FRESH_TICKS, INTENT_ALIGN_TOL, FOLLOW_RANGE,
 } from "./roam.js";
 import {
   liquidEntryProbe, liquidAimCell, liquidRideTargetY, liquidSolidAhead,
@@ -2124,6 +2124,7 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
       // exactly like legacy targetless floaters never march.
       if (mob.target) {
         liq.exitYaw = Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z);
+        liq.exitTgt = mob.target;
       }
     }
     return;
@@ -2139,8 +2140,16 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // carry the mob beside the column so it can never fall back in. The
   // release below owns fully-dry bodies (on landing); straddles (rear
   // still wet) keep driving out.
+  // Locked exit bearing: one commitment, one cap. The bearing locks when
+  // a target first appears (or changes identity — arrival, crossing,
+  // detour and rebase all allocate a fresh target) and never re-aims
+  // after that: re-aiming every tick swung the nose at every sidestep and
+  // read as dithering. Homing is unnecessary — the slot never moves.
   if (mob.target) {
-    liq.exitYaw = Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z);
+    if (liq.exitYaw == null || mob.target !== liq.exitTgt) {
+      liq.exitYaw = Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z);
+      liq.exitTgt = mob.target;
+    }
   }
   if (liq.exitYaw == null) return;
   // Confined bodies turn under the squeeze too (a rotation never moves
@@ -2165,7 +2174,7 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   const hx = Math.sin(mob.yaw), hz = Math.cos(mob.yaw);
   const noseBlocked = !makeStepOk(mob, true, true, mob.nose.along, mob.yaw)(
     mob.pos.x + hx * (mob.hw + 0.15), mob.pos.z + hz * (mob.hw + 0.15));
-  if (noseBlocked && Math.abs(normYaw(mob.yawTarget - mob.yaw)) <= HEADON_TOL
+  if (noseBlocked && Math.abs(normYaw(mob.yawTarget - mob.yaw)) <= INTENT_ALIGN_TOL
     && installShoreHop(mob, hx, hz)) {
     mob._transPrev = null;
     mob._transDecision = null;
@@ -2197,16 +2206,31 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
     liq.still = null;
     return;
   }
-  // Committed exit: the goal side while it is open, else the planned exit
-  // (a wall or a lid shuts the goal side, or a stall shut it). Pressed
-  // against a solid bank on the open goal side with a wall at hand: follow
-  // it instead of grinding — the exiting drive re-faces along the free
-  // lateral (an incoming corner rounds into its open side, never into the
-  // wall). Peer blocks keep their bearing below (separating strafe), which
-  // never turns into the meeting.
-  const plan = liquidExitHeading(mob, yawGoal, liq.yield && mob.target == null ? 0.3 : undefined);
+  // Locked exit, straight line: one commitment, one cap — no per-tick
+  // re-plan, no re-face, no deflection, so the thread reads as one line
+  // whatever the nose meets. The planner below runs only on a genuine
+  // stall (escape, never choreography): a stuck drive re-plans, the stall
+  // plan takes over the lock, and the lock resumes the new line once it
+  // moves again. Peer blocks keep their bearing below (separating strafe),
+  // which never turns into the meeting.
+  const stalled = (liq.fails ?? 0) > 0 || (mob.stuckT ?? 0) > 0.5 || liq.yield === true;
+  let plan = null;
+  if (stalled) {
+    plan = liquidExitHeading(mob, yawGoal, liq.yield && mob.target == null ? 0.3 : undefined);
+    if (plan) {
+      liq.exitYaw = plan.yaw;
+      liq.exitTgt = mob.target;
+    }
+  } else {
+    liq.plan = null;
+  }
+  // The stillness ledger needs an exit-in-reach read: the nose probe owns
+  // it (a step the nose can take means a way out; a refusal means none).
+  // No ray march — nothing here turns on it.
+  if (!stalled) liq.exitOpen = !noseBlocked;
   const driveYaw = plan ? plan.yaw
-    : liquidSolidAhead(mob) ? slideDeflect(mob, dt, yawGoal, supported, floating) : yawGoal;
+    : stalled && liquidSolidAhead(mob) ? slideDeflect(mob, dt, yawGoal, supported, floating)
+    : yawGoal;
   // Blocked by another mob (never by a wall here — walls refuse through
   // the lid gate instead): strafe laterally without turning — the nose
   // stays on the exit bearing while the body slides sideways
@@ -2346,17 +2370,23 @@ function floatingLatchAxis(mob, supported, floating, fallback) {
 // erected the lane (sense again along it), undefined when a lane update
 // is due.
 function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
-  // A soak leave stride never rides: it quits its block instead of
-  // rounding it (a ride around the quit block is not a quit).
-  if (mob.roam?.entry || mob.roam?.smooth || mob.roam?.noRide || mob.liquid) return undefined;
+  // Open-roam flow only: a soak leave stride quits its block instead of
+  // rounding it (a ride around the quit block is not a quit), and entries,
+  // crossings, smooth lines, stair flights and the liquid regime own their
+  // motion outright. The lottery and the contact latches below only fire on
+  // incidental contact — a mob going somewhere with no other intention.
+  if (mob.roam?.entry || mob.roam?.smooth || mob.roam?.noRide || mob.liquid ||
+    mob.passage != null || isStepCommit(mob)) return undefined;
   if (!mob.lane && (mob.followCool ?? 0) <= 0) {
-    const headon = mob.yawTarget == null || Math.abs(normYaw(mob.yawTarget - mob.yaw)) <= HEADON_TOL;
+    // Frontal gate (going where it looks): a head-on contact draws, an
+    // oblique graze keeps the legacy line with no draw.
+    const headon = mob.yawTarget == null || Math.abs(normYaw(mob.yawTarget - mob.yaw)) <= INTENT_ALIGN_TOL;
     // A latched plan or maneuver outranks the lottery: the planner already
     // validated the water route (float-walk only plans surface-level
     // exits), so planned contacts walk the legacy line with no draw.
     const planned = mob.nav != null || mob._detour === true || (mob._turnAway ?? 0) > 0;
-    // Dry-water lottery first (dry, head-on, probe over reachable water):
-    // one draw per approach — dive walks straight in, ride latches the
+    // Dry-water refusal gate first (dry, head-on, probe over reachable water):
+    // one draw per approach — allow walks straight in, ride latches the
     // edge without a fresh draw, ignore vetoes both until stuck re-picks
     // the mob away. Oblique approaches keep the legacy line (no draw).
     // Tall walls/columns standing above the shared window skip the draw:
@@ -2382,8 +2412,8 @@ function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
             mob.stuckT = 0;
             return "touch";
           }
-          // No line to latch: hold the bank (dive vetoed above) and grind
-          // until stuck re-picks the mob away — never dive on a failed ride.
+          // No line to latch: hold the bank (entry vetoed above) and grind
+          // until stuck re-picks the mob away — never enter on a failed ride.
           return undefined;
         }
         if (intent === "ignore") {
@@ -2391,7 +2421,7 @@ function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
           mob.followCool = FOLLOW_COOL;
           return undefined;
         }
-        // Dive (or cooled fallback): walk straight in on foot — the dry
+        // Allow (or cooled fallback): walk straight in on foot — the dry
         // stepper validates water columns with buoyancy as support.
         return undefined;
       }
@@ -2521,8 +2551,8 @@ function innerTurn(mob, prevAxis, supported, floating) {
     // A 1-bloc jog blinds the scan from the current cell (the stepped arm
     // only shows past the step): retry one cell ahead along the arm, like
     // the exit takes below.
-    const m = measureWallTake(mob, Q, check)
-      ?? measureWallTake(mob, Q, check, { x: mob.pos.x + qx * 1.0, z: mob.pos.z + qz * 1.0 });
+    const m = measureWallTake(mob, Q, check, null, FOLLOW_RANGE + 0.05, true)
+      ?? measureWallTake(mob, Q, check, { x: mob.pos.x + qx * 1.0, z: mob.pos.z + qz * 1.0 }, FOLLOW_RANGE + 0.05, true);
     if (!m) continue;
     // Same wall only: the arm must start at the old wall's tip — a nose
     // blocked by a stranger wall keeps the seek (U-turn) instead.
@@ -2592,13 +2622,13 @@ function wallEndsAhead(mob, axis) {
   const check = normYaw(axis - rel * Math.PI / 2);
   const [ax, az] = dirVec(axis);
   const m0 = measureWallTake(mob, axis, check,
-    { x: mob.pos.x, z: mob.pos.z });
+    { x: mob.pos.x, z: mob.pos.z }, FOLLOW_RANGE + 0.05, true);
   if (m0 != null) return false;
   const m1 = measureWallTake(mob, axis, check,
-    { x: mob.pos.x + ax * 1.0, z: mob.pos.z + az * 1.0 });
+    { x: mob.pos.x + ax * 1.0, z: mob.pos.z + az * 1.0 }, FOLLOW_RANGE + 0.05, true);
   if (m1 != null) return false;
   const m2 = measureWallTake(mob, axis, check,
-    { x: mob.pos.x + ax * 2.0, z: mob.pos.z + az * 2.0 });
+    { x: mob.pos.x + ax * 2.0, z: mob.pos.z + az * 2.0 }, FOLLOW_RANGE + 0.05, true);
   if (m2 == null) return true;
   const solidAt = makeCellSolid(mob);
   return !solidAt(m2.cell.x, m2.cell.z);
@@ -2625,9 +2655,13 @@ function followExit(mob, prevAxis, supported, floating) {
   const options = [prevAxis,
     normYaw(prevAxis + rel * Math.PI / 2), normYaw(prevAxis - rel * Math.PI / 2)]
     .filter((d) => yawDiff(d, entry) > 1e-6);
+  // A liquid-faced ride parades its own water edge: it keeps reading that
+  // edge live (a blind read would drop the straight every tick). Every
+  // other ride reads blind — water never forms a followed face.
+  const blind = mob.followLine?.liquidFace !== true;
   const measure = (E, origin) => {
     const check = normYaw(E - rel * Math.PI / 2);
-    const m = measureWallTake(mob, E, check, origin);
+    const m = measureWallTake(mob, E, check, origin, FOLLOW_RANGE + 0.05, blind);
     return m ? { E, check, m } : null;
   };
   const ahead = (E) => {
@@ -3636,7 +3670,9 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     if (_top) mob._plan = null;
     return;
   }
-  // Support state first: entry attraction only walks on dry ground.
+  // Support state first: floating implies supported (buoyancy is support).
+  // Entry, rails and crossings run on both (supported covers floating); the
+  // mover's liquidcolumn.js call below preempts them while armed.
   // Floating locomotion is gated by the float capability; vertical
   // buoyancy itself stays universal for any submerged body. Under the
   // liquid-column regime the floating flag reads tail-inclusive (any of
@@ -3770,15 +3806,43 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // hold the next draw off. The veto timers make ignore/ride decisions
   // survive until the stuck detector re-picks the mob away.
   tickTransitionTimers(mob, dt);
+  // Unified mouth machinery: dry and floating alike (supported covers both —
+  // floating implies supported). Liquid-regime bodies keep their regime.
   // An unstick escape mutes the mouth machinery (no draw, no capture, no
   // crossing note) until its commit lands.
   const escaping = (mob._escapeT ?? 0) > 0;
-  const entryHold = supported && !floating && !mob.liquid && !frozen && !escaping ? entryTick(mob, dt, rand, { supported, floating, pickTarget }) : false;
+  // Unified mouth machinery: dry and floating alike (supported covers both —
+  // floating implies supported). In-flight entry commits keep ticking under
+  // the liquid regime (arrival hands off to rail/passage from the water
+  // instead of freezing mid-column); fresh draws stay dry-only, the regime
+  // owns first contact with tall water. Liquid-regime bodies without an
+  // entry keep the regime.
+  const entryHold = supported && (!mob.liquid || mob.roam?.entry === true) && !frozen && !escaping ? entryTick(mob, dt, rand, { supported, floating, pickTarget }) : false;
   // 2-wide crossing state: maintained while the mouth holds, draws the exit
   // at the first hold tick and closes with cooldown at the leave
   // (passageTick owns it; lane owners and entry commits are exempt).
-  // A live water-door passage also ticks while floating.
-  if (!frozen && !escaping && ((supported && !floating) || mob.passage)) passageTick(mob, dt, supported, floating, rand, pickTarget);
+  if (!frozen && !escaping && (supported || mob.passage)) passageTick(mob, dt, supported, floating, rand, pickTarget);
+  // Violet dock-and-hop: an entry commit aiming at a bank slot (dry ground
+  // above the swim feet, within hop reach — water slots swim in, level
+  // slots walk in, both with no hop) docks head-on instead of sliding past
+  // the mouth: the mob faces the slot and hops onto the bank. The commit
+  // survives the hop and arrival hands off to rail/passage as usual — one
+  // rule 1-wide and 2-wide alike. A held lottery veto still blocks the hop
+  // until stuck re-picks the mob away.
+  if (entryHold && mob.roam?.entry && mob.roam.target && !mob.hop && (mob.hopCd ?? 0) <= 0
+    && floating && !mob.liquid && !exitVetoed(mob) && isBankSlot(mob, mob.roam.target.x, mob.roam.target.z)) {
+    const sx = mob.roam.target.x, sz = mob.roam.target.z;
+    const dx = sx - mob.pos.x, dz = sz - mob.pos.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < ENTRY_DOCK_R && dist > 1e-6) {
+      const bx = dx / dist, bz = dz / dist;
+      mob.yawTarget = Math.atan2(bx, bz);
+      if (installShoreHop(mob, bx, bz)) {
+        if (Math.hypot(mob.hop.toX - sx, mob.hop.toZ - sz) > ENTRY_DOCK_R) mob.hop = null;
+        else { mob._transPrev = null; mob._transDecision = null; }
+      }
+    }
+  }
   const peersEff = peers;
   // The rail flip (R10) checks its half-turn against this tick's peers.
   _flipPeers = peersEff;
@@ -4225,10 +4289,16 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // shares the contact lottery (a held ride/ignore vetoes the hop until
   // the veto runs out); a same-tick lane-flow draw replays instead of
   // re-rolling, so this path draws only when the lane flow never saw it.
-  // Planned contacts skip the draw and hop on the legacy line. Column
+  // Planned contacts skip the draw and hop on the legacy line. Entry
+  // commits skip it entirely (the violet dock-and-hop above owns bank
+  // slots; water and level slots need no hop), as do stair flights (their
+  // stall path owns wedges — the commit, not a hop, resolves them).
+  // Crossings keep the draw: a nose-blocked exit inside a flooded passage
+  // is exactly when the hop is the way out. Column
   // bodies own their exit (liquidTickDrive above) and never draw here.
   if (!frozen && mob.liquid == null && floatDrive && !mob.hop && (mob.hopCd ?? 0) <= 0 && !exitVetoed(mob)
-    && Math.abs(normYaw(mob.yawTarget - mob.yaw)) <= HEADON_TOL) {
+    && mob.roam?.entry !== true && !isStepCommit(mob)
+    && Math.abs(normYaw(mob.yawTarget - mob.yaw)) <= INTENT_ALIGN_TOL) {
     const hx = Math.sin(mob.yaw), hz = Math.cos(mob.yaw);
     const blocked = !makeStepOk(mob, true, true, mob.nose.along, mob.yaw)(
       mob.pos.x + hx * (mob.hw + 0.15), mob.pos.z + hz * (mob.hw + 0.15));

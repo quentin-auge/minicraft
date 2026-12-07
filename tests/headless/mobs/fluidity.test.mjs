@@ -160,7 +160,7 @@ function pin(mob, target) {
   const base = () => ({ vel: { y: 0 } });
   assert.equal(mobMode({ ...base(), _blast: {}, hop: {}, lane: {} }), "blast", "modes: blast owns everything");
   assert.equal(mobMode({ ...base(), hop: {}, liquid: {} }), "hop");
-  assert.equal(mobMode({ ...base(), liquid: { phase: "enter" }, lane: {} }), "liquid");
+  assert.equal(mobMode({ ...base(), liquid: { phase: "enter" }, lane: {} }), "liquid-column");
   assert.equal(mobMode({ ...base(), _soakDwell: 1, lane: {} }), "frozen");
   assert.equal(mobMode({ ...base(), roam: { entry: true }, lane: {} }), "entry");
   assert.equal(mobMode({ ...base(), roam: { step: true, mode: "commit" } }), "step");

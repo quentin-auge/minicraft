@@ -182,11 +182,11 @@ export function unstick(mob, trip, ctx) {
   const pick = () => escapeHeading(mob, ctx.supported, ctx.floating, p.level > 1 ? null : ctx.peerBlocked, avoid) ??
     (ctx.peerBlocked ? escapeHeading(mob, ctx.supported, ctx.floating, null, avoid) : null);
   let esc = pick();
-  // A dry mob's "don't dive" decision stands while a dry way out exists;
+  // A dry mob's "don't enter" decision stands while a dry way out exists;
   // boxed between rock it cannot climb and that water, the water is the
   // way out (the lottery stays muted with the rails while the escape runs).
-  if (!esc && !ctx.floating && (mob._transNoDiveT ?? 0) > 0) {
-    mob._transNoDiveT = 0;
+  if (!esc && !ctx.floating && (mob._transNoEntryT ?? 0) > 0) {
+    mob._transNoEntryT = 0;
     esc = pick();
   }
   if (!esc && ctx.floating && ctx.hop) {

@@ -39,7 +39,7 @@ function makeMob(kind, x, y, z, yaw, opts = {}) {
     entryScanT: 0, jrng: null, wallFollow: false, oneWide: false, tunnelPass: false, inPassage: false, passage: null,
     entryCoolT: 0, entryCoolKey: null,
     transCoolT: 0, _transPrev: null, _transDecision: null,
-    _transNoDiveT: 0, _transNoExitT: 0,
+    _transNoEntryT: 0, _transNoExitT: 0,
     pinWallRide: opts.pinWallRide ?? false,
   };
   if (opts.floatCapable === false) mob.floatCapable = false;
@@ -315,20 +315,24 @@ console.log("PASS liquid-tall-cross");
 }
 console.log("PASS liquid-mate-no-drag");
 
-// --- frontal cone: <=45° arms, abeam never does ---------------------------
+// --- axial probe: ahead arms tall water, abeam never does --------------------
+// The dry probe reads straight ahead on the live cap (single axial probe;
+// the ±70° incidence gate lives at the caller in mover.js). A diagonal
+// approach toward the column arms; walking parallel with water abeam or
+// facing away never draws.
 {
   buildShaft();
-  // Diagonal approach toward the column (facing its corner): the fan catches it.
+  // Diagonal approach toward the column (facing its corner): the probe catches it.
   const diag = makeMob("pig", 5.75, 1, 5.75, Math.PI / 4);
-  assert.ok(liquidEntryProbe(diag, false)?.wet === false, "cone: diagonal approach arms");
+  assert.ok(liquidEntryProbe(diag, false)?.wet === false, "probe: diagonal approach arms");
   // Abeam: walking parallel north of the column, water at 90° — no draw.
   const abeam = makeMob("pig", 6.5, 1, 7.6, 0);
-  assert.equal(liquidEntryProbe(abeam, false), null, "cone: abeam graze never arms");
+  assert.equal(liquidEntryProbe(abeam, false), null, "probe: abeam graze never arms");
   // Facing away: nothing ahead.
   const away = makeMob("pig", 5.6, 1, 6.5, -Math.PI / 2);
-  assert.equal(liquidEntryProbe(away, false), null, "cone: facing away never arms");
+  assert.equal(liquidEntryProbe(away, false), null, "probe: facing away never arms");
 }
-console.log("PASS liquid-cone");
+console.log("PASS liquid-probe");
 
 // --- liquid-faced rides break at the first corner instead of turning ----
 function buildWaterWall() {
@@ -1830,5 +1834,47 @@ function normYawT(y) {
   while (y < -Math.PI) y += Math.PI * 2;
   return y;
 }
+
+// --- locked exit bearing: a clean crossing never re-plans nor deflects --
+// A tall 2-wide water door threaded head-on (surface above the shared
+// window, so the column regime owns the crossing): once the float phase
+// owns the mob, the cap locks onto the crossing and the planner stays out
+// of it (no plan object, no re-face, no deflection) until a genuine stall.
+// The mob threads the door on one straight line instead of dithering.
+{
+  resetWorld("over");
+  setDimension("over");
+  clearEntryClaims();
+  for (let x = 0; x <= 12; x++) for (let z = 0; z <= 12; z++) setBlock(x, 0, z, STONE);
+  for (let z = 0; z <= 12; z++) { if (z === 6 || z === 7) continue; setBlock(6, 1, z, STONE); setBlock(6, 2, z, STONE); setBlock(6, 3, z, STONE); }
+  for (let x = 6; x <= 8; x++) for (let z = 6; z <= 7; z++) { setBlock(x, 1, z, WATER); setBlock(x, 2, z, WATER); setBlock(x, 3, z, WATER); }
+  for (const z of [5, 8]) for (const x of [6, 7, 8]) { setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); setBlock(x, 3, z, STONE); }
+  const mob = makeMob("pig", 4.5, 1, 6.5, Math.PI / 2, { rand: () => 0 });
+  pinCommit(mob, Math.PI / 2, { x: 11.5, z: 6.5 });
+  let floatTicks = 0, maxDev = 0, done = false, sawFloat = false, planned = 0;
+  for (let t = 0; t < 2400; t++) {
+    tickFarmMob(mob, DT, (m) => m.target, mob.rand);
+    if (mob.liquid?.phase === "float") {
+      sawFloat = true;
+      floatTicks++;
+      // The planner is a stall-only escape: a clean thread never arms it.
+      if (mob.liquid.plan != null) planned++;
+      // Past the rise-first centering, the yaw holds the locked bearing —
+      // no re-aim, no deflect, no dither.
+      if (floatTicks > 30 && mob.liquid.exitYaw != null) {
+        const dev = Math.abs(normYawT(mob.yaw - mob.liquid.exitYaw));
+        if (dev > maxDev) maxDev = dev;
+      }
+      assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
+        `locked: body in wall @tick${t}`);
+    }
+    if (mob.pos.x > 9.5 && mob.liquid == null) { done = true; break; }
+  }
+  assert.ok(sawFloat, "locked: the regime owned the crossing");
+  assert.ok(done, `locked: threaded straight through (x=${mob.pos.x.toFixed(2)})`);
+  assert.equal(planned, 0, "locked: no plan armed mid-crossing");
+  assert.ok(maxDev < 0.15, `locked: one line, no dither (max dev ${maxDev.toFixed(2)} rad)`);
+}
+console.log("PASS liquid-locked-crossing");
 
 console.log("liquidcolumn.test.mjs: ALL PASS");

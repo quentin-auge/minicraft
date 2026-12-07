@@ -41,10 +41,8 @@
 // head-on at a 2-wide with no commit is captured outright (captureTwoWide,
 // deterministic backstop after a refused or empty violet scan): the passage
 // opens with no approach walk.
-import { ENTRY_P, ENTRY_SCAN_T, ENTRY_TIMEOUT, ENTRY_COOL_T, CARDINALS, findEntries, findWaterEntries, dirVec, snapCardinal, isTwoWideMouth, mouthPairCells, mouthKey, mouthCellKey } from "./corridor.js";
-import { isLiquid } from "../core/blocks.js";
-import { getBlock } from "../core/store.js";
-import { makeCellFree, makeCellSolid, dropLane, NO_EXPIRY, segmentWalkable } from "./step.js";
+import { ENTRY_P, ENTRY_SCAN_T, ENTRY_TIMEOUT, ENTRY_COOL_T, CARDINALS, findEntries, dirVec, snapCardinal, isTwoWideMouth, mouthPairCells, mouthKey, mouthCellKey } from "./corridor.js";
+import { makeCellFree, makeCellSolid, makeCellSolidTall, dropLane, NO_EXPIRY, segmentWalkable, mobFloatDrive, isBankSlot } from "./step.js";
 import { roamSpan, ARRIVE_D, SPAN_MAX, exitMouth } from "./roam.js";
 import { navOnPath } from "./nav.js";
 
@@ -101,10 +99,18 @@ export function forfeitEntry(mob) {
 // otherwise.
 export const CAPTURE_R = 1.5;
 export const CAPTURE_COS = 0.9;
+// Dock range for a violet bank approach (m): inside it a floating committer
+// stops parading past the mouth, faces the slot and hops onto the bank.
+export const ENTRY_DOCK_R = 2.0;
 function captureTwoWide(mob) {
   if (mob.lane || mob.passage) return false;
   const axis = snapCardinal(mob.yaw);
-  const cellFree = makeCellFree(mob), cellSolid = makeCellSolid(mob);
+  // Liquid-blind reads: float-capable mobs thread water-filled mouths with
+  // the same geometry as dry ones. Bank-aware too when actually floating:
+  // a floating mob captures a bank-level door the same way (flanks read at
+  // bank level, like the entry scan).
+  const afloat = mobFloatDrive(mob);
+  const cellFree = makeCellFree(mob, true, afloat), cellSolid = afloat ? makeCellSolidTall(mob) : makeCellSolid(mob);
   const fx = Math.sin(mob.yaw), fz = Math.cos(mob.yaw);
   const mcx = Math.floor(mob.pos.x), mcz = Math.floor(mob.pos.z);
   const [ax, az] = dirVec(axis);
@@ -165,8 +171,11 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
   if (r?.entry) {
     // While a guided stall slide rides, roamStep never runs (the servo
     // owns those ticks) — tick the commit clock here so arrival/backstop
-    // still close the commit. Lane-less walks tick it in roamStep.
-    if (mob.lane) r.t = (r.t ?? 0) + dt;
+    // still close the commit. Lane-less walks tick it in roamStep. A ride
+    // preempted by the liquid-column regime ticks here too: buoyancy owns
+    // the motion while the commit waits, and arrival hands off to
+    // rail/passage the tick the body reaches the slot.
+    if (mob.lane || mob.liquid) r.t = (r.t ?? 0) + dt;
     const arrived = mob.target &&
       Math.hypot(r.target.x - mob.pos.x, r.target.z - mob.pos.z) < ARRIVE_D;
     // No span timeout into a backward decide: a commit walks until it
@@ -191,6 +200,16 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
       return false;
     }
     if (!arrived && !overdue) return true;
+    // Two-phase bank approach, second leg: the water approach is reached —
+    // face the bank slot and walk it (the dock-and-hop in the mover owns
+    // the hop from here). The commit, claim and cooldowns survive.
+    if (arrived && r.slotPend) {
+      const s = r.slotPend;
+      r.slotPend = null;
+      r.target = s; r.tgt = s; mob.target = s;
+      r.heading = Math.atan2(s.x - mob.pos.x, s.z - mob.pos.z);
+      return true;
+    }
     const exitAxis = snapCardinal(r.axis ?? r.heading ?? mob.yaw);
     const kind = r.passageKind ?? 1;
     mob.roam = null;
@@ -234,6 +253,10 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
   // A true corridor lane (non-touch) never re-draws: the mob is already
   // inside, and its own mouth behind stays in range for the whole walk.
   if (mob.lane && mob.followLine?.touch !== true) return false;
+  // No fresh draws while the liquid regime owns motion: the in-flight
+  // commit above is the only entry business afloat (a draw mid-column
+  // would hijack the crossing toward a new mouth).
+  if (mob.liquid) return false;
   // Post-threading cooldown is per mouth (entryCoolKey): a mob that just
   // threaded one walks away instead of instantly re-drawing it, while
   // neighbours stay drawable — the per-candidate gate below owns it, so no
@@ -248,21 +271,18 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
   // axis, otherwise head-on to the facing is enough (the facing filter
   // below re-checks it for every pick). Mouths preempt
   // unconditionally (a corridor genuinely continuing takes over).
-  // Wanderers and roam commits take both.
-  const found = findEntries(mob.pos.x, mob.pos.z, makeCellFree(mob), makeCellSolid(mob));
-  // Water-mouth scan (dry approach only): 1-wide water tunnels and 2-wide
-  // water doors draw the same violet lifecycle when the mob still stands
-  // on dry land. A floating mob never scans these (the mover only calls
-  // entryTick on dry ground, and the water draw below re-checks).
-  if (!ctx.floating) {
-    const waterCell = (bx, bz) => isLiquid(getBlock(bx, Math.ceil(mob.pos.y) - 1, bz));
-    const wet = findWaterEntries(mob.pos.x, mob.pos.z, makeCellFree(mob), makeCellSolid(mob), waterCell);
-    if (wet.length > 0) {
-      const merged = [...found, ...wet].sort((a, b) => a.dist - b.dist);
-      found.length = 0;
-      for (const e of merged) found.push(e);
-    }
-  }
+  // Wanderers and roam commits take both. Liquid-blind reads so a mouth
+  // through water detects like a dry one; bank-aware too when actually
+  // floating (bank=true) so a floating mob draws a bank-level mouth it will
+  // hop onto — dry scans keep the exact legacy geometry (wall tops never
+  // read as mouth rows). Flanks stay solid-only.
+  const liveWet = ctx.floating === true && mobFloatDrive(mob);
+  // Bank-aware only when truly floating below the bank: dry scans (and dry
+  // poses) keep the exact legacy geometry — wall tops never read as mouth
+  // rows. Flanks read tall then: a bank door cuts a two-high wall (deck
+  // plus wall) — pool stones and open shorelines never count as door
+  // flanks, so floating grazes keep parading instead of drawing.
+  const found = findEntries(mob.pos.x, mob.pos.z, makeCellFree(mob, true, liveWet), liveWet ? makeCellSolidTall(mob) : makeCellSolid(mob));
   if (found.length === 0) return false;
   // Head-on only: a mouth behind the facing is never drawn — this is what
   // lets a mob walk out of a mouth instead of instantly turning back in
@@ -320,11 +340,25 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
     // already on top of a 2-wide is captured outright (see above).
     return captureTwoWide(mob);
   }
+  // Two-phase violet for floating bank approaches: the slot sits a hop
+  // above the swim feet, so the commit first walks the water approach cell
+  // on the corridor axis (head-on), then hops onto the slot from there —
+  // like a normal 1-wide turn-in with a jump on top. Same rule 1-wide and
+  // 2-wide alike; water and level slots keep the direct single-phase walk.
+  let commitTarget = target, slotPend = null;
+  const liveWetDraw = liveWet && isBankSlot(mob, target.x, target.z) &&
+    !segmentWalkable(mob, mob.pos.x, mob.pos.z, target.x, target.z);
+  if (liveWetDraw) {
+    const appr = { x: pick.x - sax, z: pick.z - saz };
+    if (segmentWalkable(mob, mob.pos.x, mob.pos.z, appr.x, appr.z)) {
+      commitTarget = appr; slotPend = target;
+    }
+  }
   releasePassage(mob);
   passageClaims.set(pickKey, mob);
   // Entry commits outrank the contact lottery: a drawn mouth clears any
-  // held dive/exit veto so the approach walk can thread water.
-  mob._transNoDiveT = 0;
+  // held entry/exit veto so the approach walk can thread water.
+  mob._transNoEntryT = 0;
   mob._transNoExitT = 0;
   if (mob.followLine?.touch === true) {
     // Pending guided slide: keep the line (no drop, no free pivot toward
@@ -332,8 +366,8 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
     // meets the wall (tryGuidedErect). The commit clock still runs under
     // the ride, and arrival closes it outright.
     mob.followLine.guideKey = pickKey;
-    mob.followLine.guideTx = target.x;
-    mob.followLine.guideTz = target.z;
+    mob.followLine.guideTx = commitTarget.x;
+    mob.followLine.guideTz = commitTarget.z;
   } else {
     dropLane(mob);
     mob.followLine = null;
@@ -341,15 +375,16 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
   mob.turnHold = 0;
   mob.servoStall = 0;
   mob.stuckT = 0;
-  const heading = Math.atan2(target.x - mob.pos.x, target.z - mob.pos.z);
-  mob.target = target;
+  const heading = Math.atan2(commitTarget.x - mob.pos.x, commitTarget.z - mob.pos.z);
+  mob.target = commitTarget;
   mob.wanderT = NO_EXPIRY;
   mob.roam = {
-    mode: "commit", heading, target, tgt: target,
+    mode: "commit", heading, target: commitTarget, tgt: commitTarget,
     axis: Math.atan2(sax, saz), stallT: 0, passageKey: pickKey,
     passageKind: pick.kind === "two" ? 2 : 1,
     t: 0, span: roamSpan(rand), runT: 0, entry: true,
   };
+  if (slotPend) mob.roam.slotPend = slotPend;
   return true;
 }
 
@@ -403,7 +438,7 @@ function closePassage(mob, p) {
 // Returns true on open, false otherwise.
 export function noteCrossing(mob) {
   if (mob.passage != null || mob.roam?.entry === true) return false;
-  const cellFree = makeCellFree(mob), cellSolid = makeCellSolid(mob);
+  const cellFree = makeCellFree(mob, true), cellSolid = makeCellSolid(mob);
   const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
   const dim = mob.dim ?? "over";
   const yawAxis = snapCardinal(mob.lane?.axis ?? mob.yaw);
@@ -448,11 +483,10 @@ export function passageTick(mob, dt, supported, floating, rand = Math.random, pi
     return;
   }
   const axis = snapCardinal(p.axis);
-  // Hold check reads dry or water pair rows (a water-door crossing holds
-  // while the pair rows read water); flanks stay solid-only either way.
-  const dryFree = makeCellFree(mob);
-  const waterCell = (bx, bz) => isLiquid(getBlock(bx, Math.ceil(mob.pos.y) - 1, bz));
-  const holdFree = (bx, bz) => dryFree(bx, bz) || waterCell(bx, bz);
+  // Unified liquid-blind hold: float-capable mobs read water rows as free,
+  // so a flooded 2-wide holds the same crossing as a dry one; flanks stay
+  // solid-only either way.
+  const holdFree = makeCellFree(mob, true);
   const mouth = isTwoWideMouth(Math.floor(mob.pos.x), Math.floor(mob.pos.z), axis, holdFree, makeCellSolid(mob));
   const r = mob.roam;
   const broken = r && r.mode && mob.target !== r.tgt;

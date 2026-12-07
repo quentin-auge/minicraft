@@ -25,7 +25,7 @@
 //                through each other instead of staying blocked.
 //   R10 rail     a member never leaves its rail while stuck: stall releases
 //                and unstick escapes flip or re-erect the lane instead.
-import { makeCellFree, hasSupport, SERVO_STEP } from "./step.js";
+import { makeCellFree, hasSupport, mobFloatDrive, SERVO_STEP } from "./step.js";
 import { worldRevision } from "../core/store.js";
 import { normYaw, CARDINALS, dirVec } from "./corridor.js";
 import {
@@ -78,11 +78,13 @@ function freshCaches() {
 function bodyPrefix(mob) { return `${mob.dim}|${mob.pos.y}|${mob.h}|${mob.maxDrop}|`; }
 
 // Cell classifier for one body: "free" walkable for the body, "one" when no
-// free 2x2 block contains it. Memoized per body shape and world revision.
+// free 2x2 block contains it. Liquid-blind for float-capable mobs (water
+// reads as free, flanks stay solid-only via the detectors), dry otherwise.
+// Memoized per body shape and world revision.
 function makeOnewideCell(mob) {
   freshCaches();
   const prefix = bodyPrefix(mob);
-  const free = makeCellFree(mob);
+  const free = makeCellFree(mob, true);
   const freeAt = (x, z) => {
     const k = prefix + "f" + x + "," + z;
     let v = cellCache.get(k);
@@ -125,7 +127,8 @@ export function closedRail(mob) {
 }
 
 function discoverRail(mob) {
-  const free = makeCellFree(mob);
+  // Liquid-blind census so a flooded 1-wide reads as one rail.
+  const free = makeCellFree(mob, true);
   const start = [Math.floor(mob.pos.x), Math.floor(mob.pos.z)];
   if (!free(...start)) return null;
   const cells = new Map(), queue = [start];
@@ -280,8 +283,12 @@ function releasePassing(mob) {
 }
 
 function eligible(m) {
-  return m.alive && !m._carried && !m._riding && !m._blast && m.liquid == null &&
-    m.speed > 0 && m.hw < 0.5 && hasSupport(m.pos.x, m.pos.y, m.pos.z, m.hw);
+  // Floating counts as supported: a floater rides its surface like dry
+  // ground rides soil, so rails, meetings and yields run afloat too.
+  // Non-floaters keep the dry support rule (water stays a wall for them).
+  const held = hasSupport(m.pos.x, m.pos.y, m.pos.z, m.hw) || mobFloatDrive(m);
+  return m.alive && !m._carried && !m._riding && !m._blast &&
+    m.speed > 0 && m.hw < 0.5 && held;
 }
 
 // One tick of the rules, before any mob moves (forecast.js calls it).
@@ -611,10 +618,11 @@ function pairPoseOk(mob, peer, meeting, x, z, yaw, recover, deep) {
   return core <= Math.max(coreBudget, recover ? curCore : 0) + 1e-9;
 }
 
-// Closed-rail exits (R7): the census neighbours of the mob's cell.
+// Closed-rail exits (R7): the census neighbours of the mob's cell
+// (liquid-blind, like the census).
 export function onewideSense(mob) {
   if (!mob._onewide?.closed) return null;
-  const free = makeCellFree(mob), cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
+  const free = makeCellFree(mob, true), cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
   const opens = CARDINALS.filter(d => { const [x, z] = dirVec(d); return free(cx + x, cz + z); });
   return { opens, walled: CARDINALS.filter(d => !opens.includes(d)) };
 }

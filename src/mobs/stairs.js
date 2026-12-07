@@ -20,8 +20,11 @@
 // Three-free: plain cell math over the voxel store.
 import {
   groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, liquidSurface, spawnRng, NO_EXPIRY,
-  cellFitsLevel,
+  cellFitsLevel, floatLevelAt,
 } from "./step.js";
+import { isLiquid } from "../core/blocks.js";
+import { getBlock } from "../core/store.js";
+import { mobCanFloat } from "./registry.js";
 import { dropAllowed } from "./livestock.js";
 
 // The 8 directions a step may take: cardinals first, then diagonals, so
@@ -165,8 +168,23 @@ export function stairDiagonal(mob, cx0, cz0, dx, dz, fromLevel) {
   return { via: null };
 }
 
+// A landing holds the body: dry feet on the level — or, for float-capable
+// mobs, a wet cell whose float surface sits within the step window, ridden
+// at the float level (buoyancy owns the level, the commit only aims).
+// Rock reading stays dry-datum: only the feet rule goes wet-tolerant, so
+// corners, sweeps and the planner keep reading the same rock.
+function landingHolds(mob, cx, cy, cz) {
+  if (cellFitsLevel(mob, cx, cy, cz)) return true;
+  if (!mobCanFloat(mob)) return false;
+  const fl = floatLevelAt(mob, cx + 0.5, cz + 0.5, cy);
+  if (!fl) return false;
+  if (aabbIntersectsSolid(cx + 0.5, fl.y, cz + 0.5, mob.hw, mob.h)) return false;
+  return centerHeadroom(cx + 0.5, fl.y, cz + 0.5, mob.h);
+}
+
 // Eligibility of one landing cell: the body fits it standing on its own
-// level with headroom, the feet stay dry, and it is not a trap — a
+// level with headroom — feet dry, or wet-but-floatable (see
+// landingHolds) — and it is not a trap: a
 // same-level fitting neighbour walks on, or another eligible drop/jump
 // lies within scan range of the landing (the staircase continues). The
 // level change itself is checked by the caller.
@@ -179,27 +197,31 @@ export function stairDiagonal(mob, cx0, cz0, dx, dz, fromLevel) {
 // walks on, or another eligible drop/jump lies within scan range of it.
 // The level change itself is checked by the caller.
 function flightContinues(mob, cx, cz, g, climbs) {
+  // A wet landing continues only downward (a real submerged flight), never
+  // sideways: flat water is a swim, not a stair — the pool entry stays a
+  // roam/lottery affair, never a yellow commit.
+  const landingWet = isLiquid(getBlock(cx, Math.floor(g), cz));
   for (const [dx, dz] of STEP_DIRS) {
     const nx = cx + dx, nz = cz + dz;
     const ng = surfaceAt(nx, nz, g);
     if (ng == null) continue;
     if (Math.abs(ng - g) <= 1e-3) {
-      if (cellFitsLevel(mob, nx, ng, nz)) return true;
+      if (!landingWet && landingHolds(mob, nx, ng, nz)) return true;
       continue;
     }
     if (ng < g - 1e-3 && Math.abs(g - ng - 1) <= 1e-3) {
-      if (cellFitsLevel(mob, nx, ng, nz)) return true;
+      if (landingHolds(mob, nx, ng, nz)) return true;
       continue;
     }
     if (climbs && ng > g + 1e-3 && Math.abs(ng - g - 1) <= 1e-3) {
-      if (cellFitsLevel(mob, nx, ng, nz)) return true;
+      if (landingHolds(mob, nx, ng, nz)) return true;
     }
   }
   return false;
 }
 
 function landingOk(mob, cx, cz, g, climbs, allowEnd = false) {
-  if (!cellFitsLevel(mob, cx, g, cz)) return false;
+  if (!landingHolds(mob, cx, g, cz)) return false;
   if (flightContinues(mob, cx, cz, g, climbs)) return true;
   return allowEnd;
 }
@@ -228,7 +250,7 @@ function walkFlatTo(mob, cx0, cz0, dx, dz, k, L) {
     const ix = cx0 + dx * j, iz = cz0 + dz * j;
     const jx = cx0 + dx * (j - 1), jz = cz0 + dz * (j - 1);
     const ig = surfaceAt(ix, iz, L);
-    if (ig == null || Math.abs(ig - L) > 1e-3 || !cellFitsLevel(mob, ix, L, iz)) return false;
+    if (ig == null || Math.abs(ig - L) > 1e-3 || !landingHolds(mob, ix, L, iz)) return false;
     if (!cornerFree(mob, jx, jz, L, ix, iz)) return false;
   }
   return true;
@@ -242,7 +264,7 @@ function flightAxisBlocked(mob, cx0, cz0, yaw, L) {
   const ahead = nearestDir(yaw);
   const aheadSurf = surfaceAt(cx0 + ahead[0], cz0 + ahead[1], L);
   return !(aheadSurf != null && Math.abs(aheadSurf - L) <= 1e-3 &&
-    cellFitsLevel(mob, cx0 + ahead[0], L, cz0 + ahead[1]));
+    landingHolds(mob, cx0 + ahead[0], L, cz0 + ahead[1]));
 }
 
 // The flight may end on a dead-end landing: the bottom of a flight is a

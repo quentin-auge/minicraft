@@ -17,7 +17,7 @@
 // A lone drop into a pit never commits; neither does a +1 climb for
 // walkers (stepUp 0 — no mob can jump).
 import assert from "node:assert/strict";
-import { STONE } from "../../../src/core/blocks.js";
+import { STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
@@ -208,6 +208,39 @@ console.log("PASS scan");
   assert.ok(trace[trace.length - 1].x > 10, "straight: regular movement walks on after release");
 }
 console.log("PASS straight");
+
+// --- water on the tread: the yellow commit still fires and walks it -----
+// A block of water sitting on a middle tread changes nothing about the
+// commit: liquid never influences commits. Buoyancy owns the landing at
+// execution, and the contact lottery stays out of step flights (open roam
+// only) — even a hostile always-ignore stream cannot veto the descent.
+{
+  const h = {
+    ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1,
+  };
+  buildRig(h, { floor: 1 });
+  setBlock(3, 3, 0, WATER);
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  mob.floatCapable = true;
+  mob.capabilities = { walk: true, float: true };
+  mob.stepRng = () => 0;
+  const found = scanStep(mob);
+  assert.ok(found != null, "scan: a wet tread still reads as a landing");
+  assert.deepEqual([found.x, found.z], [3.5, 0.5],
+    "scan: aims the wet tread like a dry one");
+  mob.trng = () => 0.95;
+  assert.equal(maybeStepCommit(mob, () => 0), true, "commit: water on the tread still commits");
+  assert.equal(mob.roam?.step, true, "commit: yellow while stepping wet");
+  const target = { x: 20.5, z: 0.5 };
+  const trace = run(mob, target, 900);
+  assert.ok(trace.some((p) => p.step), "wet: the step commit walks the mob down");
+  assert.ok(minY(trace) <= 1 + 1e-3, "wet: the mob reaches the bottom landing");
+  assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+    "wet: never inside a wall");
+  assert.ok(!trace[trace.length - 1].step, "wet: the commit releases at the bottom");
+  assert.ok(trace[trace.length - 1].x > 10, "wet: regular movement walks on after release");
+}
+console.log("PASS wet-tread");
 
 // --- diagonal stairs: commit on the diagonal, walk it with no axis snap.
 {

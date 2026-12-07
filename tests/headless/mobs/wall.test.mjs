@@ -129,7 +129,7 @@ function steadyBlue(trace) {
 
 // --- touch latches every time when pinned (legacy 100%: no gate draw,
 // no budget — geometry asserts below run unpinned in the entry rigs).
-// Straight-on touches (heading within HEADON_TOL of the wall normal)
+// Straight-on touches (heading within INTENT_ALIGN_TOL of the wall normal)
 // draw lots between both parallels; oblique touches keep their sense
 // (target side, else the yaw tiebreak). Either way the ride is
 // permanent while pinned: still blue at the end. ---

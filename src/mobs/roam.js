@@ -20,7 +20,7 @@ import {
 import {
   makeStepOk, makeCellFree, makeCellSolid, turnTo, moveClamped, moveVector, driveToward, strideTarget,
   dropLane, TURN_RATE, VIRTUAL_W, NO_EXPIRY, SPIN, descendOk, slideDeflect,
-  segmentWalkable, aabbIntersectsSolid, mobFloatDrive,
+  segmentWalkable, aabbIntersectsSolid, mobFloatDrive, STRADDLE_POP_VY,
 } from "./step.js";
 import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
@@ -120,13 +120,20 @@ function shuffled(arr, rand = Math.random) {
 // stay absolute. The cell lets touch-ride re-decisions check same-wall
 // continuity (see sameWallFace/connectedTake) instead of latching whatever
 // wall stands near.
-export function measureWallTake(mob, axis, sideDir, origin = null, range = FOLLOW_RANGE + 0.05) {
+// blind (continuity, exits, corners, tips): liquid-blind reads for
+// float-capable mobs — water never forms a followed face, so a flooded
+// hole reads as the hole it is. The one reader that keeps live reads is
+// the straight-keep of a liquid-faced ride (mover.js followExit), which
+// parades its own water edge. Contact latches keep the live reads
+// (blind=false) so a water edge stays latchable for the ride-the-rim
+// outcome.
+export function measureWallTake(mob, axis, sideDir, origin = null, range = FOLLOW_RANGE + 0.05, blind = false) {
   const [ax] = dirVec(axis);
   const [sx, sz] = dirVec(sideDir);
   const latIsX = ax === 0;
   const ox = origin ? origin.x : mob.pos.x, oz = origin ? origin.z : mob.pos.z;
   const cx = Math.floor(ox), cz = Math.floor(oz);
-  const cellFree = makeCellFree(mob, mobFloatDrive(mob));
+  const cellFree = makeCellFree(mob, blind ? true : mobFloatDrive(mob));
   for (let k = 1; k < 4; k++) {
     const bx = cx + sx * k, bz = cz + sz * k;
     if (!cellFree(bx, bz)) {
@@ -186,18 +193,19 @@ export const LATCH_FRESH_TICKS = 30;
 // ticks). Same glue at the end, no visible sideways jump at the start.
 export const GENTLE_RATE = 0.3;
 export const GENTLE_FRESH_TICKS = 90;
-// Head-on tolerance: at or below this gap between the mob's heading and
-// the wall normal the touch counts as straight-on (90°) and draws lots;
-// past it the touch counts as oblique (<90°) and keeps its direction.
-// One place to tune both behaviours.
-export const HEADON_TOL = 0.26; // ~15 degrees
+// Intention-alignment tolerance: at or below this gap the mob counts as
+// settled on its cap (going where it looks) or straight-on to a wall
+// (touch symmetric, no side indicated). Past it the touch counts as
+// oblique (<90°) and keeps its direction. One place to tune both gates;
+// the lottery draws frontal contacts only through this same gap.
+export const INTENT_ALIGN_TOL = 0.26; // ~15 degrees
 // Touch latch (50/50 entry — WALL_ENTRY_P — on real contact, no random
 // before the measure, so open-field and true 1-wide ticks draw nothing):
 // the way ahead is blocked and the contacted wall is latched as a
 // virtual corridor.
 // axisProbe is the snapped facing (into the wall); the lane runs along
 // one of its two parallels, on the contacted side. Straight-on touches
-// (heading within HEADON_TOL of the wall normal) draw lots 50/50 between
+// (heading within INTENT_ALIGN_TOL of the wall normal) draw lots 50/50 between
 // the two parallels — even with a target to one side; oblique touches
 // keep their direction (target side first, else the current sense).
 // A refused contact holds the next latch off (FOLLOW_COOL) and declines
@@ -211,7 +219,7 @@ export function latchTouchWall(mob, dt, axisProbe, targetHeading = null, rand = 
   let axis;
   if (o.forcedAxis != null) {
     axis = o.forcedAxis;
-  } else if (yawDiff(mob.yaw, axisProbe) <= HEADON_TOL) {
+  } else if (yawDiff(mob.yaw, axisProbe) <= INTENT_ALIGN_TOL) {
     axis = rand() < 0.5 ? opts[0] : opts[1];
   } else if (targetHeading != null) {
     axis = yawDiff(targetHeading, opts[1]) < yawDiff(targetHeading, opts[0]) ? opts[1] : opts[0];
@@ -265,9 +273,9 @@ export function latchFlankTouch(mob, dt, axis, rand = Math.random, o = {}) {
   if (!ma && !mb) return null;
   // 2-wide mouths thread straight: a flank graze inside one is passage,
   // never contact — declining here instead of yanking the mob onto an edge
-  // line.
+  // line. Liquid-blind so flooded mouths thread too.
   if (isTwoWideMouth(
-    Math.floor(mob.pos.x), Math.floor(mob.pos.z), axis, makeCellFree(mob), makeCellSolid(mob))) return null;
+    Math.floor(mob.pos.x), Math.floor(mob.pos.z), axis, makeCellFree(mob, true), makeCellSolid(mob))) return null;
   // Nearest face wins; ties keep the flank the mob already leans toward.
   const [ax] = dirVec(axis);
   const latIsX = ax === 0;
@@ -322,7 +330,9 @@ export const EXIT_WALL_MARGIN = 0.25;
 export const EXIT_ROAM_GRACE = 0.5;
 export function exitMouth(mob, exitAxis, dt, supported, floating, rand = Math.random, pickTarget, sense = null, opts = {}) {
   exitAxis = snapCardinal(exitAxis);
-  const cellFree = sense?.cellFree ?? makeCellFree(mob);
+  // Liquid-blind reads so flooded 1-wide/2-wide mouths exit like dry ones;
+  // wall sensing keeps the live drive.
+  const cellFree = sense?.cellFree ?? makeCellFree(mob, true);
   const kind = opts.kind ?? (isTwoWideMouth(
     Math.floor(mob.pos.x), Math.floor(mob.pos.z), exitAxis, cellFree, makeCellSolid(mob)) ? 2 : 1);
   // Every exit arms the entry-cooldown timer. The key travels with it when
@@ -367,8 +377,9 @@ export function exitMouth(mob, exitAxis, dt, supported, floating, rand = Math.ra
 
 // Strictly-close flank gap behind the kind-2 wall intent: face distance
 // within touch range plus the exit margin — a centered body never qualifies.
+// Liquid-blind: a water flank is no wall to hug.
 function closeFlankGap(mob, exitAxis, side) {
-  const m = measureWallTake(mob, exitAxis, side, null, FLANK_TOUCH_D + 0.05 + EXIT_WALL_MARGIN);
+  const m = measureWallTake(mob, exitAxis, side, null, FLANK_TOUCH_D + 0.05 + EXIT_WALL_MARGIN, true);
   if (!m) return null;
   const [ax] = dirVec(exitAxis);
   return Math.abs(m.face - (ax === 0 ? mob.pos.x : mob.pos.z));
@@ -439,7 +450,7 @@ function turnedMeasure(mob, exitAxis, sideDir, supported, floating, cellFree) {
   const wallDir = normYaw(newAxis + (pickLeft ? -Math.PI / 2 : Math.PI / 2));
   const [nax, naz] = dirVec(newAxis);
   const ox = mob.pos.x + nax * PROBE_DIST, oz = mob.pos.z + naz * PROBE_DIST;
-  const m = measureWallTake(mob, newAxis, wallDir, { x: ox, z: oz });
+  const m = measureWallTake(mob, newAxis, wallDir, { x: ox, z: oz }, FOLLOW_RANGE + 0.05, true);
   if (!m) return null;
   const [wx, wz] = dirVec(wallDir);
   const aheadWalled = !cellFree(Math.floor(ox + nax) + wx, Math.floor(oz + naz) + wz);
@@ -459,7 +470,7 @@ function exitArmTake(mob, exitAxis, sideDir, supported, floating, sense, cellFre
   if (sense) {
     const hasNow = (d) => sense.walled.some((w) => yawDiff(w, d) < 1e-6);
     if (hasNow(sideDir)) return { kind: "straight" };
-  } else if (measureWallTake(mob, exitAxis, sideDir)) {
+  } else if (measureWallTake(mob, exitAxis, sideDir, null, FOLLOW_RANGE + 0.05, true)) {
     return { kind: "straight" };
   }
   const t = turnedMeasure(mob, exitAxis, sideDir, supported, floating, cellFree);
@@ -618,8 +629,9 @@ export function cornerTurn(mob, prevAxis) {
     for (const s of [1, -1]) {
       const sideDir = normYaw(Q + s * Math.PI / 2);
       // Extended reach: the face only shows past the tip, just outside
-      // latch range — the commit walks the mob into latch range.
-      const m = measureWallTake(mob, Q, sideDir, { x: ax + qx * 1.0, z: az + qz * 1.0 }, 1.75);
+      // latch range — the commit walks the mob into latch range. Blind:
+      // only real walls round a ride, never water.
+      const m = measureWallTake(mob, Q, sideDir, { x: ax + qx * 1.0, z: az + qz * 1.0 }, 1.75, true);
       if (m) return { axis: Q, face: m.face, dirSign: m.dirSign, sideDir, cell: m.cell };
     }
   }
@@ -645,7 +657,7 @@ export function tipOuterCorner(mob, travelAxis) {
     const [qx, qz] = dirVec(Q);
     for (const s of [1, -1]) {
       const sideDir = normYaw(Q + s * Math.PI / 2);
-      const m = measureWallTake(mob, Q, sideDir, { x: ax + qx * 1.0, z: az + qz * 1.0 }, 1.75);
+      const m = measureWallTake(mob, Q, sideDir, { x: ax + qx * 1.0, z: az + qz * 1.0 }, 1.75, true);
       if (m == null) continue;
       // The take must round the tip itself — not a void edge, not a
       // setback face, not the neighbouring plane: exact tip cell only.
@@ -713,8 +725,9 @@ function wallTip(mob, travelAxis) {
   // mob's side stays open. Past a corridor mouth the bank runs on but
   // the face is gone — without this the tip sails past the mouth and
   // connected takes diverge between open and walled geometries.
+  // Liquid-blind like every continuity read: a flooded row is no wall.
   const mobLat = s > 0 ? F - 1 : F;
-  const cellFree = makeCellFree(mob, mobFloatDrive(mob));
+  const cellFree = makeCellFree(mob, true);
   const mcx = Math.floor(mob.pos.x), mcz = Math.floor(mob.pos.z);
   const solidAt = (k) => {
     const bx = travelIsX ? mcx + ux * k : rowLat;
@@ -759,7 +772,7 @@ export function wallGone(mob, travelAxis) {
   const [ax, az] = dirVec(travelAxis);
   for (const k of [0, 1, 2]) {
     if (measureWallTake(mob, travelAxis, check,
-      { x: mob.pos.x + ax * k, z: mob.pos.z + az * k })) return false;
+      { x: mob.pos.x + ax * k, z: mob.pos.z + az * k }, FOLLOW_RANGE + 0.05, true)) return false;
   }
   if (wallTip(mob, travelAxis) != null) return false;
   return true;
@@ -928,6 +941,13 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
       // Step landing: chain onto the next drop/jump when one waits within
       // ±90° (the commit owns the mob until the stairs run out); else the
       // commit drops here and regular movement resumes below via decide.
+      if (chainStepCommit(mob)) chained = true;
+      else { mob.roam = null; mob.target = null; }
+    } else if (isStepCommit(mob) && floating && Math.abs(mob.vel?.y ?? 0) <= STRADDLE_POP_VY) {
+      // A step commit ends where buoyancy begins: floating calmly means the
+      // commit delivered — chain from the float level when the submerged
+      // flight continues, else hand back to roam (the float plane owns the
+      // body from here). A ballistic fall/pop keeps flying its locked line.
       if (chainStepCommit(mob)) chained = true;
       else { mob.roam = null; mob.target = null; }
     }

@@ -1,21 +1,28 @@
-// Contact lottery for air <-> water <-> liquid transitions (rule-based).
+// Contact lottery for air <-> liquid transitions (rule-based refusal gate).
 // Three-free and pure: no voxel reads here — the mover classifies the
 // contact (dry-water, shore-low, shore-high, open) with step.js probes and
-// this module only draws. One draw per contact: a rising edge (contact key
-// change) plus a TRANS_COOL cooldown gates every draw, so a held contact
-// replays its stored decision instead of re-rolling every tick. Flank graze
-// keeps the legacy 50/50 latch in roam.js — only frontal (nose-blocked)
-// contacts draw from the tables below. Water draws are dry-approach only:
-// a mob already floating never draws its way anywhere (it steers, hops, or
-// rides on the existing machinery). Unavailable options renormalize; past
-// MAX_REROLLS the contact falls back to the legacy grind/stuck path.
+// this module only draws. Stepping itself is liquid-blind for float-capable
+// movers (step.js walks into water by default); only a ride/ignore draw
+// here arms the veto that turns the same water back into a wall.
+// One draw per contact: a rising edge (contact key change) plus a TRANS_COOL
+// cooldown gates every draw, so a held contact replays its stored decision
+// instead of re-rolling every tick. Only frontal (nose-blocked) contacts
+// draw — flank grazes keep the legacy wall latch in roam.js and never draw.
+// Dry-water draws are dry-approach only (a floating mob never draws its way
+// anywhere: it steers, hops, or rides on the existing machinery), and only
+// in open roam: entries, passages, smooth lines, stair flights, plans and
+// maneuvers never draw — the draw belongs to incidental contact (the mover
+// owns that gate in tryPreLane and the wander-fallback shore exit).
+// Unavailable options renormalize; past MAX_REROLLS the contact falls back
+// to the legacy grind/stuck path.
 import { mobCanFloat } from "./registry.js";
 
 // One draw per contact visit: refusals hold the next draw off this long.
 export const TRANS_COOL = 2.0;
-// Dry -> water table: dive in, ride the edge, or keep roaming.
+// Dry -> water table: allow the walk in, ride the edge, or keep roaming.
+// Allow is the explicit no-veto path (the walk enters by default).
 export const DRY_WATER_W = [0.6, 0.2, 0.2];
-export const DRY_WATER_KEYS = ["dive", "ride", "ignore"];
+export const DRY_WATER_KEYS = ["allow", "ride", "ignore"];
 // Floating -> low shore table: hop out, ride the rim, or keep swimming.
 export const SHORE_LOW_W = [0.6, 0.2, 0.2];
 export const SHORE_LOW_KEYS = ["exit", "ride", "ignore"];
@@ -59,7 +66,7 @@ export function drawWithRerolls(keys, weights, available, rand = Math.random) {
   return pick;
 }
 
-// Dry -> water contact (frontal, dry approach): dive, ride, or ignore.
+// Dry -> water contact (frontal, dry approach): allow, ride, or ignore.
 export function resolveDryWaterContact(rand = Math.random, avail = null) {
   const ok = avail ?? (() => true);
   return drawWithRerolls(DRY_WATER_KEYS, DRY_WATER_W, ok, rand);
@@ -138,24 +145,24 @@ export function transitionTick(mob, contact, rand = Math.random) {
 }
 
 // Veto timers behind ignore/ride decisions: while set, the physical
-// executors hold (no dive into water, no auto-hop out) so the decision
+// executors hold (no entry into water, no auto-hop out) so the decision
 // survives until the stuck detector re-picks the mob away. Ride holds the
 // bank both ways while it retries its latch.
 export function armTransitionVeto(mob, intent) {
   if (intent === "ignore" || intent === "ride") {
-    mob._transNoDiveT = TRANS_COOL;
+    mob._transNoEntryT = TRANS_COOL;
     mob._transNoExitT = TRANS_COOL;
   }
 }
 
 export function tickTransitionTimers(mob, dt) {
   mob.transCoolT = Math.max(0, (mob.transCoolT ?? 0) - dt);
-  mob._transNoDiveT = Math.max(0, (mob._transNoDiveT ?? 0) - dt);
+  mob._transNoEntryT = Math.max(0, (mob._transNoEntryT ?? 0) - dt);
   mob._transNoExitT = Math.max(0, (mob._transNoExitT ?? 0) - dt);
 }
 
-export function diveVetoed(mob) {
-  return (mob._transNoDiveT ?? 0) > 0;
+export function entryVetoed(mob) {
+  return (mob._transNoEntryT ?? 0) > 0;
 }
 
 export function exitVetoed(mob) {

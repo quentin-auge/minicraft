@@ -146,7 +146,7 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   fill(0, 0, 0, 12, 0, 12, STONE);
   for (let x = 0; x <= 12; x++) for (let z = 0; z <= 12; z++) setBlock(x, 1, z, x >= 4 && x <= 8 && z >= 4 && z <= 8 ? WATER : STONE);
   const mob = makeFarmMob("pig", 4.1, 2, 6.5, -Math.PI / 2, 12);
-  mob._transNoDiveT = 2;
+  mob._transNoEntryT = 2;
   const back = makeStepOk(mob, true, false, mob.nose.along, -Math.PI / 2);
   assert.ok(back(4.07, 6.5), "bank-veto: stepping back off the water column walks");
   const deeper = makeStepOk(mob, true, false, mob.nose.along, Math.PI / 2);

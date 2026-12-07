@@ -141,7 +141,7 @@ export function createAudit(name, mobs, opts = {}) {
 // with its kind, duration, swap and the R8 activity it saw.
 // Modes a 1-wide member may legitimately be in; anything else (roam,
 // wander, turn-away, detour) is a member that lost its rail (R10).
-const RAIL_MODES = new Set(["rail", "yield", "step", "entry", "passage", "nav", "carried", "frozen", "blast", "hop", "liquid", "air", "swim"]);
+const RAIL_MODES = new Set(["rail", "yield", "step", "entry", "passage", "nav", "carried", "frozen", "blast", "hop", "liquid-column", "air", "swim"]);
 function sampleOnewide(audit) {
   const ow = audit.ow;
   const now = new Set();

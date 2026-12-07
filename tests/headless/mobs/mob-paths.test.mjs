@@ -286,6 +286,36 @@ console.log("PASS doorway (muret)");
 }
 console.log("PASS entry1 (muret)");
 
+// --- parading a fence hole: dry and flooded thread the same violet line --
+// A mob walking along the fence parades past the open hole, latches the
+// wall, draws violet ahead of the hole and turns in — identically when the
+// hole cell holds water: the wall-follow continuity reads liquid-blind,
+// so the flooded hole never parses as a continuing wall.
+for (const wet of [false, true]) {
+  resetWorld("over");
+  clearEntryClaims();
+  setDimension("over");
+  for (let x = -8; x <= 8; x++) for (let z = -2; z <= 10; z++) setBlock(x, 0, z, STONE);
+  for (let x = -3; x <= 3; x++) if (x !== 0) { setBlock(x, 1, 5, STONE); setBlock(x, 2, 5, STONE); }
+  if (wet) setBlock(0, 1, 5, WATER);
+  const mob = makeTestMob("pig", -2.5, FEET, 4.5, Math.PI / 2);
+  mob.rand = () => 0;
+  const fixed = { x: 8.5, z: 4.5 };
+  mob.target = fixed;
+  let violet = 0, crossed = false;
+  for (let t = 0; t < 900; t++) {
+    tickFarmMob(mob, DT, () => fixed);
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
+      `parade wet=${wet}: body in wall @tick${t}`);
+    if (mob.roam?.entry) violet++;
+    if (mob.pos.z > 5.4 && Math.abs(mob.pos.x) < 1.2) { crossed = true; break; }
+    if (mob.pos.x > 7.5) break;
+  }
+  assert.ok(violet > 0, `parade wet=${wet}: violet draws ahead of the hole`);
+  assert.ok(crossed, `parade wet=${wet}: threads the hole instead of parading past`);
+}
+console.log("PASS parade-hole (dry + flooded)");
+
 // --- entryTick units: one 50/50 draw per visit, cooldown, in-flight hold ---
 function scriptRand(values) {
   let i = 0;
