@@ -77,6 +77,8 @@ export const REGIONS = [
   {
     key: "moon",
     dim: "over",
+    celestial: true, // far bodies render fog-free (native rock already is):
+    // anything the player places here must read at 20k like the rock does.
     // Intrinsically lunar blocks; also the fast path so no volume test runs
     // for the common case.
     blocks: [MOON, MOON_WATER],
@@ -95,6 +97,7 @@ export const REGIONS = [
   {
     key: "planets",
     dim: "over",
+    celestial: true, // same fog-free rule as the Moon (see above).
     // Intrinsically planet blocks; same fast path as the Moon.
     blocks: [...PLANET_ROCKS, ...PLANET_WATERS],
     // Anything inside a planet cylinder (padded) or at/above the Voronoi

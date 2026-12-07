@@ -12,6 +12,7 @@ import { AIR, FLOWER, GLOWSTONE, isLiquid } from "../core/blocks.js";
 import { chunkOf, getBlock } from "../core/store.js";
 import { glowstoneMats, ghoststoneMats, materialsFor, liquidSurfaceMat } from "../core/textures.js";
 import { glowVariantAt, isPadGhostVariant } from "../world/glowstone.js";
+import { regionOf } from "./regions.js";
 import { chunkVersion } from "./mesher.js";
 import { ORDERS } from "./orders.js";
 
@@ -26,25 +27,38 @@ const TTL = 8.0; // sim seconds; version expiry normally fires far earlier.
 let sceneRef = null;
 const cells = new Map(); // "x,y,z" -> { x, y, z, id, v, ck, ver, exp }
 const meshes = new Map(); // handle -> { mesh }
-let order = []; // insertion order for oldest-drop
+let order = []; // insertion order for oldest drop
 let dirty = false;
 
 export function initChainProxy(scene) {
   sceneRef = scene;
 }
 
-function handleFor(id, v) {
+function handleFor(id, v, far) {
   if (id === GLOWSTONE) return "g" + v;
   if (isLiquid(id)) return "l" + id;
-  return "b" + id;
+  return far ? "b" + id + ":far" : "b" + id;
 }
-function matsFor(id, v) {
+// Fog-free clones of the shared solid materials for celestial cells: the
+// live trace must read at 20k exactly like the body it sits on (liquids and
+// glowstone are already fog-free or intentionally distance-faded).
+const farMatCache = new Map();
+function matsFor(id, v, far) {
   if (id === GLOWSTONE) return isPadGhostVariant(v) ? ghoststoneMats(v) : glowstoneMats(v);
   // Transient liquid cubes reuse the real outside-sheet material (cached,
   // shared): same texture and opacity, so the proxy-to-mesh swap reads
   // seamless. No pocket/veil/seal pass — the real rebuild takes over.
   if (isLiquid(id)) return liquidSurfaceMat(id, "outside", false);
-  return materialsFor(id);
+  if (!far) return materialsFor(id);
+  const h = "b" + id;
+  if (!farMatCache.has(h)) {
+    farMatCache.set(h, materialsFor(id).map((m) => {
+      const c = m.clone();
+      c.fog = false;
+      return c;
+    }));
+  }
+  return farMatCache.get(h);
 }
 
 // Record this tick's touched cells (ids read back from live voxels: broken
@@ -65,6 +79,9 @@ export function proxyNote(list, now) {
     }
     const v = id === GLOWSTONE ? glowVariantAt(x, y, z) : 0;
     const ck = chunkOf(x) + "_" + chunkOf(z);
+    // Celestial membership is pinned at note time (bounded per-tick cost):
+    // far cells ride the fog-free handle so the live trace reads at 20k.
+    const far = !!regionOf(id, x, y, z)?.celestial;
     if (prev) {
       // Re-touched mid-hold (overlapping pads, repeated steps): refresh the
       // expiry so the cell never blinks out while the stroke is still live.
@@ -72,7 +89,7 @@ export function proxyNote(list, now) {
       prev.ver = chunkVersion(ck);
       continue;
     }
-    cells.set(k, { x, y, z, id, v, ck, ver: chunkVersion(ck), exp: now + TTL });
+    cells.set(k, { x, y, z, id, v, far, ck, ver: chunkVersion(ck), exp: now + TTL });
     order.push(k);
     added = true;
   }
@@ -99,11 +116,11 @@ export function proxyCull(now) {
 
 function rebuild() {
   dirty = false;
-  const groups = new Map(); // handle -> { id, v, list }
+  const groups = new Map(); // handle -> { id, v, far, list }
   for (const c of cells.values()) {
-    const h = handleFor(c.id, c.v);
+    const h = handleFor(c.id, c.v, c.far);
     let g = groups.get(h);
-    if (!g) { g = { id: c.id, v: c.v, list: [] }; groups.set(h, g); }
+    if (!g) { g = { id: c.id, v: c.v, far: c.far, list: [] }; groups.set(h, g); }
     if (g.list.length < CAP) g.list.push(c);
   }
   for (const [h, rec] of meshes) {
@@ -115,7 +132,7 @@ function rebuild() {
   for (const [h, g] of groups) {
     let rec = meshes.get(h);
     if (!rec) {
-      const mesh = new THREE.InstancedMesh(boxGeo, matsFor(g.id, g.v), CAP);
+      const mesh = new THREE.InstancedMesh(boxGeo, matsFor(g.id, g.v, g.far), CAP);
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       mesh.frustumCulled = false; // transient positions; skip bounds tracking
       // Same compositing slot as the real outside liquid sheets.

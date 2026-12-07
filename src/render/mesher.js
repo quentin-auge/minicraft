@@ -145,6 +145,8 @@ function registerRegionMesh(region, mesh) {
 // Region-owned material clones, one set per (region, handle). Cloning lets a
 // region fade its own materials without touching the shared ones still in use
 // by the overworld (a moon glowstone must not fade a ground glowstone).
+// Celestial regions additionally render fog-free: native rock already is, so
+// player-placed blocks read at 20k exactly like the body they sit on.
 function regionMaterials(region, handle, factory) {
   if (!region.revealMaterials) return factory();
   let owned = regionMatCache.get(region.key);
@@ -156,6 +158,9 @@ function regionMaterials(region, handle, factory) {
       c.userData.baseOpacity = m.opacity;
       c.userData.baseDepth = m.depthWrite;
       c.userData.baseTransparent = m.transparent;
+      // Fog-free on far bodies (set before first render, so no recompile):
+      // placed blocks stay vivid at any range like the native rock.
+      if (region.celestial) c.fog = false;
       return c;
     };
     const src = factory();

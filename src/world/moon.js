@@ -776,3 +776,126 @@ function generateBodyLakes(spec, seed, setBlock, x0 = -Infinity, x1 = Infinity) 
 function generateMoonLakes(seed, setBlock) {
   generateBodyLakes(MOON_SPEC, seed, setBlock);
 }
+
+// Sweep surface geometry (pure, spec-taking): one math behind the far-pick
+// projection and the inter-sample walk snap so both agree cell for cell.
+export function domeSurfaceY(spec, x, z) {
+  const R = spec.r ?? MOON_R;
+  const base = spec.top ?? MOON_SURFACE_Y;
+  const thick = spec.thick ?? MOON_THICK;
+  const dx = x - spec.cx, dz = z - spec.cz;
+  const d2 = dx * dx + dz * dz;
+  if (d2 > R * R) return null;
+  const H = Math.floor(Math.sqrt(R * R - d2));
+  return H >= thick ? base - H - 1 : base - thick;
+}
+
+export function wallDistAt(spec, y) {
+  const R = spec.r ?? MOON_R;
+  const base = spec.top ?? MOON_SURFACE_Y;
+  const thick = spec.thick ?? MOON_THICK;
+  if (y > base + 1 || y < base - R - 1) return null;
+  if (y > base - thick) return R;
+  const dy = base - y;
+  if (dy > R) return null;
+  return Math.floor(Math.sqrt(R * R - dy * dy));
+}
+
+// One walk cell back onto the skin (cap, dome, wall), ~2 cells max. Off-body
+// and lake columns pass through for the walk gates to decide.
+export function snapSurfaceCell(spec, x, y, z) {
+  const R = spec.r ?? MOON_R;
+  const base = spec.top ?? MOON_SURFACE_Y;
+  const thick = spec.thick ?? MOON_THICK;
+  const dx = x - spec.cx, dz = z - spec.cz;
+  const d2 = dx * dx + dz * dz;
+  if (d2 > (R + 2) * (R + 2)) return [x, y, z];
+  if (y > base - thick && y <= base + 3 && d2 <= R * R) {
+    if (Math.abs(y - (base + 1)) <= 2) return [x, base + 1, z];
+    return [x, y, z];
+  }
+  const dy = domeSurfaceY(spec, x, z);
+  if (dy !== null && Math.abs(y - dy) <= 2) return [x, dy, z];
+  const dmax = wallDistAt(spec, y);
+  if (dmax !== null && dmax > 0) {
+    const dist = Math.sqrt(d2);
+    if (dist > 0 && Math.abs(dist - (dmax + 0.5)) <= 2) {
+      const s = (dmax + 0.5) / dist;
+      return [Math.round(spec.cx + dx * s), y, Math.round(spec.cz + dz * s)];
+    }
+  }
+  return [x, y, z];
+}
+
+// Single-column lake test: same mask math as eachBodyLakeCol, early-out.
+// Lake wells never sweep (neither above nor inside): openings, not riverbeds.
+export function isBodyLakeCol(spec, seed, x, z) {
+  const R = spec.r ?? MOON_R;
+  const R2 = R * R;
+  const ox = x - spec.cx, oz = z - spec.cz;
+  if (ox * ox + oz * oz > R2) return false;
+  for (const { cx, cz, cr, i } of bodyLakeParams(spec, seed)) {
+    const dx = x - cx, dz = z - cz;
+    if (Math.abs(dx) > cr + 1 || Math.abs(dz) > cr + 1) continue;
+    const ang = Math.atan2(dz, dx);
+    const noise = (hash2(x, z, seed + spec.lakeSalt) - 0.5) * 1.8;
+    const rr = cr + noise + Math.sin(ang * 3 + i) * 0.7;
+    if (dx * dx + dz * dz > rr * rr) continue;
+    const h = Math.floor(Math.sqrt(R2 - ox * ox - oz * oz));
+    if (h === 0) continue;
+    return true;
+  }
+  return false;
+}
+
+// Procedural solid test mirroring the generators (cap band + shell).
+// Lake columns read solid here; callers check the lake veto first.
+export function bodyCellSolid(spec, x, y, z) {
+  const R = spec.r ?? MOON_R;
+  const base = spec.top ?? MOON_SURFACE_Y;
+  const thick = spec.thick ?? MOON_THICK;
+  const dx = x - spec.cx, dz = z - spec.cz;
+  const d2 = dx * dx + dz * dz;
+  if (d2 > R * R) return false;
+  if (y > base) return false;
+  if (y > base - thick) return true;
+  const dy = base - y;
+  const dist2 = d2 + dy * dy;
+  const inner = (R - thick) * (R - thick);
+  return dist2 <= R * R && dist2 >= inner;
+}
+
+// Exact surface cell for a geometric body hit, any angle or range: top lands
+// above the cap, underside below the dome shell, sides radially outside the
+// wall. Null on lake wells, below the sphere, or off-disc: lift the pen.
+export function projectSurfaceTarget(hit, seed) {
+  const spec = hit?.body ?? hit?.spec;
+  if (!spec || !hit.face || !Number.isFinite(spec.top)) return null;
+  const base = spec.top;
+  const f = hit.face;
+  const ax = Math.abs(f[0]), ay = Math.abs(f[1]), az = Math.abs(f[2]);
+  if (ay >= ax && ay >= az) {
+    if (isBodyLakeCol(spec, seed, hit.x, hit.z)) return null;
+    if (f[1] > 0) return { x: hit.x, y: base + 1, z: hit.z };
+    const y = domeSurfaceY(spec, hit.x, hit.z);
+    if (y === null) return null;
+    return { x: hit.x, y, z: hit.z };
+  }
+  const y = hit.y;
+  const dmax = wallDistAt(spec, y);
+  if (dmax === null) return null;
+  const sx = Math.abs(f[0]) >= Math.abs(f[2]) ? Math.sign(f[0]) : 0;
+  const sz = sx === 0 ? Math.sign(f[2]) : 0;
+  if (!sx && !sz) return null;
+  let ex = hit.x, ez = hit.z;
+  for (let i = 0; i < 4; i++) {
+    const ddx = ex - spec.cx, ddz = ez - spec.cz;
+    if (ddx * ddx + ddz * ddz > dmax * dmax) break;
+    ex += sx;
+    ez += sz;
+  }
+  const qx = ex - spec.cx, qz = ez - spec.cz;
+  if (qx * qx + qz * qz <= dmax * dmax) return null;
+  if (isBodyLakeCol(spec, seed, ex, ez)) return null;
+  return { x: ex, y, z: ez };
+}

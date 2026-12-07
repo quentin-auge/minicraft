@@ -33,6 +33,7 @@ import {
   bodySpecs, bodyReady, markBodyBuilt, moonSpec, nextBodyToStream,
   celestialWaterFor, CELESTIAL_WATERS, CELESTIAL_STREAM_Y,
   rayBodyHit, bodyMeshWant, celestialRevealFactor, FOG_FAR,
+  planetBodyAtPlaced,
 } from "./src/world/planets.js";
 import { tickLod, resetLod, prewarmProxies } from "./src/render/lod.js";
 import { findPenOverwatch } from "./src/world/spawn.js";
@@ -68,9 +69,11 @@ import {
 } from "./src/world/portals.js";
 import { villageFrames } from "./src/world/village.js";
 import {
-  createChainState, chainPressLeft, chainPressRight, chainReleaseLeft,
-  chainReleaseRight, chainResetOnUnlock, chainNoteMouseMove, chainSavePaintRay,
-  chainSaveDigRay, chainAnchorPush, chainNotePressPlace, chainHoldActive, chainBridgeActive, tickChain,
+  createChainState, chainPressLeft, chainPressRight, chainSuspendLeft,
+  chainSuspendRight, chainReleaseLeft, chainReleaseRight, chainResetOnUnlock,
+  chainNoteMouseMove, chainSavePaintRay, chainSaveDigRay, chainAnchorPush,
+  chainNotePressPlace, chainHoldActive, chainFinishing, chainFinishTick,
+  chainBridgeActive, tickChain, CHAIN_SPEC,
 } from "./src/player/chain.js";
 const chain = createChainState();
 // Still-hold light suspension: while the left button drives bridge stairs the
@@ -586,6 +589,8 @@ async function buildWorld() {
   wasBridgeHeld = false;
   wasChainHeld = false;
   clearChainStroke();
+  chainReleaseLeft(chain);
+  chainReleaseRight(chain);
   scene.fog.near = LOAD_FOG_NEAR;
   scene.fog.far = LOAD_FOG_FAR;
   envAir.near = LOAD_FOG_NEAR;
@@ -848,6 +853,8 @@ async function runTravel(dest, msg) {
   wasBridgeHeld = false;
   wasChainHeld = false;
   clearChainStroke();
+  chainReleaseLeft(chain);
+  chainReleaseRight(chain);
   while (disposeSome(80)) {
     if (!alive()) return;
     await raf();
@@ -1290,7 +1297,15 @@ document.addEventListener("mousemove", (e) => {
   setYaw(player.yaw - e.movementX * 0.0022);
   const p = player.pitch - e.movementY * 0.0022;
   setPitch(Math.max(-Math.PI / 2 + 0.01, Math.min(Math.PI / 2 - 0.01, p)));
-  chainNoteMouseMove(chain, e.movementX, e.movementY);
+  // Aim-scaled travel: cells per pixel at the current aim distance (0.0022 is
+  // the sensitivity above), so chain gates mean the same surface motion at
+  // 5 blocks and at 40000. Falls back to the last measured stroke range, then
+  // to the unscaled pixel thresholds while nothing has been aimed yet.
+  const _cb = currentBlock;
+  const _adist = _cb
+    ? Math.hypot(_cb.x + 0.5 - camera.position.x, _cb.y + 0.5 - camera.position.y, _cb.z + 0.5 - camera.position.z)
+    : (chain.paintDist || chain.digDist || 0);
+  chainNoteMouseMove(chain, e.movementX, e.movementY, _adist > 0 ? _adist * 0.0022 : undefined);
 });
 
 document.addEventListener("mousedown", (e) => {
@@ -1304,8 +1319,6 @@ document.addEventListener("mousedown", (e) => {
     if (id === TNT && fireHomingTnt(camera)) return;
     chainPressLeft(chain, selectedId());
     chainSavePaintRay(chain, camera);
-    const face = currentBlock ? currentBlock.face : null;
-    const base = currentBlock ? [currentBlock.x, currentBlock.y, currentBlock.z] : null;
     const changed = placeAtSelection(id, camera.position.y);
     if (changed) {
       // Liquid pours queue their remesh: the reaction visuals (sinking
@@ -1315,9 +1328,15 @@ document.addEventListener("mousedown", (e) => {
       // edits ride the budgeted drain when built, sync otherwise.
       if (isLiquid(id)) queueRefreshBlocks(changed);
       else refreshEdit(changed);
+      // Far taps on a celestial body ride the prune-exempt queue too, like
+      // held strokes: a built-but-never-meshed body would otherwise drop the
+      // window-queue key outside the stream range.
+      if (currentBlock && currentBlock.body && dimHasMoon(dim)) queueCelestialChunks(changed);
       notifyEndermanVoxelChange(changed, camera, dim);
-      if (face && base) chainNotePressPlace(chain, base[0] + face[0], base[1] + face[1], base[2] + face[2]);
-      else for (const c of changed) chainAnchorPush(chain, c[0], c[1], c[2]);
+      // Seed the hold from the actually placed cell: the aim face can
+      // disagree with it on far unbuilt bodies, where the tap projects onto
+      // the procedural surface instead of the geometric face.
+      chainNotePressPlace(chain, changed[0][0], changed[0][1], changed[0][2]);
     }
   } else if (e.button === 2) {
     chainPressRight(chain);
@@ -1341,6 +1360,7 @@ document.addEventListener("mousedown", (e) => {
         const changed = breakBlockAt(bt.x, bt.y, bt.z, { eyeY: camera.position.y });
         if (changed.length) {
           refreshEdit(changed);
+          if (dimHasMoon(dim)) queueCelestialChunks(changed);
           notifyEndermanVoxelChange(changed, camera, dim);
         } else toast("No TNT on this body");
       }
@@ -1356,8 +1376,33 @@ document.addEventListener("mousedown", (e) => {
   }
 });
 document.addEventListener("mouseup", (e) => {
-  if (e.button === 0) chainReleaseLeft(chain);
-  if (e.button === 2) chainReleaseRight(chain);
+  if (e.button === 0) {
+    // Release inertia: an unfinished paint walk stays armed on its frozen
+    // arc and the main loop replays it through bounded finish ticks (same
+    // budgets, same rules) until it completes — unbounded coverage, no
+    // one-frame hitch. Guarded like the press path.
+    if (isLocked() && started && !anyPanelOpen()) {
+      chainSuspendLeft(chain, {
+        camera,
+        currentBlock,
+        selectedId,
+      });
+    } else {
+      chainReleaseLeft(chain);
+    }
+  }
+  if (e.button === 2) {
+    // Same inertia for dig: an unfinished break walk finishes post-release.
+    if (isLocked() && started && !anyPanelOpen()) {
+      chainSuspendRight(chain, {
+        camera,
+        currentBlock,
+        selectedId,
+      });
+    } else {
+      chainReleaseRight(chain);
+    }
+  }
   if (isGrappleButton(e.button) && hookActive()) cancelHook(true);
 });
 document.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -2037,6 +2082,10 @@ function loop(now) {
       currentBlock: hit,
       selectedId: selectedId(),
       pick: (eye, dir, skip) => pickBlock(eye, dir, skip) ?? pickCelestialBody(eye, dir),
+      // DDA-only twin for the sweep's analytic path: rules out a nearer
+      // local hit before projecting an unbuilt body. Capped to the streamed
+      // neighborhood (CHAIN_SPEC.voxelSteps): past it only bodies exist.
+      pickVoxel: (eye, dir, skip) => pickBlock(eye, dir, skip, Infinity, CHAIN_SPEC.voxelSteps),
       // Batched chain writes: per-cell portal/light work is deferred
       // to flushChainBatch below, once per tick over the union of cells;
       // the liquid purge waits for the stroke release (endChainStroke).
@@ -2047,6 +2096,29 @@ function loop(now) {
       pos,
       yaw: player.yaw,
     }) : [];
+    // Release inertia: a released-but-unfinished stroke replays its frozen
+    // arc through one bounded finish tick per frame (same budgets, same
+    // rules) until it completes — then the stroke fully releases below.
+    if (!chaining && !rocketFlying() && chainFinishing(chain)) {
+      const res = chainFinishTick(chain, {
+        camera,
+        currentBlock: hit,
+        selectedId: selectedId(),
+        pick: (eye, dir, skip) => pickBlock(eye, dir, skip) ?? pickCelestialBody(eye, dir),
+        pickVoxel: (eye, dir, skip) => pickBlock(eye, dir, skip, Infinity, CHAIN_SPEC.voxelSteps),
+        place: (id, x, y, z) => tryPlace(id, x, y, z, { batch: true }) || [],
+        breakAt: (x, y, z) => breakBlockAt(x, y, z, { batch: true }),
+        getBlock: (x, y, z) => getBlock(x, y, z),
+        isOob: (x, y, z) => outOfWorld(x, y, z),
+        pos,
+        yaw: player.yaw,
+      });
+      for (const c of res.touched) touched.push(c);
+      if (res.done) {
+        chainReleaseLeft(chain);
+        chainReleaseRight(chain);
+      }
+    }
     // Bridge-only suspension: still-hold placements (and streamed chunks
     // alike) build geometry-only; moving strokes keep the full bake.
     const bridge = chainBridgeActive(chain);
@@ -2058,7 +2130,7 @@ function loop(now) {
       // rebuilds only chunks whose meshes can change instead of fanning out
       // over the halo range.
       const liquidCells = takeLiquidCells();
-      if (chainHoldActive(chain)) {
+      if (chainHoldActive(chain) || chainFinishing(chain)) {
         // Remember the bridge union for the release tint pass.
         if (bridge) for (const c of touched) bridgeTouchedUnion.push(c);
         queueRefreshBlocks(touched, liquidCells);
@@ -2080,8 +2152,11 @@ function loop(now) {
     // the periodic scanner, like band wipes) and join the bridge tint
     // union on a bridge release, else rebuild through the budgeted drain
     // past the sync threshold (see CHAIN_RELEASE_SYNC_MAX); End notifies
-    // match the touched path above.
-    if (wasChainHeld && !chainHoldActive(chain)) {
+    // match the touched path above. The gate stays armed through
+    // post-release finish ticks, so a released mid-arc stroke still purges
+    // once whole.
+    const chainActive = chainHoldActive(chain) || chainFinishing(chain);
+    if (wasChainHeld && !chainActive) {
       const purged = endChainStroke();
       if (purged.length) {
         notifyEndermanVoxelChange(purged, camera, dim);
@@ -2103,7 +2178,7 @@ function loop(now) {
         else refreshBlocks(done);
       }
     }
-    wasChainHeld = chainHoldActive(chain);
+    wasChainHeld = chainActive;
     // Bridge release: bake the whole stroke's tint through the budgeted drain
     // (touched union + chunks built under suspension), then resync pools once.
     if (wasBridgeHeld && !bridge) {

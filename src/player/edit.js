@@ -10,7 +10,7 @@ import { dimFloorY, dimTntTiersUnlocked, dimHasMoon } from "../world/dimensions.
 import { isTntTierUnlocked } from "../world/tntunlock.js";
 import { PLAYER_HW, PLAYER_H, pos } from "./physics.js";
 import { igniteTNT, isLitTNT, detonateNow, noteTntPlaced, kindOfBlock, trackMegaPlaced, trackRegularTntPlaced, trackBodyTnt } from "../fx/tnt.js";
-import { planetBodyAtPlaced, activeBodySeed, rayBodyHit, bodyReady, bodySurfaceCell, noteBodyInteract } from "../world/planets.js";
+import { planetBodyAtPlaced, activeBodySeed, rayBodyHit, bodyReady, bodySurfaceCell, noteBodyInteract, CELESTIAL_FADE_Y } from "../world/planets.js";
 import { refreshBlocks, isChunkBuilt, queueCelestialChunks } from "../render/mesher.js";
 import { noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt } from "../world/glowstone.js";
 import { noteFlowerPlace, flowerPetalColors } from "../world/flowers.js";
@@ -19,7 +19,7 @@ import { armReaction } from "../world/reactions.js";
 import { clearCellState } from "../world/clearcell.js";
 import { dressNoteBreak } from "../world/dress.js";
 import { notePoolEdit } from "../render/poollights.js";
-import { MOON_MIN_Y, MOON_R, markMoonDirty, generateBodySurfaceRows, generateBodyUnderRows, requestBodyFill, keepBodyCell } from "../world/moon.js";
+import { MOON_MIN_Y, MOON_R, markMoonDirty, requestBodyFill, keepBodyCell, projectSurfaceTarget } from "../world/moon.js";
 import { notePortalEdit, notePortalEdits, notePortalFramesOnly, toast } from "../world/portals.js";
 import { allMobs } from "../mobs/registry.js";
 import { cellBlockedByMob } from "../mobs/carry.js";
@@ -282,21 +282,17 @@ export function tryPlace(id, px, py, pz, opts) {
   // anywhere in the key range.
   if (py < 0 && !dimInfinite()) return null;
   // Remote builds: a face-adjacent cell of an unbuilt body (picked past DDA
-  // range) materializes the body first, or the placement would land in void
-  // and the next fill would pave over it.
+  // range) materializes the body on demand. Never slice-build here: a
+  // per-cell full-diameter slice would pave the stroke's own walk path with
+  // rock (the next walk cells collide, hug into towers and strand) at ~2000
+  // writes per placement. Protect the cell and queue the chunk instead — the
+  // background slicer materializes the body around it (skipping kept cells),
+  // and the placed cell remeshes sync when its chunk is already built.
   {
     const b = planetBodyAtPlaced(px, py, pz);
     if (b && dimHasMoon(dim) && !bodyReady(activeBodySeed(), b.key)) {
-      // First touch builds only the target column now (cap + shell + lake
-      // shafts for that column); the main-loop slicer completes the rest
-      // over frames — no single-frame whole-body hitch on first placing.
-      // Remesh the real column chunk when built (sync, so the placed block
-      // shows at once); unbuilt far chunks ride the celestial queue — the
-      // old call passed chunk coords as voxel coords and refreshed the
-      // wrong neighborhood while leaving the placed cell unmeshed.
       const seed = activeBodySeed();
-      generateBodySurfaceRows(b, seed, setBlock, px, px + 1);
-      generateBodyUnderRows(b, seed, setBlock, px, px + 1, getBlock);
+      keepBodyCell(seed, b.key, px, py, pz);
       requestBodyFill(seed, b.key);
       if (isChunkBuilt(chunkOf(px) + "_" + chunkOf(pz))) refreshBlocks([[px, 0, pz]]);
       else queueCelestialChunks([[px, 0, pz]]);
@@ -466,6 +462,20 @@ export function clearChainStroke() {
 
 export function placeAtSelection(id, eyeY) {
   if (!currentBlock) return null;
+  // Discrete taps on a geometric body pick project like the sweep (exact
+  // surface cell, lake wells and off-disc grazes refused), so taps seed
+  // anchors on the surface instead of floating under the shell. Below the
+  // reveal band the region would hide the result: refuse instead (unbuilt
+  // bodies only — built voxels are already meshed).
+  const b = currentBlock.body;
+  if (b && currentBlock.id === AIR) {
+    const unbuilt = !bodyReady(activeBodySeed(), b.key);
+    if (unbuilt && eyeY != null && eyeY < CELESTIAL_FADE_Y) return null;
+    const p = projectSurfaceTarget(currentBlock, activeBodySeed());
+    if (!p) return null;
+    const opts = eyeY == null ? undefined : { eyeY };
+    return tryPlace(id, p.x, p.y, p.z, opts);
+  }
   const [nx, ny, nz] = currentBlock.face;
   const opts = eyeY == null ? undefined : { eyeY };
   return tryPlace(id, currentBlock.x + nx, currentBlock.y + ny, currentBlock.z + nz, opts);
