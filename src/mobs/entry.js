@@ -18,11 +18,11 @@
 // never drops its line: the commit stays pending under the ride (blue held,
 // yaw locked — no pivot toward the mouth) and the servo erects the guided
 // hole-ward touch once the nose meets the wall (tryGuidedErect). A straight
-// lanelless push that wedges past ENTRY_STALL_T touches the blocking wall
-// and follows it toward the hole with the existing ride machinery (forced
-// hole-ward, no new draw); when no wall is latchable at all it detours via
-// the mouth's approach cell (same commit, still violet — a frontal push
-// from the approach clips no corner); only a wedged detour gives up (the
+// lanelless push never slides laterally: it walks at its slot head-on in
+// every phase, and a wedge past ENTRY_STALL_T re-approaches axially (a
+// fresh walkable point on the corridor axis, same commit, still violet —
+// a frontal push from the approach clips no corner); when no axial
+// approach walks it detours, and only a wedged detour gives up (the
 // commit closes with a re-draw cooldown).
 // The servo takes over naturally when the mob turns tunneled, and a wall
 // touched on the way still latches through the usual contact path once
@@ -41,9 +41,9 @@
 // head-on at a 2-wide with no commit is captured outright (captureTwoWide,
 // deterministic backstop after a refused or empty violet scan): the passage
 // opens with no approach walk.
-import { ENTRY_P, ENTRY_SCAN_T, ENTRY_TIMEOUT, ENTRY_COOL_T, CARDINALS, findEntries, dirVec, snapCardinal, isTwoWideMouth, mouthPairCells, mouthKey, mouthCellKey } from "./corridor.js";
-import { makeCellFree, makeCellSolid, makeCellSolidTall, dropLane, NO_EXPIRY, segmentWalkable, mobFloatDrive, commitStanceCellY, datumCellAt, levelFreeAt, levelSolidAt, effStepUp } from "./step.js";
-import { roamSpan, ARRIVE_D, SPAN_MAX, exitMouth } from "./roam.js";
+import { ENTRY_P, ENTRY_SCAN_T, ENTRY_TIMEOUT, ENTRY_COOL_T, ENTRY_STALL_T, CARDINALS, findEntries, dirVec, snapCardinal, normYaw, isTwoWideMouth, mouthPairCells, mouthKey, mouthCellKey } from "./corridor.js";
+import { makeCellFree, makeCellSolid, makeCellSolidTall, dropLane, NO_EXPIRY, segmentWalkable, mobFloatDrive, commitStanceCellY, datumCellAt, levelFreeAt, levelBankAt, levelSolidAt, effStepUp, makeStepOk, aabbIntersectsSolid, SOFT_NOSE_GRACE } from "./step.js";
+import { roamSpan, ARRIVE_D, SPAN_MAX, exitMouth, ALIGN_T } from "./roam.js";
 import { navOnPath } from "./nav.js";
 
 // Deciding mob per passage (mouth cell, or cell pair for 2-wide),
@@ -105,6 +105,21 @@ export const CAPTURE_COS = 0.9;
 // Dock range for a violet vertical leg (m): inside it a committer stops
 // parading past the mouth, faces the slot and steps up onto it.
 export const ENTRY_DOCK_R = 2.0;
+// Centered-handoff tolerances for a two-phase violet's second leg: the
+// approach cell only hands off to the slot once the mob actually stands on
+// it (VIOLET_DOCK_D) facing the slot (VIOLET_DOCK_YAW) — otherwise the
+// push leaves diagonally and wedges the nose on a jamb, aborts, and walks
+// away. A loose arrival keeps walking the approach and converges.
+export const VIOLET_DOCK_D = 0.15;
+export const VIOLET_DOCK_YAW = 0.3;
+// Off-axis tolerance (rad) for a violet approach: past it the direct walk
+// would clip a jamb on its final stretch, so the commit walks the approach
+// cell on the corridor axis first (head-on) instead of grinding in
+// diagonally — the same two-phase shape as a vertical leg, for geometry.
+// ~29°: below it the nose graze stays inside the jamb tolerance and the
+// straight push (plus the stall slide) threads cleanly; past it the mob
+// realigns instead of mounting the muret.
+export const VIOLET_ALIGN_T = 0.5;
 function captureTwoWide(mob) {
   if (mob.lane || mob.passage) return false;
   const axis = snapCardinal(mob.yaw);
@@ -205,23 +220,63 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
     if (!arrived && !overdue) return true;
     // Two-phase violet, second leg: the approach cell is reached — face the
     // slot and step onto it (the dock-and-hop in the mover owns the hop for
-    // step-up legs; step-down legs walk off and fall). The commit, claim and
-    // cooldowns survive.
+    // step-up legs; step-down legs walk off and fall). The handoff always
+    // needs the facing: pushing diagonally into the jambs wedges the nose
+    // a stride later even when the body line walks. It fires centered on
+    // the approach (VIOLET_DOCK_D); a loose arrival otherwise keeps walking
+    // the approach and converges, and a stalled approach hands off anyway
+    // when the frontal push walks from the wedge (the gated drive pivots
+    // to face the slot before it pushes — grinding in place until the
+    // timeout is never useful). A stall the push cannot walk keeps the
+    // approach instead, so the stall path (re-approach, detour, give-up)
+    // owns it. The handoff clears the detour and re-arms the stall. The
+    // commit, claim and cooldowns survive.
     if (arrived && r.slotPend) {
       const s = r.slotPend;
+      const pushYaw = Math.atan2(s.x - mob.pos.x, s.z - mob.pos.z);
+      const nearOk = Math.hypot(r.target.x - mob.pos.x, r.target.z - mob.pos.z) < VIOLET_DOCK_D;
+      const yawOk = Math.abs(normYaw(pushYaw - (r.axis ?? mob.yaw))) < VIOLET_DOCK_YAW;
+      // A guided ride keeps the legacy loose handoff: its nose is
+      // supposed to meet the wall (that contact erects the hole-ward
+      // touch), so centering or pivoting away from it would starve the
+      // erect. Free commits dock centered and facing instead, and only
+      // hand off stalled when the next stride walks.
+      const guided = mob.followLine != null && mob.followLine.guideKey != null && mob.followLine.guideKey === r.passageKey;
+      if (guided) {
+        r.slotPend = null;
+        r.target = s; r.tgt = s; mob.target = s;
+        r.heading = Math.atan2(s.x - mob.pos.x, s.z - mob.pos.z);
+        r.detour = false; r.stallT = 0; r.latchTried = false; r.align = false;
+        return true;
+      }
+      // One stride toward the slot, through the same nose-tolerant gate
+      // the drive uses: only a walkable push earns the stall handoff —
+      // handing off into a vetoed push would pivot in the graze, then
+      // wedge right back where the re-approach already failed.
+      const sup = ctx.supported ?? true, flt = ctx.floating ?? false;
+      const pushGate = makeStepOk(mob, sup, flt, mob.nose.along, pushYaw, 0, 0, false, false, SOFT_NOSE_GRACE);
+      const step = Math.max(1e-4, (mob.speed ?? 0) * dt);
+      const pushOk = pushGate(mob.pos.x + Math.sin(pushYaw) * step, mob.pos.z + Math.cos(pushYaw) * step);
+      if (!(yawOk && (nearOk || ((r.stallT ?? 0) > ENTRY_STALL_T && pushOk)))) return true;
       r.slotPend = null;
       r.target = s; r.tgt = s; mob.target = s;
       r.heading = Math.atan2(s.x - mob.pos.x, s.z - mob.pos.z);
+      r.detour = false; r.stallT = 0; r.latchTried = false;
+      // Align-then-push: pivot in place to face the slot before taking a
+      // step — turning while walking would sweep the long nose through
+      // the jambs beside the hole. (Guided rides took the loose handoff
+      // above, so they never align here.)
+      r.align = Math.abs(normYaw(r.heading - mob.yaw)) > ALIGN_T;
       return true;
     }
     const exitAxis = snapCardinal(r.axis ?? r.heading ?? mob.yaw);
     const kind = r.passageKind ?? 1;
     mob.roam = null;
     releasePassage(mob);
-    // Passage record: only 2-wide arrivals open a crossing state (passageTick
-    // maintains it while the mouth holds); 1-wide arrivals thread straight
-    // into the rail through the exit below. A sealed-hole timeout arms
-    // nothing: nothing gets threaded.
+    // Passage record: only 2-wide arrivals open a crossing state
+    // (passageTick maintains it while the mouth holds); both widths thread
+    // through the centered crossing commit below. A sealed-hole timeout
+    // arms nothing: nothing gets threaded.
     if (arrived && kind === 2) {
       mob.passage = { kind, axis: exitAxis, key: r.passageKey ?? null, t: 0 };
     }
@@ -231,24 +286,33 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
     if (gl && gl.guideKey) {
       gl.guideKey = null; gl.guideTx = null; gl.guideTz = null;
     }
-    // Arrival walks out: a 1-wide threads into the rail through the unified
-    // mouth exit (wall-follow arms vs free roam); a 2-wide opens a crossing
-    // commit toward the visible end (the inside draw owns the wall decision
-    // while walls stand lateral). Short strides so 1-wide fits through the
-    // mouth into small pens as well as open field.
+    // Arrival threads straight through along the corridor axis (centered
+    // through-commit, both widths; the unified mouth exit below only
+    // serves degenerate mouths with nothing walkable past them).
     if (!arrived) {
       mob.entryCoolT = ENTRY_COOL_T;
       if (r.passageKey != null) mob.entryCoolKey = r.passageKey;
     }
     if (arrived && r.axis != null) {
-      // Thread first for 2-wide (crossing commit toward the visible end —
-      // the inside draw owns the wall decision while walls stand lateral);
-      // a 1-wide and a degenerate 2-wide (nothing walks past the mouth)
-      // thread straight into the rail through the unified exit. One draw,
-      // one keying: the exit arms the timer and the key names the exact
-      // mouth — a live crossing keys nothing, its leave will.
-      if (kind !== 2 || !installCrossing(mob, exitAxis, rand)) {
+      // Thread first, 1-wide and 2-wide alike: a locked crossing commit
+      // toward the visible end along the corridor axis, centered on the
+      // slot just threaded (a line through the mob's own offset would
+      // parade a parallel into the jamb instead of threading the hole).
+      // 1-wide threads read smooth (no contact latch, no stuck re-pick,
+      // no plan steer while threading — the span watchdog owns the only
+      // release); 2-wide keeps its crossing lifecycle
+      // (passageTick maintains it while the mouth holds). A degenerate
+      // mouth (nothing walkable past it) falls back to the unified exit.
+      // One draw, one keying: the thread arms the per-mouth cooldown so
+      // the walk-out never re-draws the mouth just left — a live crossing
+      // keys nothing, its leave will.
+      const sx = r.target?.x ?? mob.pos.x, sz = r.target?.z ?? mob.pos.z;
+      if (!installCrossing(mob, exitAxis, rand, sx, sz)) {
         exitMouth(mob, exitAxis, dt, ctx.supported ?? true, ctx.floating ?? false, rand, ctx.pickTarget, null, { kind });
+        if (r.passageKey != null) mob.entryCoolKey = r.passageKey;
+      } else {
+        if (kind !== 2 && mob.roam) mob.roam.smooth = true;
+        mob.entryCoolT = ENTRY_COOL_T;
         if (r.passageKey != null) mob.entryCoolKey = r.passageKey;
       }
     }
@@ -289,7 +353,14 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
   for (let lv = cur - down; lv <= cur + up; lv++) levels.push(lv);
   const patFree = (bx, bz, lv) => levelFreeAt(mob, bx, bz, lv ?? cur);
   const patSolid = (bx, bz, lv) => levelSolidAt(mob, bx, bz, lv ?? cur);
-  const found = findEntries(mob.pos.x, mob.pos.z, patFree, patSolid, { levels, approachLevel: cur });
+  // Shore depth (floaters only): depth rows may stand a dry bank top one
+  // above the pattern floor — the pool exit whose far side is a raised
+  // rim. Wet mouths only (dry scans keep the strict rule, so staircases
+  // never pass for mouths); the bank itself is dry ground, never water.
+  const afloatDraw = mobFloatDrive(mob);
+  const patDepth = (bx, bz, lv) => patFree(bx, bz, lv) ||
+    (afloatDraw && levelBankAt(mob, bx, bz, (lv ?? cur) + 1));
+  const found = findEntries(mob.pos.x, mob.pos.z, patFree, patSolid, { levels, approachLevel: cur, depthFree: patDepth });
   if (found.length === 0) return false;
   // Head-on only: a mouth behind the facing is never drawn — this is what
   // lets a mob walk out of a mouth instead of instantly turning back in
@@ -347,25 +418,54 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
     // already on top of a 2-wide is captured outright (see above).
     return captureTwoWide(mob);
   }
-  // Two-phase violet for a vertical leg the direct walk cannot take: the
-  // slot sits a step up or down from the datum (bank top, stair tread,
-  // sunken water, submerged flight) with no walkable line to it, so the
-  // commit first walks the approach cell on the corridor axis (head-on),
+  // Two-phase violet for a leg the direct walk cannot honour: the slot
+  // sits a step up or down from the datum (bank top, stair tread, sunken
+  // water, submerged flight) with no walkable line to it — or the arrival
+  // bearing runs off the corridor axis past VIOLET_ALIGN_T, so a direct
+  // walk would clip a jamb on its final stretch (the oblique 1-wide miss
+  // that used to mount the muret instead of threading it). Either way the
+  // commit first walks an approach cell on the corridor axis (head-on),
   // then steps onto the slot from there — like a normal 1-wide turn-in
-  // with a step on top. Walkable directs stay single-phase head-on (the
-  // dock-and-hop in the mover owns the hop from the straight push — a
-  // detour would give the wall ride time to latch the nose and parade past
-  // the mouth). Same rule 1-wide and 2-wide alike, wet or dry; level slots
-  // keep the direct single-phase walk.
+  // (with a step on top for vertical legs). Walkable head-on directs stay
+  // single-phase (the dock-and-hop in the mover owns the hop from the
+  // straight push — a detour would give the wall ride time to latch the
+  // nose and parade past the mouth). Same rule 1-wide and 2-wide alike,
+  // wet or dry; level head-on slots keep the direct single-phase walk.
   let commitTarget = target, slotPend = null;
   const curCell = commitStanceCellY(mob);
   const targetCell = datumCellAt(mob, target.x, target.z);
   const stepped = targetCell != null && targetCell !== curCell
     && !segmentWalkable(mob, mob.pos.x, mob.pos.z, target.x, target.z);
-  if (stepped) {
-    const appr = { x: pick.x - sax, z: pick.z - saz };
-    if (segmentWalkable(mob, mob.pos.x, mob.pos.z, appr.x, appr.z)) {
-      commitTarget = appr; slotPend = target;
+  const axisAng = Math.atan2(sax, saz);
+  const bearAng = Math.atan2(target.x - mob.pos.x, target.z - mob.pos.z);
+  const oblique = Math.abs(normYaw(bearAng - axisAng)) > VIOLET_ALIGN_T;
+  // A direct line can read walkable for the body while the long snout
+  // shaves a jamb on the way in — the push would grind the corner instead
+  // of threading. Sniff the nose corridor too; a dirty direct upgrades to
+  // a two-phase with room to straighten (same commit shape, no new rule).
+  const directNoseDirty = !stepped && !oblique && !noseLineFree(mob, target.x, target.z);
+  if (stepped || oblique || directNoseDirty) {
+    // Approach points sit on the corridor axis on the mob's side. A free
+    // arrival docks from 2 m out (then 3 m): an oblique arrival needs room
+    // to straighten — pivoting to face the slot at 1 m sweeps the nose
+    // through the jambs it just walked past, while at 2 m the pivot and
+    // the final axial metres both read clean. A mob already riding a touch
+    // line docks at 1 m instead: its ride walks the wall face, so only the
+    // doorstep approach stays on the line — docking further out would walk
+    // it off the ride past the mouth it should turn into. k=1 stays as the
+    // last resort when nothing farther walks. An approach already underfoot
+    // (inside the arrival radius) is no approach — the drive would read
+    // it arrived and decide the commit away the same tick. Nothing
+    // walkable keeps the direct commit — the stall path (axial
+    // re-approach, then detour, then give-up) owns it.
+    const kOrder = mob.followLine?.touch === true ? [1, 2, 3] : [2, 3, 1];
+    for (const k of kOrder) {
+      if (slotPend != null) break;
+      const appr = { x: target.x - sax * k, z: target.z - saz * k };
+      if (Math.hypot(appr.x - mob.pos.x, appr.z - mob.pos.z) < ARRIVE_D) continue;
+      if (segmentWalkable(mob, mob.pos.x, mob.pos.z, appr.x, appr.z)) {
+        commitTarget = appr; slotPend = target;
+      }
     }
   }
   releasePassage(mob);
@@ -402,28 +502,59 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
   return true;
 }
 
-// Crossing stride toward the visible end of a 2-wide: the farthest point
-// along the passage axis (up to 6 m) whose whole segment walks —
-// destination rules plus the segment, like strideTarget, but continuous
-// (cell-snapped short targets can land inside arrival range and stall the
-// crossing: arrival is positional, so the mob would decide on the spot).
-// Same commit shape as any roam stride. False when nothing beyond arrival
-// range walks (caller leaves through the exit table).
-function installCrossing(mob, axis, rand) {
+// Nose-corridor check for a direct violet walk: the body segment may walk
+// while the long snout shaves a jamb on the way in — sample the snout disc
+// along the line at metric steps so no sliver hides between samples. A
+// dirty direct upgrades to a two-phase with room to straighten (same
+// commit shape, no new rule) instead of grinding the corner on the way
+// through.
+function noseLineFree(mob, tx, tz) {
+  const dx = tx - mob.pos.x, dz = tz - mob.pos.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 1e-9) return true;
+  const yaw = Math.atan2(dx, dz);
+  const n = Math.max(1, Math.ceil(dist / 0.2));
+  for (let i = 1; i <= n; i++) {
+    const bx = mob.pos.x + (dx * i) / n, bz = mob.pos.z + (dz * i) / n;
+    const gx = bx + Math.sin(yaw) * mob.nose.along, gz = bz + Math.cos(yaw) * mob.nose.along;
+    if (aabbIntersectsSolid(gx, mob.pos.y, gz, mob.nose.r, mob.h)) return false;
+  }
+  return true;
+}
+
+// Crossing stride toward the visible end of a passage axis, centered on
+// the given origin (the slot just threaded — a line through the mob's
+// current offset would parade a parallel into the jamb instead of
+// threading the hole). Farthest walkable point along the axis (up to 6 m)
+// whose whole segment walks — destination rules plus the segment, like
+// strideTarget, but continuous (cell-snapped short targets can land inside
+// arrival range and stall the crossing: arrival is positional, so the mob
+// would decide on the spot). A centered line can fail where the exit needs
+// a hop (wet mouth onto a bank: every far-bank point reads unwalkable to
+// a swimmer) — then the mob's own line swims the mouth first (short water
+// target, the hop leaves from there) instead of exiting sideways. Same
+// commit shape as any roam stride. False when nothing beyond arrival range
+// walks from either origin (caller leaves through the exit table).
+function installCrossing(mob, axis, rand, ox = null, oz = null) {
   const dx = Math.sin(axis), dz = Math.cos(axis);
-  for (let d = 6.0; d >= 1.0; d -= 0.5) {
-    const x = mob.pos.x + dx * d, z = mob.pos.z + dz * d;
-    if (Math.hypot(x - mob.pos.x, z - mob.pos.z) <= ARRIVE_D) continue;
-    if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, x, z)) continue;
-    const t = { x, z };
-    mob.target = t;
-    mob.wanderT = NO_EXPIRY;
-    mob.roam = {
-      mode: "commit", heading: axis, target: t, tgt: t,
-      t: 0, span: roamSpan(rand), runT: 0,
-    };
-    mob.stuckT = 0;
-    return true;
+  const origins = ox == null && oz == null
+    ? [[mob.pos.x, mob.pos.z]]
+    : [[ox, oz], [mob.pos.x, mob.pos.z]];
+  for (const [px, pz] of origins) {
+    for (let d = 6.0; d >= 1.0; d -= 0.5) {
+      const x = px + dx * d, z = pz + dz * d;
+      if (Math.hypot(x - mob.pos.x, z - mob.pos.z) <= ARRIVE_D) continue;
+      if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, x, z)) continue;
+      const t = { x, z };
+      mob.target = t;
+      mob.wanderT = NO_EXPIRY;
+      mob.roam = {
+        mode: "commit", heading: axis, target: t, tgt: t,
+        t: 0, span: roamSpan(rand), runT: 0,
+      };
+      mob.stuckT = 0;
+      return true;
+    }
   }
   return false;
 }

@@ -185,6 +185,69 @@ export function slideDeflect(mob, dt, yawGoal, supported, floating) {
   return yawGoal;
 }
 
+// Diagonal share for an outer-corner pass (rad): below it the heading
+// reads axial and the ordinary probes own it.
+const CUT_SHARE = 0.35;
+// Outer-corner diagonal pass: a nose-blocked diagonal whose single-axis
+// projections read exactly one free (the other runs into the wall) while
+// the body itself fits the diagonal stride (exact box, headroom, support,
+// plus the caller's peer gate) with the nose grazing at most the soft
+// allowance (a diagonal clip is never nose-first through rock) and the
+// swept band between stance cells clear of solid (a staircase diagonal
+// still refuses: solid inside the band, and no stance past it refuses the
+// void). The pattern probes read exact (same facing rule as the slide
+// above); only the stride itself gets the soft nose — without it a graze
+// could never validate, since a blocked nose and a fitting body are the
+// same probe. Both-free keeps the clamp slide, both blocked keep the stall
+// path: this owns only the tip graze. Pure reads, fixed order; the drive
+// re-validates every tick.
+export function outerCornerPass(mob, yawGoal, supported, floating, step, peerOk, shrink = 0) {
+  const dx = Math.sin(yawGoal), dz = Math.cos(yawGoal);
+  if (Math.abs(dx) < CUT_SHARE || Math.abs(dz) < CUT_SHARE) return false;
+  const dist = Math.max(step, 0.3);
+  const sx = mob.pos.x, sz = mob.pos.z;
+  const probeAs = (yaw) => makeStepOk(mob, supported, floating, mob.nose.along, yaw, 0, shrink, false);
+  if (probeAs(yawGoal)(sx + dx * dist, sz + dz * dist)) return false;
+  const xYaw = Math.abs(dx) >= PROJ_SHARE ? Math.atan2(dx, 0)
+    : Math.abs(normYaw(Math.PI / 2 - mob.yaw)) <= Math.abs(normYaw(-Math.PI / 2 - mob.yaw)) ? Math.PI / 2 : -Math.PI / 2;
+  const zYaw = Math.abs(dz) >= PROJ_SHARE ? Math.atan2(0, dz)
+    : Math.abs(normYaw(0 - mob.yaw)) <= Math.abs(normYaw(Math.PI - mob.yaw)) ? 0 : Math.PI;
+  const xOk = probeAs(xYaw)(sx + dx * dist, sz);
+  const zOk = probeAs(zYaw)(sx, sz + dz * dist);
+  if ((xOk && zOk) || (!xOk && !zOk)) return false;
+  // Tip-only: the blocking wall must end nearby. March the exact nose
+  // disc along the heading to its first graze, then require walkable
+  // ground past it (a body length beyond the graze). A continuing face
+  // reads solid all the way and refuses — the clamp slide owns faces;
+  // a tip opens up past the corner, and the existing checks below own
+  // the thread. Pure reads, fixed order like the rest.
+  let hitD = -1;
+  for (let d = 0.05; d <= 1.5; d += 0.05) {
+    const gx = sx + dx * d + Math.sin(yawGoal) * mob.nose.along;
+    const gz = sz + dz * d + Math.cos(yawGoal) * mob.nose.along;
+    if (aabbIntersectsSolid(gx, mob.pos.y, gz, mob.nose.r, mob.h)) { hitD = d; break; }
+  }
+  if (hitD < 0) return false;
+  {
+    const bx = sx + dx * (hitD + 0.9), bz = sz + dz * (hitD + 0.9);
+    const lv = commitStanceCellY(mob);
+    if (!levelFreeAt(mob, Math.floor(bx), Math.floor(bz), lv)) return false;
+  }
+  // The stride itself: body exact, nose within the soft graze, headroom
+  // and support through the drive's own soft probe, peers through the
+  // caller's gate — destination and midpoint alike.
+  const softOk = makeStepOk(mob, supported, floating, mob.nose.along, yawGoal, 0, shrink, true);
+  const ex = sx + dx * dist, ez = sz + dz * dist;
+  const mx = sx + dx * dist * 0.5, mz = sz + dz * dist * 0.5;
+  if (!softOk(ex, ez) || (peerOk && !peerOk(ex, ez))) return false;
+  if (!softOk(mx, mz) || (peerOk && !peerOk(mx, mz))) return false;
+  // Swept band between stance cells, plus a stance past it.
+  const lvA = commitStanceCellY(mob);
+  const lvB = datumCellAt(mob, ex, ez);
+  if (lvB == null) return false;
+  return diagonalSweepFree(mob, Math.floor(sx), Math.floor(sz), lvA, Math.floor(ex), Math.floor(ez), lvB);
+}
+
 // Tiny deterministic PRNG (mulberry32): junction randomness gets its own
 // stream per mob, seeded once from the ambient rand, so roam refactors
 // never reshuffle junction outcomes. Trial seeds still drive variation
@@ -518,6 +581,20 @@ export function supportCellAt(mob, x, z, fromCell, upMax = null) {
 }
 export function datumSupportAt(mob, x, z, upMax = null) {
   return supportCellAt(mob, x, z, commitStanceCellY(mob), upMax);
+}
+// Dry bank top exactly at feetLv: standable dry ground (no liquid under
+// the feet), body fit, headroom clear. The shore read behind pool exits:
+// a floater's mouth row reads wet at its float cell while the far side
+// already stands a bank top one above — dry ground only, never water, so
+// staircases and open shores never match through it.
+export function levelBankAt(mob, bx, bz, feetLv) {
+  const x = bx + 0.5, z = bz + 0.5;
+  const g = groundBelow(x, feetLv + 1 + 1e-3, z);
+  if (g == null || Math.abs(g - feetLv) > 1e-3) return false;
+  if (isLiquid(getBlock(bx, Math.floor(feetLv), bz))) return false;
+  if (aabbIntersectsSolid(x, feetLv + 0.01, z, mob.hw, mob.h)) return false;
+  if (!centerHeadroom(x, feetLv + 0.01, z, mob.h)) return false;
+  return true;
 }
 // A whole cell walkable by a body standing at feet level feetLv (integer
 // stance cell): standable exactly there (support cell == feetLv, wet or
@@ -1072,13 +1149,17 @@ export function makeCellSolidTall(mob) {
 // void under the crossing is the way, not a wall. Only the void is
 // relaxed — solids stay exact, and the drop limit still applies to the
 // columns that do have ground.
-export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = null, hwShrink = 0, soft = false, edge = false) {
+export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = null, hwShrink = 0, soft = false, edge = false, noseShrink = null) {
   const foot = footNose ?? noseAlong;
   const hw = hwShrink > 0 ? Math.max(0.05, mob.hw - hwShrink) : mob.hw;
   // Same shrink on the nose disc (passing only): at noseAlong 0 the disc
   // sits inside the body box, so an unshrunk nose would veto the very
   // shoulder graze the shrunk body allows. shrink 0 keeps legacy exact.
-  const nr = hwShrink > 0 ? Math.max(0.05, mob.nose.r - hwShrink) : mob.nose.r;
+  // noseShrink relaxes only the snout (a violet walks through a
+  // few-centimetre jamb shave instead of grinding to a halt on it) while
+  // the body stays exact; null follows the body shrink as before.
+  const nr = noseShrink != null ? Math.max(0.05, mob.nose.r - noseShrink)
+    : (hwShrink > 0 ? Math.max(0.05, mob.nose.r - hwShrink) : mob.nose.r);
   const floatDrive = floating && mobCanFloat(mob);
   return (nx, nz) => {
     const wallLim = mobXZLimit(mob.dim ?? "over", mob.pos.y);

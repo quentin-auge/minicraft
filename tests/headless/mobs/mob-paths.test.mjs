@@ -496,7 +496,9 @@ function buildMouthRig() {
 }
 {
   // Directed latch: a stalled entry touches the blocking wall hole-ward
-  // with the existing ride machinery — one budget draw, no entry draw.
+  // with the existing ride machinery — the shared pre-lane lottery plus
+  // one budget draw, no entry draw (the directed latch that skipped the
+  // lottery is gone; stalls re-approach axially instead).
   resetWorld("over");
   setDimension("over");
   clearEntryClaims();
@@ -520,7 +522,11 @@ function buildMouthRig() {
   assert.equal(mob.lane.axis, 0, "lane runs hole-ward (north)");
   assert.equal(mob.followLine?.touch, true, "touch ride latched");
   assert.ok(mob.wallFollow === true, "blue while riding to the hole");
-  assert.equal(r.calls, 1, "ride budget only, no entry draw");
+  // Two draws, both ride-side: the shared pre-lane lottery plus the ride
+  // budget inside latchTouchWall (the directed latch that skipped the
+  // lottery is gone — stalls re-approach axially instead). entryTick
+  // draws nothing while the commit is held, so no entry draw happens.
+  assert.equal(r.calls, 2, "ride budget only, no entry draw");
   console.log("PASS entry-directed-latch");
 }
 
@@ -581,7 +587,12 @@ function rideLatchTick(seed, maxTicks) {
       Math.random = realRandom;
     }
     assert.ok(mob.roam?.entry === true, "accept: entry commit latched");
-    assert.deepEqual(mob.target, { x: 3.5, z: 2.5 }, "accept: the hole ahead");
+    // Oblique draw (61° off the corridor axis): the violet first walks the
+    // approach cell head-on, then steps onto the slot — strict realignment,
+    // never a diagonal grind into the jamb. Free arrivals dock from 2 m
+    // out so the dock pivot and the final axial metres both read clean.
+    assert.deepEqual(mob.target, { x: 3.5, z: 0.5 }, "accept: the approach ahead");
+    assert.deepEqual(mob.roam.slotPend, { x: 3.5, z: 2.5 }, "accept: slot pending");
     assert.equal(mob.lane, null, "accept: no lane");
     assert.equal(mob.wallFollow, false, "accept: ride quit");
     assert.equal(mob.tunnelPass, true, "accept: violet while passing");
@@ -654,11 +665,15 @@ function rideLatchTick(seed, maxTicks) {
   a.target = { x: 9, z: 9 };
   b.target = { x: -9, z: 9 };
   // A claims the near hole; B falls back to the far one, same tick.
+  // B arrives 37° off-axis: it walks the approach first (strict
+  // realignment), the slot pending behind it. Free arrivals dock from
+  // 2 m out so the dock pivot reads clean.
   assert.equal(entryTick(a, DT, scriptRand([0.0, 0.99])), true);
   assert.deepEqual(a.target, { x: 2.5, z: 0.5 });
   const rb = scriptRand([0.0, 0.99]);
   assert.equal(entryTick(b, DT, rb), true, "rival falls back to the free hole");
-  assert.deepEqual(b.target, { x: 2.5, z: 3.5 });
+  assert.deepEqual(b.target, { x: 0.5, z: 3.5 });
+  assert.deepEqual(b.roam.slotPend, { x: 2.5, z: 3.5 });
   assert.equal(rb.calls, 2, "fallback: accept + span draws only");
   console.log("PASS entry-fallback");
 }
@@ -1368,10 +1383,12 @@ console.log("PASS fence-hole");
 console.log("PASS hole-pen");
 
 // --- entry-oblique-hold: an entry commit walking oblique to the fence
-// never converts to a plain wall ride — the stall slide stays guided
+// never converts to a plain wall ride — the oblique draw realigns through
+// the approach cell (strict two-phase) instead of wedging into the jamb,
+// so the stall slide rarely even engages; whatever rides, it stays guided
 // (guideKey) until arrival/timeout, and the mob passes through the hole ---
 {
-  let crossed = 0, guided = 0;
+  let crossed = 0, aligned = 0;
   for (let s = 1; s <= 8; s++) {
     buildPenRing();
     const mob = makeTestMob("pig", 4.5, FEET, 1.8, -Math.PI / 2);
@@ -1379,7 +1396,7 @@ console.log("PASS hole-pen");
     const realRandom = Math.random;
     Math.random = mulberry32(s);
     const trace = [];
-    let plain = false, gd = false, done = false;
+    let plain = false, gd = false, done = false, tp = false;
     try {
       for (let t = 0; t < 1500; t++) {
         tickFarmMob(mob, DT, () => mob.target);
@@ -1388,17 +1405,18 @@ console.log("PASS hole-pen");
           if (mob.followLine.guideKey != null) gd = true;
           else if (mob.roam?.entry) plain = true;
         }
+        if (mob.roam?.slotPend) tp = true;
         if (mob.pos.x < 1.5) { done = true; break; }
       }
     } finally {
       Math.random = realRandom;
     }
     assert.ok(!plain, `entry-oblique-hold seed${s}: never a plain ride mid-commit`);
-    if (gd) guided++;
+    if (gd || tp) aligned++;
     if (done) { crossed++; assertClean(trace, `entry-oblique-hold seed${s}`); }
   }
   assert.ok(crossed >= 6, `entry-oblique-hold: through on ${crossed}/8 seeds`);
-  assert.ok(guided >= 4, `entry-oblique-hold: guided slide on ${guided}/8 seeds`);
+  assert.ok(aligned >= 4, `entry-oblique-hold: realigned (approach or guided) on ${aligned}/8 seeds`);
 }
 console.log("PASS entry-oblique-hold");
 
@@ -1630,7 +1648,7 @@ console.log("PASS tunnel-exit-choice");
 // (guided slide after an oblique stall, or clean entry walk), oneWide
 // reads true in/near the hole — never blue through it ---
 {
-  let crossed = 0, guided = 0;
+  let crossed = 0, aligned = 0;
   for (let s = 1; s <= 8; s++) {
     buildPenRing();
     const mob = makeTestMob("pig", 4.5, FEET, 1.8, -Math.PI / 2);
@@ -1638,12 +1656,13 @@ console.log("PASS tunnel-exit-choice");
     const realRandom = Math.random;
     Math.random = mulberry32(s);
     const trace = [];
-    let gd = false, red = false, en = false, done = false;
+    let gd = false, red = false, en = false, done = false, tp = false;
     try {
       for (let t = 0; t < 1500; t++) {
         tickFarmMob(mob, DT, () => mob.target);
         trace.push({ x: mob.pos.x, y: mob.pos.y, z: mob.pos.z, yaw: mob.yaw });
         if (mob.roam?.entry) en = true;
+        if (mob.roam?.slotPend) tp = true;
         if (mob.followLine?.touch && mob.followLine.guideKey != null) gd = true;
         const nearHole = Math.abs(mob.pos.x - 2.5) < 1.2 && Math.abs(mob.pos.z - 0.5) < 1.2;
         if (nearHole && mob.oneWide) red = true;
@@ -1653,13 +1672,16 @@ console.log("PASS tunnel-exit-choice");
       Math.random = realRandom;
     }
     // Pre-draw approach blue is legitimate (50/50 per scan): only the
-    // guided slide may enter the hole, and it must run red there.
-    if (gd) { guided++; assert.ok(red, `hole-threads-red seed${s}: guided slide ran red`); }
-    if (en && !gd) assert.ok(red, `hole-threads-red seed${s}: clean walk ran red`);
+    // guided slide may enter the hole, and it must run red there. An
+    // oblique draw realigns through the approach cell instead of
+    // wedging, so its clean walk must run red too.
+    if (gd) { aligned++; assert.ok(red, `hole-threads-red seed${s}: guided slide ran red`); }
+    else if (tp) { aligned++; assert.ok(red, `hole-threads-red seed${s}: realigned walk ran red`); }
+    if (en && !gd && !tp) assert.ok(red, `hole-threads-red seed${s}: clean walk ran red`);
     if (done) { crossed++; assertClean(trace, `hole-threads-red seed${s}`); }
   }
   assert.ok(crossed >= 6, `hole-threads-red: through on ${crossed}/8 seeds`);
-  assert.ok(guided >= 4, `hole-threads-red: guided slide on ${guided}/8 seeds`);
+  assert.ok(aligned >= 4, `hole-threads-red: realigned (guided or approach) on ${aligned}/8 seeds`);
 }
 console.log("PASS hole-threads-red");
 

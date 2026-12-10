@@ -39,6 +39,7 @@ import {
   moveClamped, moveVector, driveToward, dropLane, spawnRng, stepVertical,
   mobFloatDrive, shoreExitTarget, stepShoreHop, floatLevelAt, floatEntryOkAt, waterSurfaceTopAt, centerHeadroom, commitStanceCellY, datumCellAt, effStepUp,
   SERVO_STEP, VIRTUAL_W, NO_EXPIRY, slideDeflect, segmentWalkable, TURN_RATE, governStride,
+  outerCornerPass,
 } from "./step.js";
 import {
   upkeepFollowLine, roamStep, roamSpan, ARRIVE_D, FOLLOW_COOL,
@@ -1486,8 +1487,11 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // A committed (violet) mob never engages backward: a nose wedged on a
   // hole edge can read forward-blocked with walled flanks, and the raw
   // engage would point the lane back out — a demi-tour while violet. The
-  // direct walk (stall → hole-ward ride) owns the mouth instead.
-  if (res.event === "engage" && mob.roam?.entry && mob.target) {
+  // direct walk (stall → hole-ward ride) owns the mouth instead. Locked
+  // smooth threads keep the same veto (a backward rail would unwind the
+  // thread the arrival just opened — the commit, not the rail, owns the
+  // line until arrival closes it).
+  if (res.event === "engage" && (mob.roam?.entry || mob.roam?.smooth) && mob.target) {
     const [gax, gaz] = dirVec(res.lane.axis);
     if (gax * (mob.target.x - mob.pos.x) + gaz * (mob.target.z - mob.pos.z) <= 0) {
       dropLane(mob);
@@ -1586,7 +1590,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
       // incoming lane keep the arm.
       if (mob.roam?.entry) {
         // The stall may re-accrue from the new spot (the hole can be
-        // latchable from there), so re-arm the directed touch.
+        // re-approachable from there), so re-arm the stall path.
         mob.roam.stallT = 0;
         mob.roam.latchTried = false;
         return false;
@@ -1861,12 +1865,29 @@ function senseLane(mob, supported, floating) {
   return { axisProbe, cellFree, opens, fwdOpen, walled: closed ? closed.walled : walled };
 }
 
+// Lane-less outer-corner check for the floating shore block: the goal
+// bearing's diagonal threads a wall tip (swims free) instead of drawing
+// the contact lottery. Pure reads; the drive below owns the motion.
+function tipSwimsFree(mob, supported, floating, dt, peers, grid) {
+  if (mob.target == null || mob.roam?.entry === true) return false;
+  const gb = Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z);
+  const stride = Math.max(1e-4, (mob.speed ?? 1) * dt);
+  const peerOk = peers ? (nx, nz) => !mobBlockedAt(mob, nx, nz, mob.pos.y, peers, 0, grid, CROSS_BUDGET) : null;
+  return outerCornerPass(mob, gb, supported, floating, stride, peerOk, 0);
+}
+
 // Install a floating shore-hop arc along (dx, dz) when the exact height
 // rule admits it. The validator solves the ballistic arc, so installing
 // is just latching it. Returns true when the hop latched.
+// A violet (entry) commit honours its hole: the hop must land in the
+// current phase target cell (approach or slot) — a neighbouring wall top
+// is refused, never hopped onto. Step flights and nav climbs keep their
+// own landings.
 function installShoreHop(mob, dx, dz) {
   const hop = shoreExitTarget(mob, dx, dz);
   if (!hop) return false;
+  const et = mob.roam?.entry === true && mob.nav == null && !isStepCommit(mob) ? mob.roam.target : null;
+  if (et != null && (Math.floor(hop.toX) !== Math.floor(et.x) || Math.floor(hop.toZ) !== Math.floor(et.z))) return false;
   // A hop never lands on the mob's own target when the kind keeps bodies
   // off it: soak-side serves against the block, never onto it, so the mob
   // stops in front of the block instead of mounting it to activate it.
@@ -2025,8 +2046,8 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // blocks the slide — the XZ-only circle gate over-reports stacked
   // meetings, so the 3D read owns them. Level peers keep the exact gate
   // plus the separating walk-out below.
-  const makeLiquidStep = () => {
-    const base = makeStepOk(mob, true, true, mob.nose.along, mob.yaw);
+  const makeLiquidStep = (yaw = mob.yaw, soft = false) => {
+    const base = makeStepOk(mob, true, true, mob.nose.along, yaw, 0, 0, soft);
     // Ghost (third failed exit in a row): walls only, level peers yield.
     if (!peers || mob.lane || liq.ghostT > 0) return base;
     const disjoint = (o) => o.pos.y >= mob.pos.y + mob.h - 0.05
@@ -2048,8 +2069,10 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // True pocket: no XYZ progress for a full second — no advance, no rise,
   // no peer-cap wait (the outer stillness clock freezes on holds, rises,
   // and queued waits, so this only ever reads a genuine stall). Never
-  // grind: back out through the shared glide, keeping the regime.
-  if ((mob.stuckT ?? 0) > 1.0) liquidStall(mob, false);
+  // grind: back out through the shared glide, keeping the regime. A violet
+  // holds its bearing instead (the progress ledger below gives up, like
+  // the dry detour path — backing out would leave the hole).
+  if ((mob.stuckT ?? 0) > 1.0 && mob.roam?.entry !== true) liquidStall(mob, false);
   // Single progress ledger: one anchor, role-dependent window. A capped
   // wait (the peer cap holds the ride) and goalless bobbing (no ceiling, no
   // target) are legit holds — the ledger resets. A driven stall releases;
@@ -2071,7 +2094,12 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
       const moved = Math.hypot(mob.pos.x - liq.prog.x,
         mob.pos.y - liq.prog.y, mob.pos.z - liq.prog.z);
       liq.prog = null;
-      if (moved < bar) liquidStall(mob, true);
+      // A violet never replans away from its hole: the stall closes the
+      // commit with a re-draw cooldown (dry give-up parity) instead of
+      // backing out or turning into another exit. The sealed-hole timeout
+      // in entryTick stays the ultimate backstop.
+      if (moved < bar && mob.roam?.entry === true) { if (mob.roam) mob.roam.giveUp = true; }
+      else if (moved < bar) liquidStall(mob, true);
       else liq.fails = 0;
     }
   }
@@ -2212,10 +2240,14 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // stall (escape, never choreography): a stuck drive re-plans, the stall
   // plan takes over the lock, and the lock resumes the new line once it
   // moves again. Peer blocks keep their bearing below (separating strafe),
-  // which never turns into the meeting.
+  // which never turns into the meeting. A violet never replans or
+  // deflects away from its hole: it holds the locked bearing (the hop
+  // gate above only admits the slot cell, the ledger gives up when the
+  // hole is truly unworkable).
   const stalled = (liq.fails ?? 0) > 0 || (mob.stuckT ?? 0) > 0.5 || liq.yield === true;
+  const violetLiq = mob.roam?.entry === true;
   let plan = null;
-  if (stalled) {
+  if (stalled && !violetLiq) {
     plan = liquidExitHeading(mob, yawGoal, liq.yield && mob.target == null ? 0.3 : undefined);
     if (plan) {
       liq.exitYaw = plan.yaw;
@@ -2228,8 +2260,23 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // it (a step the nose can take means a way out; a refusal means none).
   // No ray march — nothing here turns on it.
   if (!stalled) liq.exitOpen = !noseBlocked;
+  // Outer-corner diagonal pass: a nose-blocked diagonal past a wall tip
+  // threads the tip instead of deflecting along the wall. Violet holds
+  // its bearing (never deflects, never cuts); lanes keep their own line.
+  let cornerCut = false;
+  let cutPeerOk = null;
+  if (stalled && !violetLiq && mob.lane == null && mob.roam?.entry !== true && mob.roam?.smooth !== true) {
+    const stride = Math.max(1e-4, (mob.speed ?? 1) * dt);
+    // Peer-only gate for the validation (the nose reads come from the
+    // soft stride check below): refuse past the brush budget.
+    cutPeerOk = (!peers || mob.lane || liq.ghostT > 0) ? null : (nx, nz) => {
+      const sx = Math.sin(yawGoal), sz = Math.cos(yawGoal);
+      return peerPenAt(mob, nx, nz, sx, sz, mob.pos.y, peers, grid) <= CROSS_BUDGET;
+    };
+    cornerCut = outerCornerPass(mob, yawGoal, supported, floating, stride, cutPeerOk, 0);
+  }
   const driveYaw = plan ? plan.yaw
-    : stalled && liquidSolidAhead(mob) ? slideDeflect(mob, dt, yawGoal, supported, floating)
+    : stalled && !violetLiq && liquidSolidAhead(mob) && !cornerCut ? slideDeflect(mob, dt, yawGoal, supported, floating)
     : yawGoal;
   // Blocked by another mob (never by a wall here — walls refuse through
   // the lid gate instead): strafe laterally without turning — the nose
@@ -2238,7 +2285,7 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // tick (each sidestep unturns the previous one), so the strafe translates
   // instead. The pass-under cap in the vertical plane keeps the slide below
   // the peer.
-  let res = driveToward(mob, dt, driveYaw, makeLiquidStep, moveVector, { turnOk: turnGateLiq });
+  let res = driveToward(mob, dt, driveYaw, cornerCut ? () => makeLiquidStep(driveYaw, true) : makeLiquidStep, moveVector, { turnOk: turnGateLiq });
   if (res.dist <= 1e-9) {
     const bx0 = mob.pos.x, bz0 = mob.pos.z;
     const stride = mob.speed * dt;
@@ -4173,7 +4220,11 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     }
   }
   mob._wantDetach = false;
-  const plan = !mob.lane && slowPlan && mob.roam?.smooth !== true ? slowPlan : null;
+  // A violet never steers (slow-only): the commit walks straight at its
+  // slot whatever the crowd does — the hold/abort flags own the only
+  // exits, and the separation backstop owns contact. The slow factor
+  // below still paces files.
+  const plan = !mob.lane && slowPlan && mob.roam?.smooth !== true && mob.roam?.entry !== true ? slowPlan : null;
   if (mob._wantAbort && mob.roam?.entry === true) mob.roam.giveUp = true;
   mob._wantAbort = false;
   const cruise = mob._detour && !plan && mob.roam?.heading != null ? mob.roam.heading : null;
@@ -4351,8 +4402,30 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     const goal = mob.roam?.land ? Math.atan2(mob.roam.land.x - mob.pos.x, mob.roam.land.z - mob.pos.z) :
       isStepCommit(mob) ? mob.roam.heading :
       plan ? plan.heading : cruise ?? Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z);
-    driveToward(mob, dt, slideDeflect(mob, dt, goal, supported, floating),
-      makeWander, moveClamped, { gated: false, turnOk: turnGiveGate });
+    // Outer-corner diagonal pass: a nose-blocked diagonal past a wall tip
+    // threads the tip instead of deflecting along the wall. Precision
+    // commits (violet, smooth, steps) keep their own lines.
+    let chaseGoal = goal, chaseMove = moveClamped, chaseStep = makeWander;
+    if (mob.roam?.entry !== true && mob.roam?.smooth !== true && !isStepCommit(mob)) {
+      const stride = Math.max(1e-4, (mob.speed ?? 1) * dt);
+      const peerOk = blockedByMob ? (nx, nz) => !blockedByMob(nx, nz) : null;
+      if (outerCornerPass(mob, goal, supported, floating, stride, peerOk, wallShrink(mob))) {
+        chaseMove = (m, nx, nz, ok) => { if (moveVector(m, nx, nz, ok) === 0) moveClamped(m, nx, nz, ok); };
+        // Soft drive gate for the pass: same shape as the wander gate but
+        // facing the diagonal with the soft nose, so the validated graze
+        // actually walks instead of being vetoed by the exact snout.
+        chaseStep = () => {
+          const b = makeStepOk(mob, supported, floating, mob.nose.along, goal, 0, wallShrink(mob), true, false);
+          return blockedByMob ? (nx, nz) => b(nx, nz) && !blockedByMob(nx, nz) : b;
+        };
+      } else {
+        chaseGoal = slideDeflect(mob, dt, goal, supported, floating);
+      }
+    } else {
+      chaseGoal = slideDeflect(mob, dt, goal, supported, floating);
+    }
+    driveToward(mob, dt, chaseGoal,
+      chaseStep, chaseMove, { gated: false, turnOk: turnGiveGate });
   }
   // Floating shore exit: a float-capable mob facing straight into a legal
   // low shore hops out instead of grinding the rim. The forward step must
@@ -4364,6 +4437,9 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // commits skip it entirely (the violet dock-and-hop above owns bank
   // slots; water and level slots need no hop), as do stair flights (their
   // stall path owns wedges — the commit, not a hop, resolves them).
+  // Locked smooth threads skip the lottery too: a nose-blocked exit on a
+  // locked line hops out deterministically instead of drawing ride/ignore
+  // (a veto would pin the thread until the span watchdog abandons it).
   // Crossings keep the draw: a nose-blocked exit inside a flooded passage
   // is exactly when the hop is the way out. Column
   // bodies own their exit (liquidTickDrive above) and never draw here.
@@ -4377,11 +4453,16 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
       // Open nose: no contact on this range — re-arm the edge (the lane
       // flow above may still hold a 1 m contact; its own replay owns it).
       if (!mob.lane) transitionTick(mob, null);
-    } else if (mob.nav != null || mob._detour === true || (mob._turnAway ?? 0) > 0) {
+    } else if (mob.nav != null || mob._detour === true || (mob._turnAway ?? 0) > 0 || mob.roam?.smooth === true) {
       if (installShoreHop(mob, hx, hz)) {
         mob._transPrev = null;
         mob._transDecision = null;
       }
+    } else if (!mob.lane && tipSwimsFree(mob, supported, floating, dt, peersEff, grid)) {
+      // Outer-corner tip diagonal swims free — no draw; the drive below
+      // threads it instead of latching, vetoing or hopping around it.
+      // Lane-less only: a ride owns its own corner machinery.
+      transitionTick(mob, null);
     } else {
       const shore = shoreExitTarget(mob, hx, hz);
       const res = transitionTick(

@@ -20,7 +20,8 @@ import {
 import {
   makeStepOk, makeCellFree, makeCellSolid, turnTo, moveClamped, moveVector, driveToward, strideTarget,
   dropLane, TURN_RATE, VIRTUAL_W, NO_EXPIRY, SPIN, descendOk, slideDeflect,
-  segmentWalkable, aabbIntersectsSolid, mobFloatDrive, commitStanceCellY,
+  segmentWalkable, aabbIntersectsSolid, mobFloatDrive, commitStanceCellY, outerCornerPass,
+  SOFT_NOSE_GRACE,
 } from "./step.js";
 import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
@@ -47,6 +48,12 @@ export function faceIsLiquid(mob, cell) {
 export const FOLLOW_RANGE = 1.2;
 export const ARRIVE_D = 0.6;
 export const FOLLOW_COOL = 2.0;
+// Align-then-push tolerance (rad) for a violet slot push: the commit
+// pivots in place until it faces the slot within this much, then walks.
+// Turning while walking sweeps the long nose through the jambs beside
+// the hole; the pivot itself is contact-free (rotation is never vetoed)
+// and happens out of nose reach at the approach.
+export const ALIGN_T = 0.35;
 // Wall-follow entry: half of all wall contacts (frontal or flank) latch
 // a ride; the rest keep roaming. A refusal holds the next latch off for
 // FOLLOW_COOL, so each wall visit is one coin flip, not a per-tick flip.
@@ -835,18 +842,63 @@ export function upkeepFollowLine(mob, dt) {
   }
 }
 
-// Directed wall touch for a stalled entry commit: the straight push is
-// blocked, so touch the blocking wall and follow it toward the hole with
-// the existing ride machinery (virtual line, followExit, corner turns,
-// rail handover) instead of grinding. Direction is forced hole-ward and
+// Axial re-approach for a stalled violet commit: the straight push wedged
+// (jamb graze, peer shoulder), so walk a fresh walkable approach point on
+// the corridor axis and push frontally from there — same commit, still
+// violet, never a lateral slide. The slot survives in slotPend (set here
+// when the commit ran direct). Forward only: the approach must bring the
+// mob strictly closer to the slot — backing away would U-turn out and
+// back (a full turn) where standing down hands the wedge to entryTick
+// instead (centered handoff, clean-push handoff, or handoff on a
+// persistent stall). One re-approach per slot: stalling again on
+// the same slot means the axial line itself cannot thread it, so the
+// caller detours once, then gives up with a cooldown instead of pacing
+// approach and wedge until the timeout. Returns true on re-target
+// (caller ticks the commit clock), false when no forward axial walk
+// exists — the caller detours once, then gives up past a second stall.
+function axialReapproach(mob, supported, floating) {
+  const c = mob.roam;
+  if (!c?.entry || c.axis == null || !c.target) return false;
+  const slot = c.slotPend ?? c.target;
+  const slotKey = Math.floor(slot.x) + "," + Math.floor(slot.z);
+  if (c.reappr === slotKey) return false;
+  const [fax, faz] = dirVec(c.axis);
+  // The destination must fit the body with headroom (exact nose, like the
+  // drive). Forward only, and never underfoot: an approach point already
+  // underfoot walks nowhere (a sub-stride hop that burns the one-shot
+  // budget for nothing), and backing away would U-turn out and back.
+  const stepOk = makeStepOk(mob, supported, floating, mob.nose.along, Math.atan2(fax, faz), 0, 0, false);
+  const mobD = Math.hypot(slot.x - mob.pos.x, slot.z - mob.pos.z);
+  const REAPPROACH_MIN = 0.5;
+  for (let k = 1; k <= 3; k++) {
+    const appr = { x: slot.x - fax * k, z: slot.z - faz * k };
+    if (k >= mobD) continue;
+    if (Math.hypot(appr.x - mob.pos.x, appr.z - mob.pos.z) < REAPPROACH_MIN) continue;
+    if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, appr.x, appr.z)) continue;
+    if (!stepOk(appr.x, appr.z)) continue;
+    if (c.slotPend == null) c.slotPend = { x: c.target.x, z: c.target.z };
+    mob.target = appr;
+    c.target = appr; c.tgt = appr;
+    c.heading = Math.atan2(appr.x - mob.pos.x, appr.z - mob.pos.z);
+    c.detour = false; c.align = false; c.stallT = 0; c.latchTried = false; c.reappr = slotKey;
+    mob.stuckT = 0;
+    return true;
+  }
+  return false;
+}
+
+// Directed wall touch for an entry commit already riding its touch line
+// (tryGuidedErect below): the nose meets the wall toward the hole, so the
+// commit erects the hole-ward touch and follows it with the existing ride
+// machinery (virtual line, followExit, corner turns, rail handover) instead
+// of grinding. Direction is forced hole-ward and
 // the entry draw is skipped (already paid at the mouth — only the ride
 // budget draws, pinned rigs draw nothing, exactly like a normal latch).
 // The ride stays guided: guideKey (+hole coords) stamps the line so the
 // upkeep preserves the entry commit while this key matches, and followExit
 // steers hole-ward with the coords below — the slide never degrades into
 // a plain wall ride. Erects the lane like tryPreLane and returns true;
-// null when no wall is latchable (the caller reroutes via the approach
-// cell, and gives up past a second stall).
+// null when no wall is latchable.
 export function entryStallLatch(mob, dt, supported, floating, rand) {
   const c = mob.roam;
   const yawTo = Math.atan2(c.target.x - mob.pos.x, c.target.z - mob.pos.z);
@@ -930,7 +982,11 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     const near = r && (r.land
       ? Math.hypot(r.land.x - mob.pos.x, r.land.z - mob.pos.z) < ARRIVE_D + 0.35
       : Math.hypot(r.target.x - mob.pos.x, r.target.z - mob.pos.z) < ARRIVE_D);
-    const arrived = r && r.mode === "commit" && mob.target && near &&
+    // A two-phase violet's approach leg never arrives here: entryTick
+    // owns the handoff and only flips onto the slot once centered and
+    // facing it — a plain arrival here would decide the commit away
+    // mid-approach on the same tick entryTick holds it.
+    const arrived = r && r.mode === "commit" && mob.target && near && !(r.entry === true && r.slotPend != null) &&
       (!isStepCommit(mob) || commitStanceCellY(mob) === (r.stepY ?? commitStanceCellY(mob)));
     const expired = r && r.mode && mob.wanderT <= 0;
     // Entry commits never time out into a decide (that U-turns a committed
@@ -980,32 +1036,38 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     // The step commit drives with the soft nose: a staircase is walked
     // around a newel post, and a snout that grazes it must not stall the
     // flight (stairs.js). A latched plan (the green path) drives the same
-    // way. Every other commit keeps the exact nose.
+    // way. A violet commit forgives a SOFT_NOSE_GRACE snout overlap: the
+    // approach and the slot push walk through a jamb shave instead of
+    // grinding to a halt on it — the body stays exact, so this never
+    // squeezes through anything the body cannot fit. Every other commit
+    // keeps the exact nose.
     // A corner crossing additionally passes over the void it steps off
     // into: that void is the way down, not a wall.
     const edge = c.via != null && mob.pos.y >= c.viaY - VIA_LEAVE_DROP;
     const base = makeStepOk(mob, supported, floating, mob.nose.along, mob.yaw, 0, shrink,
-      isStepCommit(mob) || latched === true, edge);
+      isStepCommit(mob) || latched === true, edge, c.entry === true ? SOFT_NOSE_GRACE : null);
     return blocked ? (nx, nz) => base(nx, nz) && !blocked(nx, nz) : base;
   };
   // Detour arrival: reached the approach cell — drop the waypoint and push
-  // frontal (re-armed, so a latch fires from the new spot if still wedged).
+  // frontal (re-armed, so a stall re-approaches from the new spot if still
+  // wedged, else gives up with a cooldown).
   if (c.entry && c.axis != null && c.detour) {
     const [fax, faz] = dirVec(c.axis);
     if (Math.hypot(c.target.x - fax - mob.pos.x, c.target.z - faz - mob.pos.z) < ARRIVE_D) {
-      c.detour = false; c.stallT = 0; c.latchTried = false;
+      c.detour = false; c.align = false; c.stallT = 0; c.latchTried = false;
     }
   }
   let yawGoal;
   if (c.detour) {
     const [fax, faz] = dirVec(c.axis);
     yawGoal = Math.atan2(c.target.x - fax - mob.pos.x, c.target.z - faz - mob.pos.z);
-  } else if (forceHeading != null && !c.smooth && !c.escape && !isStepCommit(mob) && !(mob._turnAway > 0)) {
+  } else if (forceHeading != null && !c.smooth && !c.entry && !c.escape && !isStepCommit(mob) && !(mob._turnAway > 0)) {
     // Group-plan override (forecast.js): the latched evasion heading wins
-    // over the point re-aim for the tick. Slot-gated entry dodges steer
-    // here (hole-ward by construction); smooth crossings ignore it
-    // (locked lines stay locked even in a crowd). A step commit ignores
-    // it too (the drop owns the axis — the mob walks the stairs, nobody
+    // over the point re-aim for the tick. Entries never steer (slow-only):
+    // a violet walks straight at its slot whatever the crowd does, the
+    // hold/abort flags below owning the only exits. Smooth crossings ignore
+    // it too (locked lines stay locked even in a crowd). A step commit ignores
+    // it as well (the drop owns the axis — the mob walks the stairs, nobody
     // yanks it off them). An active turn-away
     // maneuver ignores it instead: the validated away heading owns the
     // tick, or the planner would yank the mob straight back into the peer
@@ -1014,17 +1076,37 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   } else {
     yawGoal = Math.atan2(c.target.x - mob.pos.x, c.target.z - mob.pos.z);
   }
-  // Entries drive straight at the slot so the stall path converts wedges
-  // to a hole-ward ride first; once the latch fails (no wall in reach —
-  // open-field corner wedge, posed illegal by millimetres) they detour via
-  // the approach cell; detours and post-latch walks deflect like any roam
-  // instead of grinding in place. Progress re-arms the latch, so
-  // wall-following stays preferred wherever a wall exists. A step commit
-  // never deflects: the staircase owns the segment (stairs.js). A soak
-  // dwell pin never deflects either: it faces the block dead-on and the
-  // blocked step clamps, so the mob stops instead of sliding along it.
-  if (!c.entry || c.latchTried || c.detour) {
-    if (!isStepCommit(mob) && !c.soak) yawGoal = slideDeflect(mob, dt, yawGoal, supported, floating);
+  // Outer-corner diagonal pass (lane-less free strides only): a
+  // nose-blocked diagonal past a wall tip threads the tip instead of
+  // deflecting along the wall or stair-stepping into the jamb. Precision
+  // commits (entries violet or smooth, steps, soaks) and forced plan
+  // headings keep their own lines.
+  let cornerCut = false;
+  let makeCutStep = null;
+  if (!c.entry && !isStepCommit(mob) && !c.soak && forceHeading == null) {
+    const stride = Math.max(1e-4, (mob.speed ?? 1) * dt);
+    const peerOk = blocked ? (nx, nz) => !blocked(nx, nz) : null;
+    if (outerCornerPass(mob, yawGoal, supported, floating, stride, peerOk, shrink)) {
+      cornerCut = true;
+      if (typeof globalThis !== "undefined") globalThis.__cutHits = (globalThis.__cutHits ?? 0) + 1;
+      // Soft drive gate for the pass: same shape as the commit gate but
+      // facing the diagonal with the soft nose, so the validated graze
+      // actually walks instead of being vetoed by the exact snout.
+      makeCutStep = () => {
+        const base = makeStepOk(mob, supported, floating, mob.nose.along, yawGoal, 0, shrink, true, false);
+        return blocked ? (nx, nz) => base(nx, nz) && !blocked(nx, nz) : base;
+      };
+    }
+  }
+  // A violet walks straight at its slot in every phase (approach, stall,
+  // detour): no lateral deflection ever — a wedge holds facing and accrues
+  // the stall (axial re-approach, then give-up) instead of sliding along
+  // the jamb. A step commit never deflects: the staircase owns the segment
+  // (stairs.js). A soak dwell pin never deflects either: it faces the block
+  // dead-on and the blocked step clamps, so the mob stops instead of
+  // sliding along it.
+  if (!cornerCut && !c.entry && !isStepCommit(mob) && !c.soak) {
+    yawGoal = slideDeflect(mob, dt, yawGoal, supported, floating);
   }
   // Startle turn: a turn-away maneuver snaps at quintuple rate — a
   // nose-to-nose about-face can never unwind while every partial yaw is
@@ -1040,9 +1122,11 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   // around the corner); everything else keeps the axis-separated clamp.
   // A plan's stair diagonal drives obliquely too: the body crosses the
   // corner on the diagonal, and an axis-separated move would put its core
-  // over the void corner and stall there.
-  const diagonal = (isStepCommit(mob) || c.diag === true) &&
-    Math.abs(mob.target.x - mob.pos.x) > 0.3 && Math.abs(mob.target.z - mob.pos.z) > 0.3;
+  // over the void corner and stall there. An outer-corner pass drives its
+  // validated diagonal the same way.
+  const diagonal = ((isStepCommit(mob) || c.diag === true) &&
+    Math.abs(mob.target.x - mob.pos.x) > 0.3 && Math.abs(mob.target.z - mob.pos.z) > 0.3) ||
+    cornerCut;
   // A diagonal step drives straight oblique (never stair-stepping around a
   // corner) — but a solid corner can block that vector while one axis
   // still walks: the mob then slides along the free axis instead of
@@ -1055,8 +1139,39 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   // keep the legacy gate (entries into mouths, staircases, locked
   // crossings, soak pins, holds, the startle snap).
   const curve = !c.entry && !isStepCommit(mob) && !c.smooth && !c.soak && !c.hold && !maneuver;
-  const { err, dist } = driveToward(mob, dt, yawGoal, makeCommit, move,
-    { turnOk: turnGate, rate: maneuver ? TURN_RATE * 5 : undefined, curve });
+  // Align-then-push: a violet slot push pivots in place until it faces the
+  // slot (within ALIGN_T) before taking a step — turning while walking
+  // sweeps the long nose through the jambs beside the hole, while the
+  // pivot itself is contact-free (rotation is never vetoed) and happens
+  // out of nose reach at the approach. Set on handoff when the push needs
+  // a turn, cleared by any re-target or when the push lines up.
+  let err, dist;
+  if (c.align === true) {
+    // Align-then-push pivot: turn in place (never translate) until the
+    // slot bearing holds within ALIGN_T. The gated turn halves down
+    // against a peer veto exactly like the drive's turn below, so the
+    // pivot never sweeps the nose through a pen mate; aligning turns
+    // never accrue the stall (turning is not stuck).
+    mob.yawTarget = yawGoal;
+    const range = TURN_RATE * dt;
+    const want = normYaw(mob.yawTarget - mob.yaw);
+    let step = Math.max(-range, Math.min(range, want));
+    if (step !== 0 && turnGate) {
+      let guard = 0;
+      while (guard++ < 10 && !turnGate(normYaw(mob.yaw + step))) {
+        step /= 2;
+        if (Math.abs(step) <= 1e-9) { step = 0; break; }
+      }
+    }
+    mob.yaw += step;
+    err = Math.abs(normYaw(mob.yawTarget - mob.yaw));
+    dist = 0;
+    c.stallT = 0; c.latchTried = false;
+    if (err <= ALIGN_T) c.align = false;
+  } else {
+    ({ err, dist } = driveToward(mob, dt, yawGoal, cornerCut ? makeCutStep : makeCommit, move,
+      { turnOk: turnGate, rate: maneuver ? TURN_RATE * 5 : undefined, curve }));
+  }
   // Step stall release: faced but going nowhere means the drop is blocked
   // (a peer parked on the tread) — drop the commit so decide re-aims
   // (a fresh 50/50 may re-commit once the tread clears). Turning in place
@@ -1078,22 +1193,35 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   }
   if (c.entry && c.axis != null) {
     // Spin-in-place ticks are turning, not stuck: only a gated-aligned
-    // refusal accrues the stall. Past the threshold the stall turns into
-    // a directed wall touch (retried whenever the stall re-accrues after a
-    // lane release — the hole may be latchable from the new spot).
+    // refusal accrues the stall. A stall within loose reach of the approach
+    // belongs to entryTick (centered handoff, or handoff on a persistent
+    // stall): acting here would re-approach or detour away from a dock the
+    // next handoff would finish — accrue the clock for it and stand down.
+    // Past the threshold anywhere else the stall re-approaches axially
+    // (same commit, still violet — a frontal push from the approach
+    // clips no corner and never slides laterally); when no forward approach
+    // walks the commit detours once, and a stall past that gives up instead —
+    // the commit is unworkable, entryTick closes it with a cooldown.
     if (dist > 1e-6 || err >= SPIN) { c.stallT = 0; c.latchTried = false; }
     else c.stallT = (c.stallT ?? 0) + dt;
+    if (c.slotPend != null && Math.hypot(c.target.x - mob.pos.x, c.target.z - mob.pos.z) < ARRIVE_D) {
+      c.t = (c.t ?? 0) + dt;
+      return true;
+    }
     if (!c.latchTried && (c.stallT ?? 0) > ENTRY_STALL_T) {
       c.latchTried = true;
-      if (entryStallLatch(mob, dt, supported, floating, rand)) {
+      if (axialReapproach(mob, supported, floating)) {
         c.t = (c.t ?? 0) + dt;
         return true;
       }
-      // Latch failed: first stall reroutes via the approach cell (same
-      // commit, still violet); a stalled detour gives up instead — the
-      // commit is unworkable, entryTick closes it with a cooldown.
-      if (!c.detour) {
-        c.detour = true; c.stallT = 0; c.latchTried = false;
+      // One detour per slot (keyed like the re-approach above): the arrival
+      // re-arms the steering below, so without the memory a stall past a
+      // cleared detour would detour again — pacing approach and wedge with
+      // a full turn per cycle until the timeout instead of giving up.
+      const slot = c.slotPend ?? c.target;
+      const slotKey = slot != null ? Math.floor(slot.x) + "," + Math.floor(slot.z) : null;
+      if (!c.detour && c.detoured !== slotKey) {
+        c.detour = true; c.detoured = slotKey; c.align = false; c.stallT = 0; c.latchTried = false;
       } else {
         c.giveUp = true;
       }
