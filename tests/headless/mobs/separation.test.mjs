@@ -818,8 +818,9 @@ function headOn(coop) {
 }
 
 // Avoidance tiers (rank-only reads, no voxels): RED rails are obstacles,
-// JAUNE 2-wide exits/threads hold, SORTIE-1 1-wide exits hold, VIOLET
-// commits yield to exits, BLUE rides yield to holders, FREE yields to all.
+// JAUNE 2-wide exits/threads hold, SORTIE-1 1-wide exits and staircase
+// flights hold, VIOLET commits yield to exits, BLUE rides yield to
+// holders, FREE yields to all; a systematic geometry note holds no tier.
 {
   const base = () => makeMob(0, 0.5, 0, 1);
   assert.equal(mobRank(base()), 0, "free is rank 0");
@@ -839,6 +840,12 @@ function headOn(coop) {
   assert.equal(mobRank({ ...base(), roam: { smooth: true } }), 4, "smooth exit is rank 4");
   assert.equal(mobRank({ ...base(), entryCoolT: 999, entryCoolKey: "over|2:3,4" }), 4, "fresh 2-wide exit is rank 4");
   assert.equal(mobRank({ ...base(), entryCoolT: 0, entryCoolKey: null }), 0, "expired cooler is rank 0");
+  assert.equal(mobRank({ ...base(), roam: { step: true, mode: "commit" } }), 3, "staircase flight is rank 3");
+  assert.equal(mobRank({ ...base(), stepping: true }), 3, "derived stepping flag is rank 3");
+  assert.equal(mobRank({
+    ...base(), inPassage: true,
+    passage: { kind: 2, axis: 0, key: "k", t: 0, held: true, systematic: true },
+  }), 0, "systematic geometry note holds no tier");
   assert.equal(exitFresh1({ ...base(), entryCoolT: 999, entryCoolKey: "over|1:3,4" }), true, "exitFresh1 reads 1-wide keys");
   assert.equal(exitFresh1({ ...base(), entryCoolT: 999, entryCoolKey: "over|2:3,4" }), false, "exitFresh1 ignores 2-wide keys");
   assert.equal(exitFresh1({ ...base(), entryCoolT: 0, entryCoolKey: "over|1:3,4" }), false, "exitFresh1 lapses with the timer");

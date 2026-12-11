@@ -26,6 +26,7 @@ import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
 import { mobCanFloat } from "./registry.js";
 import { dropAllowed } from "./livestock.js";
+import { canStepDraw } from "./arbiter.js";
 
 // The 8 directions a step may take: cardinals first, then diagonals, so
 // ties prefer the straight walk.
@@ -330,9 +331,10 @@ export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = 
   // tread, so step down -1 and step up +1 read identically wet or dry.
   const L = commitStanceCellY(mob);
   const yaw = refYaw ?? mob.yaw;
-  // Step up (ex-climb): registry jumpers climb solid ground; floating mobs
-  // step up through the datum too — dry banks stay violet/hop business, so
-  // yellow steps only climb onto wet landings (buoyancy executes the rise).
+  // Step up (ex-climb): registry climbers (stepUp >= 1) climb solid ground
+  // wet or dry; a floating mob without registry climb steps up through the
+  // datum onto wet landings only (buoyancy executes the rise), while dry
+  // banks stay violet/hop business for it.
   const afloat = mobFloatDrive(mob);
   const climbs = (mob.stepUp ?? 0) >= 1 || afloat;
   const aheadBlocked = flightAxisBlocked(mob, cx0, cz0, yaw, L);
@@ -355,8 +357,8 @@ export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = 
       // a liquid mouth instead of grazing into it). Real descents land
       // below the feet wet or dry.
       const isDrop = dl < -1e-3 && Math.abs(dl + 1) <= 1e-3 && g < mob.pos.y - 1e-3;
-      // Dry banks never go yellow afloat (violet + hop owns them): a
-      // floating step up without registry climb only rises onto wet.
+      // A floating step up without registry climb only rises onto wet
+      // (dry banks stay violet + hop business for such a mob).
       const wetTarget = isLiquid(getBlock(cx, Math.floor(g), cz));
       const solidClimbs = (mob.stepUp ?? 0) >= 1;
       const isJump = dl > 1e-3 && Math.abs(dl - 1) <= 1e-3
@@ -415,11 +417,13 @@ export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = 
 // as a rail — but it keeps the coin out of it, so the offer never pulls
 // the mob off its line.
 export function maybeStepCommit(mob, rand = Math.random, clearOnly = false, turnMax = STEP_TURN_MAX) {
-  // Yellow yields to every other commit: violet entries, 2-wide crossings
-  // and latched plans own the mob — a step only draws with no other reason
-  // to walk somewhere. (Callers already offer steps at free-choice points
-  // only; this is the backstop that makes the priority structural.)
-  if (mob.roam?.entry === true || mob.passage != null || mob.nav != null) return false;
+  // Yellow yields to every other commit: violet entries, commit-bearing
+  // 2-wide crossings and latched plans own the mob — a step only draws
+  // with no other reason to walk somewhere (arbiter.js canStepDraw; a
+  // systematic geometry note owns nothing and never blocks the draw).
+  // Callers already offer steps at free-choice points only; this is the
+  // backstop that makes the priority structural.
+  if (!canStepDraw(mob)) return false;
   // Datum stance holds wet or dry: floating counts as supported, so a mob
   // at the surface draws the same yellow steps as a walker (drops, wet
   // rises, sunken descents) instead of staying step-blind afloat.
@@ -453,9 +457,9 @@ export function maybeStepCommit(mob, rand = Math.random, clearOnly = false, turn
 // without ever turning. Returns false when nothing continues (the caller
 // drops the commit back to regular movement).
 export function chainStepCommit(mob) {
-  // Same priority as the draw: a violet, crossing or plan that arrived
-  // mid-flight aborts the flight instead of chaining it.
-  if (mob.roam?.entry === true || mob.passage != null || mob.nav != null) return false;
+  // Same priority as the draw: a violet, commit-bearing crossing or plan
+  // that arrived mid-flight aborts the flight instead of chaining it.
+  if (!canStepDraw(mob)) return false;
   const straight = scanStep(mob, STEP_SCAN, STEP_STRAIGHT, mob.yaw, true);
   const found = straight ?? scanStep(mob, STEP_SCAN, STEP_TURN_MAX, mob.yaw, true);
   if (!found) return false;

@@ -15,7 +15,7 @@ import { progressTick, holdProgress, unstick } from "./unstick.js";
 const noBodyAlive = () => !anyBodyAlive();
 import {
   onewidePoseOk, onewideSide, onewideSense, onewidePeers, isOnewidePeer, onewideMeeting,
-  onewideCrossingPeer, onewideHolds, onewideOwns, onewideGhost, onewideRailAxis,
+  onewideCrossingPeer, onewideOwns, onewideGhost, onewideRailAxis,
 } from "./onewide.js";
 import { FARM_WALK_DIVISOR } from "./livestock.js";
 import {
@@ -25,6 +25,7 @@ import {
 } from "./corridor.js";
 import { entryTick, passageTick, ENTRY_DOCK_R } from "./entry.js";
 import { transitionTick, armTransitionVeto, tickTransitionTimers, exitVetoed } from "./transitions.js";
+import { rankOf, passageCommit, holdsProgress } from "./arbiter.js";
 import { mobCanFloat } from "./registry.js";
 import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
@@ -1269,33 +1270,14 @@ export function exitFresh1(mob) {
     (mob.entryCoolKey ?? "").includes("|1:");
 }
 
-// Avoidance rank behind the group planner (forecast.js): one total order,
-// read live every planning tick (never one tick stale). RED rails are
-// moving-wall obstacles only (-1, never planned); JAUNE 2-wide exits and
-// threads hold (4, legacy cascade, 2-wide steering untouched); SORTIE-1
-// 1-wide exits hold (3, legacy-paced line, never steer/detach/abort);
-// a mob walking a staircase holds too (3, the step phase: it owns its
-// level change and nobody yanks it off the stairs); BLUE covers every
-// laned touch ride (1) — including entry-carrying guided rides, which
-// detach like pure blues instead of holding for their hole; VIOLET is the
-// unlaned entry commit only (2, yields to exits and rails); FREE roam
-// yields to everyone (0, legacy cascade, never flags). Pure reads, no
-// rand stream.
+// Avoidance rank behind the group planner (forecast.js): the total
+// order lives in arbiter.js (rankOf) beside the label and the guards,
+// so the tiers can never drift apart again — RED rails -1 obstacle
+// only, JAUNE 2-wide threads 4 hold, SORTIE-1 exits and staircase
+// flights 3 hold, BLUE laned touch rides 1 (guided entries included),
+// VIOLET the unlaned entry commit 2, FREE roam 0, planned mobs 5.
 export function mobRank(mob) {
-  // A mob on a plan is the top tier: it holds its line and everybody
-  // else yields to it (the forecast plans it first, the rank gates below
-  // make every other tier treat it as a threat).
-  if (mob.nav) return 5;
-  const laned = mob.lane != null;
-  const blue = mob.followLine?.touch === true && laned;
-  const red = laned && mob.followLine?.touch !== true;
-  if (red) return -1;
-  if (mob.passage?.kind === 2 || mob.inPassage === true ||
-    mob.roam?.smooth === true || freshFromMouth(mob)) return 4;
-  if (exitFresh1(mob)) return 3;
-  if (blue || mob.wallFollow === true) return 1;
-  if (mob.roam?.entry === true) return 2;
-  return 0;
+  return rankOf(mob);
 }
 
 // Fresh from a 2-wide: threading one now (held passage) or out of one
@@ -4292,14 +4274,24 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // install would fight it in a crowd (the soak gate regresses); the
   // column regime owns its own slice anyway. Floating steps still draw at
   // free-choice points (decide, exits).
-  const rideStalled = mob.followLine?.touch === true && (mob.stuckT ?? 0) >= STUCK_T;
-  if (supported && !floating && !mob.nav && !mob.liquid && !frozen && !mob.lane
-    && (mob.followLine == null || rideStalled)
-    && mob.roam?.entry !== true && !mob.passage && !isStepCommit(mob)
-    && mob.roam?.mode === "commit" && mob.roam?.smooth !== true && mob.roam?.noRide !== true
-    && mob.roam?.escape !== true && !mob.roam?.ghost && !mob.roam?.hold && !mob.roam?.detour
-    && !mob.roam?.soak && !mob.roam?.cross && !mob.roam?.diag && !mob._detour
-    && (mob._turnAway ?? 0) <= 0 && !escaping) {
+  // A laned touch ride is fair game only when it is not making progress
+  // (stillness clock or servo stall past the release trip's arming
+  // threshold) — never a guided entry ride, a 1-wide meeting, or a
+  // passing window. The ordinary lane-less case draws as before.
+  const rideStalled = mob.followLine?.touch === true && mob.lane != null &&
+    !guidedActive(mob) && !onewideOwns(mob) && !passSlideActive(mob) &&
+    ((mob.stuckT ?? 0) >= STUCK_T || (mob.servoStall ?? 0) > SERVO_STALL_T);
+  const laneFreeCase = mob.lane == null &&
+    (mob.followLine == null ||
+      (mob.followLine?.touch === true && (mob.stuckT ?? 0) >= STUCK_T));
+  const ordinaryStride = mob.roam?.mode === "commit" && mob.roam?.smooth !== true &&
+    mob.roam?.noRide !== true && mob.roam?.escape !== true && !mob.roam?.ghost &&
+    !mob.roam?.hold && !mob.roam?.detour && !mob.roam?.soak && !mob.roam?.cross &&
+    !mob.roam?.diag;
+  if (supported && !floating && !mob.nav && !mob.liquid && !frozen
+    && (laneFreeCase || rideStalled) && (rideStalled || ordinaryStride)
+    && mob.roam?.entry !== true && !passageCommit(mob) && !isStepCommit(mob)
+    && !mob._detour && (mob._turnAway ?? 0) <= 0 && !escaping) {
     maybeStepCommit(mob, rand, false, STEP_ENCOUNTER_TURN);
   }
   // The column regime drives itself (enter + cruise + exit, see
@@ -4500,8 +4492,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // re-anchor the ledger instead (soak freeze, shaft queue, a parked body
   // with no speed); the liquid-column regime keeps its own ledger (a body
   // waiting under a peer cap is queued, not stuck).
-  if (frozen || mob._liquidQueued || mob.liquid != null || !((mob.speed ?? 0) > 0) ||
-      onewideHolds(mob)) {
+  if (holdsProgress(mob) || mob._liquidQueued || !((mob.speed ?? 0) > 0)) {
     // A 1-wide meeting (R8) owns its wedge until its yields fail.
     holdProgress(mob);
   } else {
