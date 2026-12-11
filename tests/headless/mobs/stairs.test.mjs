@@ -21,8 +21,8 @@ import { STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
-import { NO_EXPIRY, aabbIntersectsSolid } from "../../../src/mobs/step.js";
-import { scanStep, maybeStepCommit, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
+import { NO_EXPIRY, aabbIntersectsSolid, segmentWalkable, datumFlatAt } from "../../../src/mobs/step.js";
+import { scanStep, offerLevelChange, tickLedgeExposure, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
 import { wallQuitCommit } from "../../../src/mobs/roam.js";
 import { assignNav, planPath } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
@@ -113,7 +113,7 @@ function maxStepTurn(trace) {
   buildRig(platform(-14, 14, -14, 14), { floor: 1 });
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   assert.equal(scanStep(mob), null, "scan: flat ground has no drop");
-  assert.equal(maybeStepCommit(mob, () => 0), false, "commit: flat ground never commits");
+  assert.equal(offerLevelChange(mob, () => 0), false, "commit: flat ground never commits");
   assert.equal(mob.roam, null, "commit: flat ground leaves roam alone");
 }
 {
@@ -131,13 +131,13 @@ function maxStepTurn(trace) {
   // The 50/50 draw: both outcomes happen (explicit step stream).
   const taker = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   taker.stepRng = () => 0;
-  assert.equal(maybeStepCommit(taker, () => 0.999), true, "commit: the coin can land commit");
+  assert.equal(offerLevelChange(taker, () => 0.999), true, "commit: the coin can land commit");
   assert.equal(taker.roam?.step, true, "commit: a step commit is installed");
   assert.deepEqual([taker.target.x, taker.target.z], [3.5, 0.5],
     "commit: the target is the landing cell");
   const ignorer = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   ignorer.stepRng = () => 0.999;
-  assert.equal(maybeStepCommit(ignorer, () => 0), false, "commit: the coin can land ignore");
+  assert.equal(offerLevelChange(ignorer, () => 0), false, "commit: the coin can land ignore");
   assert.equal(ignorer.roam, null, "commit: ignore leaves roam alone");
 }
 {
@@ -150,12 +150,12 @@ function maxStepTurn(trace) {
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   mob.stepRng = () => 0;
   assert.equal(scanStep(mob), null, "scan: a pit drop with no way on is refused");
-  assert.equal(maybeStepCommit(mob, () => 0), false, "commit: a pit never commits");
+  assert.equal(offerLevelChange(mob, () => 0), false, "commit: a pit never commits");
 }
 {
-  // A +1 wall with a landing on top: step-up walkers (stepUp 1) draw the
-  // climb, dock head-on at the lip, hop up through the generalized step
-  // hop, thread the top and chain on — no parasite rotation, no grind.
+  // A +1 wall two cells long on flat ground: up, run, down — a mound,
+  // not an escalier. The witness door refuses it and the mob contours
+  // around its ends at datum level, never hopping the top.
   const h = { ...platform(-14, 2, -14, 14), "3,0": 5, "4,0": 5 };
   buildRig(h, { floor: 4 });
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
@@ -164,15 +164,15 @@ function maxStepTurn(trace) {
   assert.ok(found != null, "scan: a +1 wall reads as a step-up");
   assert.deepEqual([found.x, found.z, found.y], [3.5, 0.5, 5],
     "scan: the climb aims the wall-top centre and level");
-  assert.equal(maybeStepCommit(mob, () => 0), true, "commit: walkers climb +1");
-  assert.equal(mob.roam?.step, true, "commit: yellow while stepping up");
-  const trace = run(mob, { x: 20.5, z: 0.5 }, 900);
-  assert.ok(trace.some((p) => p.step), "climb: the step commit owns the ascent");
-  assert.ok(Math.max(...trace.map((p) => p.y)) >= 5 - 1e-3, "climb: hopped onto the wall top");
-  assert.ok(!trace[trace.length - 1].step, "climb: the commit releases after threading");
+  assert.equal(found.quality, "mound", "scan: up-run-down is a mound, not an escalier");
+  assert.equal(offerLevelChange(mob, () => 0), false, "commit: a mound never draws");
+  assert.equal(mob.roam, null, "commit: a mound leaves roam alone");
+  const trace = run(mob, { x: 20.5, z: 0.5 }, 2500);
+  assert.ok(!trace.some((p) => p.step), "mound: no step commit on the contour");
+  assert.ok(Math.max(...trace.map((p) => p.y)) <= TOP + 1e-3, "mound: never hops the wall top");
   const last = trace[trace.length - 1];
-  assert.ok(Math.hypot(last.x - 0.5, last.z - 0.5) > 8, "climb: regular movement walks on after release");
-  assert.ok(Math.abs(last.y - TOP) <= 0.5, "climb: back at platform level after release");
+  assert.ok(last.x > 6, "mound: regular movement contours around and walks on");
+  assert.ok(Math.abs(last.y - TOP) <= 0.5, "mound: back at platform level after the contour");
 }
 {
   // 1-deep treads up: a centred landing never fits the snout past the
@@ -188,7 +188,7 @@ function maxStepTurn(trace) {
   mob.stepRng = () => 0;
   const found = scanStep(mob);
   assert.ok(found != null, "scan: the 1-deep climb draws");
-  assert.equal(maybeStepCommit(mob, () => 0), true, "commit: walkers climb 1-deep");
+  assert.equal(offerLevelChange(mob, () => 0), true, "commit: walkers climb 1-deep");
   const trace = run(mob, { x: 20.5, z: 0.5 }, 1500);
   assert.ok(trace.some((p) => p.step), "climb-1: the step commit owns the ascent");
   assert.ok(Math.max(...trace.map((p) => p.y)) >= 7 - 1e-3, "climb-1: threads all three lips to the top");
@@ -206,7 +206,7 @@ function maxStepTurn(trace) {
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7), "cow");
   mob.stepRng = () => 0;
   assert.ok(scanStep(mob) != null, "scan: the 1-deep climb draws for cows too");
-  assert.equal(maybeStepCommit(mob, () => 0), true, "commit: cows climb 1-deep");
+  assert.equal(offerLevelChange(mob, () => 0), true, "commit: cows climb 1-deep");
   const trace = run(mob, { x: 20.5, z: 0.5 }, 1500);
   assert.ok(trace.some((p) => p.step), "climb-1-cow: the step commit owns the ascent");
   assert.ok(Math.max(...trace.map((p) => p.y)) >= 7 - 1e-3, "climb-1-cow: threads all three lips to the top");
@@ -248,7 +248,7 @@ console.log("PASS scan");
   buildRig(h, { floor: 1 });
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   mob.stepRng = () => 0;
-  assert.ok(maybeStepCommit(mob, () => 0), "straight: the commit installs");
+  assert.ok(offerLevelChange(mob, () => 0), "straight: the commit installs");
   assert.ok(Math.abs(mob.roam.heading - Math.PI / 2) < 1e-9, "straight: faces the drop");
   const target = { x: 20.5, z: 0.5 };
   const trace = run(mob, target, 900);
@@ -283,7 +283,7 @@ console.log("PASS straight");
   assert.deepEqual([found.x, found.z], [3.5, 0.5],
     "scan: aims the wet tread like a dry one");
   mob.trng = () => 0.95;
-  assert.equal(maybeStepCommit(mob, () => 0), true, "commit: water on the tread still commits");
+  assert.equal(offerLevelChange(mob, () => 0), true, "commit: water on the tread still commits");
   assert.equal(mob.roam?.step, true, "commit: yellow while stepping wet");
   const target = { x: 20.5, z: 0.5 };
   const trace = run(mob, target, 900);
@@ -305,7 +305,7 @@ console.log("PASS wet-tread");
   buildRig(h, { floor: 0 });
   const mob = makeMob(0.5, 4, 0.5, Math.PI / 4, mulberry32(7));
   mob.stepRng = () => 0;
-  assert.ok(maybeStepCommit(mob, () => 0), "diagonal: the commit installs");
+  assert.ok(offerLevelChange(mob, () => 0), "diagonal: the commit installs");
   assert.ok(Math.abs(mob.roam.heading - Math.PI / 4) < 1e-9, "diagonal: faces the diagonal");
   const target = { x: 20.5, z: 20.5 };
   const trace = run(mob, target, 900);
@@ -328,7 +328,7 @@ console.log("PASS diagonal");
   buildRig(h, { floor: 1 });
   const mob = makeMob(0.5, 4, 0.5, Math.PI / 2, mulberry32(7));
   mob.stepRng = () => 0;
-  assert.ok(maybeStepCommit(mob, () => 0), "chain: the commit installs");
+  assert.ok(offerLevelChange(mob, () => 0), "chain: the commit installs");
   const target = { x: 20.5, z: 0.5 };
   const trace = [];
   for (let t = 0; t < 900; t++) {
@@ -353,7 +353,7 @@ console.log("PASS chain");
   buildRig(h, { floor: 2 });
   const mob = makeMob(0.5, 4, 0.5, Math.PI / 2, mulberry32(7));
   mob.stepRng = () => 0;
-  assert.ok(maybeStepCommit(mob, () => 0), "no-chase: the straight drop commits");
+  assert.ok(offerLevelChange(mob, () => 0), "no-chase: the straight drop commits");
   const target = { x: 20.5, z: 0.5 };
   const trace = run(mob, target, 900);
   assert.ok(minY(trace) <= 2 + 1e-3, "no-chase: the flight walks down to the landing");
@@ -386,7 +386,7 @@ console.log("PASS no-chase");
   }
   const mob = makeMob(0.5, 5, 0.5, Math.PI / 2, mulberry32(7));
   mob.stepRng = () => 0;
-  assert.ok(maybeStepCommit(mob, () => 0), "spiral: the commit installs at the lip");
+  assert.ok(offerLevelChange(mob, () => 0), "spiral: the commit installs at the lip");
   const target = { x: 20.5, z: 20.5 };
   const trace = run(mob, target, 1200);
   assert.ok(trace.some((p) => p.step), "spiral: the step commit walks");
@@ -415,7 +415,7 @@ console.log("PASS spiral");
   buildRig(h, { floor: 1 });
   const mob = makeMob(0.5, 4, 0.5, Math.PI / 2, mulberry32(7));
   mob.stepRng = () => 0;
-  assert.ok(maybeStepCommit(mob, () => 0), "stall: the commit installs");
+  assert.ok(offerLevelChange(mob, () => 0), "stall: the commit installs");
   const peer = makeMob(4.5, 2, 0.5, -Math.PI / 2, mulberry32(9));
   peer.speed = 0;
   const target = { x: 20.5, z: 0.5 };
@@ -475,10 +475,10 @@ console.log("PASS wall-quit");
 }
 console.log("PASS decide");
 
-// --- encounter take: a live roam commit walking past stairs draws the
-// flight mid-stride instead of waiting for the next decide — the coin
-// still applies off the head-on line (always-take stream here), while
-// far misses keep walking on by.
+// --- encounter pass-by: a live roam commit walking PAST stairs does
+// not take them mid-stride — the flight is lateral to the chosen
+// heading (ground wins), and stagnation never builds while the mob
+// keeps covering new ground alongside it.
 {
   const h = {
     ...platform(-14, 14, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1,
@@ -487,7 +487,7 @@ console.log("PASS decide");
   const mob = makeMob(0.5, 4, 0.5, 0.5, mulberry32(7));
   mob.stepRng = () => 0;
   // Walking north-north-east on a long stride: the stairs sit east,
-  // oblique-ahead, never head-on, and decide never re-fires mid-stride.
+  // lateral to the trajectory, and decide never re-fires mid-stride.
   const hx = 0.5 + Math.sin(0.5) * 30, hz = 0.5 + Math.cos(0.5) * 30;
   mob.target = { x: hx, z: hz };
   mob.roam = {
@@ -495,8 +495,8 @@ console.log("PASS decide");
     t: 0, span: NO_EXPIRY, runT: 0,
   };
   const trace = run(mob, { x: hx, z: hz }, 900);
-  assert.ok(trace.some((p) => p.step), "encounter: the passing flight is drawn mid-stride");
-  assert.ok(minY(trace) <= 1 + 1e-3, "encounter: the flight walks down the treads");
+  assert.ok(!trace.some((p) => p.step), "encounter: a lateral flight is passed by, not taken");
+  assert.ok(Math.abs(minY(trace) - TOP) <= 1e-3, "encounter: the mob stays at platform level");
 }
 console.log("PASS encounter");
 
@@ -508,7 +508,7 @@ console.log("PASS encounter");
   buildRig(h, { floor: 1 });
   const mob = makeMob(0.5, 10, 0.5, Math.PI / 2, mulberry32(7));
   mob.stepRng = () => 0;
-  assert.equal(maybeStepCommit(mob, () => 0), false, "commit: no step while airborne");
+  assert.equal(offerLevelChange(mob, () => 0), false, "commit: no step while airborne");
 }
 console.log("PASS no-step-midair");
 
@@ -524,20 +524,20 @@ console.log("PASS no-step-midair");
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   // The draw refuses everything: a clear drop ignores it.
   mob.stepRng = () => 0.999;
-  assert.ok(maybeStepCommit(mob, () => 0), "clear: the drop straight ahead is taken");
+  assert.ok(offerLevelChange(mob, () => 0), "clear: the drop straight ahead is taken");
   assert.equal(mob.roam?.step, true, "clear: the commit is installed");
   // Farther away the same drop is a draw again (the mob may walk on).
   const far = makeMob(-1.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   far.stepRng = () => 0.999;
   const found = scanStep(far);
   assert.ok(found && found.d > STEP_CLEAR_DIST, "clear: a distant drop is not a clear offer");
-  assert.equal(maybeStepCommit(far, () => 0), false, "clear: a distant drop keeps the draw");
+  assert.equal(offerLevelChange(far, () => 0), false, "clear: a distant drop keeps the draw");
   // The clear-only offer (the standing one, before the servo) takes the
   // head of the flight and refuses the rest.
   const head = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
-  assert.ok(maybeStepCommit(head, () => 0, true), "clear: the standing offer takes the head");
+  assert.ok(offerLevelChange(head, () => 0, { clearOnly: true }), "clear: the standing offer takes the head");
   const side = makeMob(0.5, TOP, -3.5, Math.PI / 2, mulberry32(7));
-  assert.equal(maybeStepCommit(side, () => 0, true), false, "clear: the standing offer refuses an oblique drop");
+  assert.equal(offerLevelChange(side, () => 0, { clearOnly: true }), false, "clear: the standing offer refuses an oblique drop");
 }
 console.log("PASS clear-drop");
 
@@ -871,9 +871,222 @@ console.log("PASS chain-spiral");
   const found = scanStep(mob);
   assert.ok(found != null, "head: the staircase head is offered");
   assert.ok(found.via != null, "head: the head is a corner crossing");
-  assert.ok(maybeStepCommit(mob, () => 0, true),
+  assert.ok(offerLevelChange(mob, () => 0, { clearOnly: true }),
     "head: the standing offer takes the corner crossing without a coin");
   assert.ok(mob.roam?.step === true, "head: the commit owns the mob");
   assert.ok(mob.roam?.via != null, "head: the commit carries the crossing point");
 }
 console.log("PASS corner-head-offer");
+
+// --- classification + witness gate: a ledge (short onward run, no
+// issue) never draws; a palier with an issue is a flight and draws.
+{
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  const found = scanStep(mob);
+  assert.ok(found != null, "classify: the ledge drop is scanned");
+  assert.equal(found.quality, "ledge", "classify: one case onward, no issue, is a ledge");
+  assert.equal(found.onward, 1, "classify: the ledge onward run is one case");
+  mob.stepRng = () => 0;
+  assert.equal(offerLevelChange(mob, () => 0), false, "witness: a ledge never draws");
+  assert.equal(mob.roam, null, "witness: a ledge leaves roam alone");
+  // Ground mode: the same segment is walkable as a route, refused as ground.
+  assert.equal(segmentWalkable(mob, 0.5, 0.5, 4.5, 0.5), true, "ground: route segment crosses the lip");
+  assert.equal(segmentWalkable(mob, 0.5, 0.5, 4.5, 0.5, true), false, "ground: ground segment refuses the lip");
+}
+{
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3, "5,0": 4 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  const found = scanStep(mob);
+  assert.ok(found != null, "classify: the palier drop is scanned");
+  assert.equal(found.quality, "basin", "classify: down-run-up is a basin, not an escalier");
+  mob.stepRng = () => 0;
+  assert.equal(offerLevelChange(mob, () => 0), false, "witness: a basin never draws");
+  assert.equal(mob.roam, null, "witness: a basin leaves roam alone");
+}
+console.log("PASS classify-witness");
+
+// --- the oblique coin is drawn once per approach episode, not per call.
+{
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  let draws = 0;
+  mob.stepRng = () => { draws++; return 0.999; };
+  assert.equal(offerLevelChange(mob, () => 0), false, "episode: first oblique draw refuses");
+  assert.equal(draws, 1, "episode: one draw consumed");
+  assert.equal(offerLevelChange(mob, () => 0), false, "episode: same approach stays refused");
+  assert.equal(draws, 1, "episode: no re-roll inside the episode window");
+  mob._ledgeClock = 7;
+  assert.equal(offerLevelChange(mob, () => 0), false, "episode: window expired, draws again (still refuses)");
+  assert.equal(draws, 2, "episode: exactly one new draw after the window");
+}
+console.log("PASS episode-coin");
+
+// --- trajectory gate: a flight outside the chosen heading cone is
+// never taken, even when the coin would accept; inside it, it draws.
+{
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(0.5, TOP, 0.5, 0, mulberry32(7));
+  mob.stepRng = () => 0;
+  assert.equal(offerLevelChange(mob, () => 0, { heading: 0 }), false,
+    "trajectory: a lateral flight outside the heading is refused");
+  assert.equal(mob.roam, null, "trajectory: refusal leaves roam alone");
+  assert.equal(offerLevelChange(mob, () => 0, { heading: Math.PI / 2 }), true,
+    "trajectory: the same flight inside the heading draws and takes");
+}
+console.log("PASS trajectory-gate");
+
+// --- exposure: failed encounters + revisit stagnation take a ledge
+// (down here), deterministically; mere transit alongside it does not;
+// a closed rail never does.
+{
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  const go = (x, stuck = false) => { mob.pos.x = x; return tickLedgeExposure(mob, 0.1, stuck); };
+  assert.equal(go(0.5), false, "exposure: first sight is not a failure");
+  assert.equal(go(-1.5), false, "exposure: leaving the disc untaken is one failed encounter");
+  assert.equal(go(0.5), false, "exposure: returning with one failure is not yet stagnation");
+  assert.equal(go(-1.5), false, "exposure: leaving again is a second failure");
+  assert.equal(go(0.5), true, "exposure: third entry into the same cell with failures stagnates and takes");
+  assert.equal(mob.roam?.step, true, "exposure: the ledge commit installs");
+  assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5], "exposure: target is the ledge landing");
+}
+{
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  mob._onewide = { closed: true };
+  for (const x of [0.5, -1.5, 0.5, -1.5, 0.5, 2.5]) {
+    mob.pos.x = x; tickLedgeExposure(mob, 0.1, false);
+  }
+  tickLedgeExposure(mob, 2.1, true);
+  assert.equal(mob.roam, null, "exposure: a closed rail never takes the ledge");
+}
+console.log("PASS exposure");
+
+// --- basin as the only exit: stagnation takes it (down, run, up is a
+// basin, never a witness flight); a long tread before the next drop is
+// a ledge, not an escalier.
+{
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3, "5,0": 4 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  assert.equal(scanStep(mob)?.quality, "basin", "basin-only: down-run-up classifies basin");
+  const go = (x) => { mob.pos.x = x; return tickLedgeExposure(mob, 0.1, false); };
+  assert.equal(go(0.5), false, "basin-only: first sight does not take");
+  assert.equal(go(-1.5), false, "basin-only: leaving is one failed encounter");
+  assert.equal(go(0.5), false, "basin-only: return is not yet stagnation");
+  assert.equal(go(-1.5), false, "basin-only: leaving again is a second failure");
+  assert.equal(go(0.5), true, "basin-only: stagnation takes the sole basin exit");
+  assert.equal(mob.roam?.step, true, "basin-only: the descent commit installs");
+  assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5], "basin-only: target is the basin landing");
+}
+{
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3, "5,0": 3, "6,0": 3, "7,0": 2 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  const found = scanStep(mob);
+  assert.equal(found?.quality, "ledge", "long tread: a drop 4 cells past the landing is a ledge, not a flight");
+  mob.stepRng = () => 0;
+  assert.equal(offerLevelChange(mob, () => 0), false, "long tread: the witness door refuses");
+}
+console.log("PASS basin-classify");
+
+// --- 2-wide trough descent: a channel of width 2 between walls,
+// bottom one level down running east. The mob must descend promptly
+// (no orange stall at the lip): track the longest motionless run at
+// lip height after first reaching the edge.
+{
+  const h = {};
+  for (let x = -14; x <= 26; x++) for (let z = -14; z <= 14; z++) {
+    h[`${x},${z}`] = x < 3 ? TOP : (z === 4 || z === 5 ? 3 : TOP);
+  }
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(0.5, TOP, 4.5, Math.PI / 2, mulberry32(11));
+  const target = { x: 20.5, z: 4.5 };
+  let descended = -1, stillRun = 0, maxStillAtLip = 0;
+  for (let t = 0; t < 2500; t++) {
+    const px = mob.pos.x, pz = mob.pos.z;
+    tickFarmMob(mob, DT, () => target, mob.rand);
+    const moved = Math.hypot(mob.pos.x - px, mob.pos.z - pz);
+    if (descended < 0 && mob.pos.y <= 3.5) descended = t;
+    if (mob.pos.y >= TOP - 0.1 && mob.pos.x > 1.5 && moved < 0.005) {
+      stillRun++;
+      if (stillRun > maxStillAtLip) maxStillAtLip = stillRun;
+    } else stillRun = 0;
+    if (descended >= 0 && mob.pos.x > 10) break;
+  }
+  assert.ok(descended >= 0, `trough: the mob descends into the channel (x=${mob.pos.x.toFixed(2)} y=${mob.pos.y.toFixed(2)})`);
+  assert.ok(mob.pos.x > 10, `trough: the mob progresses east in the channel (x=${mob.pos.x.toFixed(2)})`);
+  assert.ok(maxStillAtLip <= 60, `trough: no long stall at the lip (max ${maxStillAtLip} ticks)`);
+  // Diagonal approach onto the trough corner: same descent, no stall.
+  const diag = makeMob(0.5, TOP, 3.5, Math.PI / 4, mulberry32(11));
+  const dTarget = { x: 20.5, z: 4.5 };
+  let dDown = -1, dStill = 0, dMaxStill = 0;
+  for (let t = 0; t < 2500; t++) {
+    const px = diag.pos.x, pz = diag.pos.z;
+    tickFarmMob(diag, DT, () => dTarget, diag.rand);
+    const moved = Math.hypot(diag.pos.x - px, diag.pos.z - pz);
+    if (dDown < 0 && diag.pos.y <= 3.5) dDown = t;
+    if (diag.pos.y >= TOP - 0.1 && diag.pos.x > 1.5 && moved < 0.005) {
+      dStill++;
+      if (dStill > dMaxStill) dMaxStill = dStill;
+    } else dStill = 0;
+    if (dDown >= 0 && diag.pos.x > 8) break;
+  }
+  assert.ok(dDown >= 0, `trough-diag: the diagonal approach descends (x=${diag.pos.x.toFixed(2)} y=${diag.pos.y.toFixed(2)})`);
+  assert.ok(dMaxStill <= 60, `trough-diag: no long stall at the corner lip (max ${dMaxStill} ticks)`);
+}
+console.log("PASS trough-descent");
+
+// --- pen lip: a 1-high muret row (the pen fence) between floor levels.
+// Approaching it, an ordinary mob turns away BEFORE the edge (footprint
+// datum-flat gate + immediate commit abort): it never mounts the top,
+// never hangs still with its footprint off-datum (legs in the void).
+// Starting ON the muret, it descends fluidly (separating gate + exposure
+// take): down the other side and on toward the target, no long stillness.
+{
+  const h = { ...platform(-14, 2, -14, 14) };
+  for (let z = -6; z <= 6; z++) h[`3,${z}`] = 5;
+  buildRig(h, { floor: TOP });
+  // Approach: inside the pen, target across the fence.
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(11));
+  const target = { x: 20.5, z: 0.5 };
+  let still = 0, maxStill = 0, offStill = 0, maxY = -Infinity;
+  for (let t = 0; t < 2500; t++) {
+    const px = mob.pos.x, pz = mob.pos.z;
+    const flat = datumFlatAt(mob, mob.pos.x, mob.pos.z);
+    tickFarmMob(mob, DT, () => target, mob.rand);
+    const moved = Math.hypot(mob.pos.x - px, mob.pos.z - pz);
+    maxY = Math.max(maxY, mob.pos.y);
+    if (moved < 0.002) {
+      still++; maxStill = Math.max(maxStill, still);
+      if (!flat) offStill++;
+    } else still = 0;
+    if (mob.pos.x > 8) break;
+  }
+  assert.ok(maxY <= TOP + 1e-3, `pen-lip: the approach never mounts the muret (maxY=${maxY})`);
+  assert.ok(maxStill <= 60, `pen-lip: no long stillness at the lip (max ${maxStill} ticks)`);
+  assert.ok(offStill <= 30, `pen-lip: no hanging with legs in the void (off-datum still ticks=${offStill})`);
+  assert.ok(mob.pos.x > 6, `pen-lip: the mob contours around the muret end (x=${mob.pos.x.toFixed(2)} z=${mob.pos.z.toFixed(2)})`);
+  // On top of the muret: descend the other side, no stall.
+  const topMob = makeMob(3.5, TOP + 1, 0.5, Math.PI / 2, mulberry32(11));
+  let tStill = 0, tMaxStill = 0, down = -1;
+  for (let t = 0; t < 2500; t++) {
+    const px = topMob.pos.x, pz = topMob.pos.z;
+    tickFarmMob(topMob, DT, () => target, topMob.rand);
+    const moved = Math.hypot(topMob.pos.x - px, topMob.pos.z - pz);
+    if (down < 0 && topMob.pos.y <= TOP + 0.5) down = t;
+    if (moved < 0.002) { tStill++; tMaxStill = Math.max(tMaxStill, tStill); } else tStill = 0;
+    if (down >= 0 && topMob.pos.x > 8) break;
+  }
+  assert.ok(down >= 0, `pen-top: the mob descends off the muret (x=${topMob.pos.x.toFixed(2)} y=${topMob.pos.y.toFixed(2)})`);
+  assert.ok(topMob.pos.x > 8, `pen-top: the descent continues toward the target (x=${topMob.pos.x.toFixed(2)})`);
+  assert.ok(tMaxStill <= 120, `pen-top: no long stall descending (max ${tMaxStill} ticks)`);
+}
+console.log("PASS pen-lip");

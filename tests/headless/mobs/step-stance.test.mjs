@@ -44,14 +44,19 @@ function makeMob(x, y, z, yaw, rand) {
   };
 }
 
-// One tread at L, a 1-down landing band beside it, floor past it.
+// One tread at L, then a two-march flight down: landing band at
+// L-1 (x=1), floor at L-2 past it (x>=2 and everywhere else).
 function stanceRig(L) {
   resetWorld("over");
   clearEntryClaims();
   setDimension("over");
   for (let y = L - 1; y >= 0; y--) setBlock(0, y, 0, STONE);
-  for (let y = L - 2; y >= 0; y--) { setBlock(1, y, 0, STONE); setBlock(2, y, 0, STONE); }
-  for (let x = -6; x <= 10; x++) for (let z = -4; z <= 4; z++) setBlock(x, L - 2, z, STONE);
+  for (let y = L - 2; y >= 0; y--) setBlock(1, y, 0, STONE);
+  for (let y = L - 3; y >= 0; y--) setBlock(2, y, 0, STONE);
+  for (let x = -6; x <= 10; x++) for (let z = -4; z <= 4; z++) {
+    if (x === 2 && z === 0) continue;
+    setBlock(x, L - 2, z, STONE);
+  }
 }
 
 // The drop predicate reads the stance, not the fractional feet.

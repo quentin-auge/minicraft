@@ -25,13 +25,13 @@ import {
 } from "./corridor.js";
 import { entryTick, passageTick, ENTRY_DOCK_R } from "./entry.js";
 import { transitionTick, armTransitionVeto, tickTransitionTimers, exitVetoed } from "./transitions.js";
-import { rankOf, passageCommit, holdsProgress } from "./arbiter.js";
+import { rankOf, passageCommit, holdsProgress, commitOwnsLevel } from "./arbiter.js";
 import { mobCanFloat } from "./registry.js";
 import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
 import { navTick, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, nextNavRiseCell } from "./nav.js";
-import { maybeStepCommit, isStepCommit, scanStep, STEP_CLEAR_TURN, STEP_CLEAR_DIST, STEP_ENCOUNTER_TURN } from "./stairs.js";
+import { offerLevelChange, isStepCommit, tickLedgeExposure, STEP_ENCOUNTER_TURN } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
 import {
   aabbIntersectsSolid, noseHitsSolid, noseOverDrop, hasSupport,
@@ -39,7 +39,7 @@ import {
   makeCellFree, makeCellSolid, makeStepOk, descendOk, turnTo,
   moveClamped, moveVector, driveToward, dropLane, spawnRng, stepVertical,
   mobFloatDrive, shoreExitTarget, stepShoreHop, floatLevelAt, floatEntryOkAt, waterSurfaceTopAt, centerHeadroom, commitStanceCellY, datumCellAt, effStepUp,
-  SERVO_STEP, VIRTUAL_W, NO_EXPIRY, slideDeflect, segmentWalkable, TURN_RATE, governStride,
+  SERVO_STEP, VIRTUAL_W, NO_EXPIRY, slideDeflect, segmentWalkable, groundStepOk, TURN_RATE, governStride,
   outerCornerPass,
 } from "./step.js";
 import {
@@ -571,7 +571,11 @@ export function pickDetourTarget(mob, rand, peers, grid = null) {
         }
       }
       if (bad) continue;
-      if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, tx, tz)) continue;
+      // Route validation on purpose: the installed detour sets mob._detour,
+      // and commitOwnsLevel exempts it from the ground gate — the picker
+      // and its drive read the same regime, so a validated detour line
+      // is never refused mid-stride at a lip.
+      if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, tx, tz, false)) continue;
       // Nose-tip endpoint (see above): no doomed commits the drive
       // would refuse to finish.
       const nx = tx + sx * mob.nose.along, nz = tz + cz * mob.nose.along;
@@ -2526,19 +2530,12 @@ function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
           return true;
         }
       }
-      // Stair head, not a wall: a clear +1 straight ahead owns the
-      // contact — draw the step here (deterministic, no coin: the head
-      // is clear) instead of latching a touch ride that would parade
-      // past the flight. Oblique risers keep the latch (wall variety)
-      // and budget exits keep the 50/50; drops keep the latch too (a
-      // lip is a wall, never a stair head). Floaters keep the lottery
-      // above, never this draw.
-      if (!floating) {
-        const riseL = commitStanceCellY(mob);
-        const rise = scanStep(mob, 2, STEP_CLEAR_TURN, mob.yaw);
-        if (rise && rise.y > riseL + 1e-3 && rise.d <= STEP_CLEAR_DIST
-          && maybeStepCommit(mob, rand, true)) return false;
-      }
+      // Stair head, not a wall: a clear classified flight straight
+      // ahead owns the contact (stairs.js witness door, clear case —
+      // deterministic) instead of latching a touch ride that would
+      // parade past the flight. Oblique risers keep the latch (wall
+      // variety); floaters keep the lottery above, never this draw.
+      if (!floating && offerLevelChange(mob, rand, { clearOnly: true })) return false;
       const th = mob.target ? Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z) : null;
       const latchAxis = floatingLatchAxis(mob, supported, floating, sense.axisProbe);
       // Floating blocked exits latch deterministically: a coin-flip
@@ -3220,7 +3217,9 @@ function pickAwayHeading(mob, peer, supported, floating, peers, grid, dist) {
     const tx = mob.pos.x + sx * dist, tz = mob.pos.z + cz * dist;
     if (Math.hypot(tx - peer.pos.x, tz - peer.pos.z) < nowD - 1e-6) continue;
     if (mobBlockedAt(mob, tx, tz, mob.pos.y, peers, PICK_COMFORT, grid)) continue;
-    if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, tx, tz)) continue;
+    // Route validation paired with the turn-away ownership (leaveAndYield
+    // sets _turnAway/_detour, both level owners — see pickDetourTarget).
+    if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, tx, tz, false)) continue;
     return h;
   }
   return null;
@@ -4193,8 +4192,12 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
       // expires right back inside the crowd (arrival → blind wander →
       // re-meeting), so walk the dodge wind until voxel-clear (2.4 m when
       // the whole segment walks, 1.6 m otherwise).
+      // Ground validation: the dodge commit that follows is an ordinary
+      // ground commit (no level owner), so its reach validates ground-flat
+      // like every ordinary pick — never a route segment its own drive
+      // would refuse at the lip.
       const reach = segmentWalkable(mob, mob.pos.x, mob.pos.z,
-        mob.pos.x + Math.sin(h) * 2.4, mob.pos.z + Math.cos(h) * 2.4) ? 2.4 : 1.6;
+        mob.pos.x + Math.sin(h) * 2.4, mob.pos.z + Math.cos(h) * 2.4, true) ? 2.4 : 1.6;
       const t = { x: mob.pos.x + Math.sin(h) * reach, z: mob.pos.z + Math.cos(h) * reach };
       mob.target = t;
       mob.wanderT = NO_EXPIRY;
@@ -4274,6 +4277,12 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // install would fight it in a crowd (the soak gate regresses); the
   // column regime owns its own slice anyway. Floating steps still draw at
   // free-choice points (decide, exits).
+  // Exposure door (stairs.js): a ledge passed 3 times is taken
+  // deterministically — the repetition is the necessity proof. It runs
+  // under the SAME free-to-choose guards as the standing offer below
+  // (one gate, computed once): a healthy rail or touch ride is never
+  // yanked mid-ride, and purpose commits (detour/escape/hold/soak)
+  // finish their job. The ledge clock advances either way (inside).
   // A laned touch ride is fair game only when it is not making progress
   // (stillness clock or servo stall past the release trip's arming
   // threshold) — never a guided entry ride, a 1-wide meeting, or a
@@ -4288,11 +4297,19 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     mob.roam?.noRide !== true && mob.roam?.escape !== true && !mob.roam?.ghost &&
     !mob.roam?.hold && !mob.roam?.detour && !mob.roam?.soak && !mob.roam?.cross &&
     !mob.roam?.diag;
-  if (supported && !floating && !mob.nav && !mob.liquid && !frozen
-    && (laneFreeCase || rideStalled) && (rideStalled || ordinaryStride)
-    && mob.roam?.entry !== true && !passageCommit(mob) && !isStepCommit(mob)
-    && !mob._detour && (mob._turnAway ?? 0) <= 0 && !escaping) {
-    maybeStepCommit(mob, rand, false, STEP_ENCOUNTER_TURN);
+  const stepFairGame = supported && !floating && !frozen && !escaping &&
+    !mob.liquid && (laneFreeCase || rideStalled) &&
+    mob.roam?.entry !== true && !passageCommit(mob) && !mob._detour &&
+    (mob._turnAway ?? 0) <= 0 && mob.roam?.escape !== true && mob.roam?.hold !== true &&
+    mob.roam?.soak !== true && mob.roam?.smooth !== true && mob.roam?.ghost !== true;
+  if (supported && !floating && !frozen && !escaping) {
+    tickLedgeExposure(mob, dt, (mob.stuckT ?? 0) >= STUCK_T, stepFairGame && !isStepCommit(mob));
+  }
+  // The witness offer additionally needs a live ordinary stride (or a
+  // stalled ride): purpose commits and commit-less boxed ticks never
+  // draw — the exposure door above owns the boxed case.
+  if (stepFairGame && (rideStalled || ordinaryStride) && !mob.nav && !isStepCommit(mob)) {
+    offerLevelChange(mob, rand, { turnMax: STEP_ENCOUNTER_TURN, heading: mob.roam?.heading ?? mob.yaw });
   }
   // The column regime drives itself (enter + cruise + exit, see
   // liquidTickDrive): the servo, roam, and wander planes below stay off
@@ -4366,6 +4383,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     // the brush budget — walls stay exact, bodies may graze: mobs walk
     // through shallow contact on the committed heading (the backstop clears
     // the residue), and only true blockers earn a stuck re-pick below.
+    let chaseGroundHit = null;
     const makeWander = () => {
       // A corner crossing falls over the void it stepped off into: the
       // void is the way down, not a wall. A stair drive (a step commit, a
@@ -4375,7 +4393,15 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
       const edge = mob.roam?.land != null;
       const soft = isStepCommit(mob) || mob.roam?.nav === true || edge;
       const base = makeStepOk(mob, supported, floating, mob.nose.along, mob.yaw, 0, wallShrink(mob), soft, edge);
-      return blockedByMob ? (nx, nz) => base(nx, nz) && !blockedByMob(nx, nz) : base;
+      const inner = blockedByMob ? (nx, nz) => base(nx, nz) && !blockedByMob(nx, nz) : base;
+      // Ground gate, same law as the roam commit gate (one predicate,
+      // one owner list — arbiter commitOwnsLevel): the last-resort chase
+      // stays datum-flat unless a route commit owns its crossing. A
+      // datum refusal with zero progress clears the target below, so the
+      // refresh picks a ground-validated one instead of grinding here.
+      if (!supported || floating || soft || commitOwnsLevel(mob)) return inner;
+      chaseGroundHit = { refused: false };
+      return groundStepOk(mob, inner, () => { chaseGroundHit.refused = true; });
     };
     // Forced headings cruise open-loop (plan or detour alike); free
     // wander keeps the raw heading. Last-resort chase slides along walls
@@ -4416,8 +4442,9 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     } else {
       chaseGoal = slideDeflect(mob, dt, goal, supported, floating);
     }
-    driveToward(mob, dt, chaseGoal,
+    const chaseRes = driveToward(mob, dt, chaseGoal,
       chaseStep, chaseMove, { gated: false, turnOk: turnGiveGate });
+    if (chaseGroundHit?.refused && chaseRes.dist <= 1e-9) mob.target = null;
   }
   // Floating shore exit: a float-capable mob facing straight into a legal
   // low shore hops out instead of grinding the rim. The forward step must

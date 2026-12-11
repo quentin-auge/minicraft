@@ -86,6 +86,21 @@ export function canStepDraw(mob) {
   return mob.roam?.entry !== true && !passageCommit(mob) && mob.nav == null;
 }
 
+// Level ownership: the ONE list of commits allowed to cross a dry level
+// change. A commit on this list was validated as a route (segmentWalkable
+// route mode, the step scan, the planner) and its drive must never be
+// ground-gated mid-crossing — validation regime and execution regime
+// agree by construction. Everything else is an ordinary ground commit:
+// its targets validate ground-flat and its drive carries the datum gate
+// (step.js groundStepOk). `latched` is the roamStep plan/pin flag.
+export function commitOwnsLevel(mob, latched = false) {
+  const c = mob.roam;
+  return latched === true || c?.step === true || c?.entry === true ||
+    c?.escape === true || c?.detour === true || c?.smooth === true ||
+    c?.nav === true || c?.soak === true || c?.ghost === true || mob.nav != null ||
+    mob._detour === true || (mob._turnAway ?? 0) > 0 || mob.passage != null;
+}
+
 // Legitimate holds the progress ledger must not trip on: soak freeze,
 // the liquid-column regime, and a live 1-wide yield (R8 owns its wedge
 // until its yields fail). Everything else — step, smooth, entry — is

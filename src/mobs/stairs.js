@@ -27,6 +27,7 @@ import { getBlock } from "../core/store.js";
 import { mobCanFloat } from "./registry.js";
 import { dropAllowed } from "./livestock.js";
 import { canStepDraw } from "./arbiter.js";
+import { normYaw } from "./corridor.js";
 
 // The 8 directions a step may take: cardinals first, then diagonals, so
 // ties prefer the straight walk.
@@ -324,7 +325,7 @@ function installStepCommit(mob, found, heading) {
 // sticking up above the takeoff — unless the corner is a core the mob can
 // walk around (the crossing point), which the candidate then carries as
 // its `via`. Intermediate cells walk flat at L.
-export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false) {
+function scanRaw(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false) {
   const cx0 = Math.floor(mob.pos.x), cz0 = Math.floor(mob.pos.z);
   // Stance level from the commit datum, not the raw feet: a floating mob
   // scans from the middle of its float cell like a walker scans from its
@@ -338,7 +339,7 @@ export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = 
   const afloat = mobFloatDrive(mob);
   const climbs = (mob.stepUp ?? 0) >= 1 || afloat;
   const aheadBlocked = flightAxisBlocked(mob, cx0, cz0, yaw, L);
-  let best = null;
+  const list = [];
   for (const [dx, dz] of STEP_DIRS) {
     const dirYaw = Math.atan2(dx, dz);
     const turn = turnToDir(yaw, dx, dz);
@@ -385,64 +386,319 @@ export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = 
       if (!landingOk(mob, cx, cz, g, climbs, endOk, ex?.x ?? null, ex?.z ?? null, dl)) break;
       if (via && !cornerLegFree(mob, via, cx, cz, L)) break;
       const d = Math.hypot(cx + 0.5 - mob.pos.x, cz + 0.5 - mob.pos.z);
-      if (!best || d < best.d - 1e-9 ||
-        (Math.abs(d - best.d) <= 1e-9 && turn < best.turn - 1e-9)) {
-        best = { x: cx + 0.5, z: cz + 0.5, y: g, yaw: dirYaw, d, turn, via };
-      }
+      list.push({
+        x: cx + 0.5, z: cz + 0.5, y: g, yaw: dirYaw, d, turn, via,
+        sign: dl > 0 ? 1 : -1, cx, cz, fromX: cx0, fromZ: cz0,
+        lipX: cx0 + dx * (k - 1), lipZ: cz0 + dz * (k - 1),
+      });
       break;
     }
   }
-  return best;
+  return list;
 }
 
-// Opportunistic draw at a free-choice point: 50/50 off the mob's own step
-// stream (seeded once off the ambient rand, like the junction stream — step
-// rolls never shift the ambient draw sequence, so rigs with no stairs
-// around stay bit-identical). Only on solid ground (never mid-air, never
-// floating — the drive below only runs supported). Commits face the drop
-// (perpendicular for a straight drop, diagonal for a corner one) and walk
-// it in a straight line. Installing drops any held lane/line: a step
-// commit owns a lane-less mob (a rail would otherwise keep the servo
-// driving and starve the commit).
-//
-// A drop straight ahead is not a draw at all: the descent direction is
-// clear, so the mob walks it (no turn, no parasite rotation, no coin that
-// keeps the flight from ever being taken). `clearOnly` restricts the
-// offer to that case — the standing offer, made before the servo, where
-// an oblique drop would pull the mob off its line.
-//
-// A corner crossing (a diagonal around a core, the head of a spiral) is
-// such a head too: the mob walks it wide and drops onto the tread beyond.
-// The standing offer takes it as well — the flight is walked, not ridden
-// as a rail — but it keeps the coin out of it, so the offer never pulls
-// the mob off its line.
-export function maybeStepCommit(mob, rand = Math.random, clearOnly = false, turnMax = STEP_TURN_MAX) {
+// Same-level cells beyond the landing (takeoff excluded), capped at
+// 3, plus whether the landing platform has an issue: a ±1 exit to a
+// holding cell (takeoff excluded). Wet landings never continue
+// sideways (flat water is a swim, below).
+function onwardRun(mob, cx, cz, g, exX, exZ, fwdX = 1, fwdZ = 0) {
+  if (isLiquid(getBlock(cx, Math.floor(g), cz))) return { count: 0, exit: false };
+  const seen = new Set([`${cx},${cz}`]);
+  const stack = [[cx, cz]];
+  let count = 0, exit = false;
+  while (stack.length) {
+    const [x, z] = stack.pop();
+    for (const [dx, dz] of STEP_DIRS) {
+      const nx = x + dx, nz = z + dz, key = `${nx},${nz}`;
+      if (seen.has(key) || (nx === exX && nz === exZ)) continue;
+      const ng = surfaceAt(nx, nz, g);
+      if (ng == null || !landingHolds(mob, nx, ng, nz)) continue;
+      if (Math.abs(ng - g) <= 1e-3) {
+        seen.add(key);
+        stack.push([nx, nz]);
+        if (++count >= 3) return { count, exit };
+      } else if (Math.abs(Math.abs(ng - g) - 1) <= 1e-3 &&
+        (nx - cx) * fwdX + (nz - cz) * fwdZ >= 0) {
+        // An issue leads onward (never back toward the takeoff side):
+        // a step back onto the takeoff's own platform is the way back,
+        // not an onward exit.
+        exit = true;
+      }
+    }
+  }
+  return { count, exit };
+}
+
+// Classify one raw candidate (the single vocabulary for both signs).
+// An escalier is marches in the same direction: this step plus
+// another same-sign step within the scan run (<= STEP_SCAN cells from
+// the landing, turn <= 90°) — a basin (down, run, up) or a mound (up,
+// run, down) is NOT one, however wide its landing. Quality:
+// 'flight' (escalier: >= 2 marches same sign), 'basin'/'mound' (the
+// next level change in scan is opposite-sign, takeoff excluded),
+// 'ledge' (walks on briefly, no onward change), 'trap' (no onward).
+function classifyStep(mob, found) {
+  if (!found) return null;
+  const { count: onward } = onwardRun(mob, found.cx, found.cz, found.y, found.fromX, found.fromZ,
+    Math.round(Math.sin(found.yaw)), Math.round(Math.cos(found.yaw)));
+  const ghost = {
+    ...mob, pos: { x: found.x, y: found.y, z: found.z },
+    yaw: found.yaw, yawTarget: found.yaw,
+  };
+  const second = scanRaw(ghost, STEP_SCAN, STEP_TURN_MAX, found.yaw, true);
+  const marches = 1 + (second.some((s) => s.sign === found.sign) ? 1 : 0);
+  const reversal = second.some((s) => s.sign !== found.sign &&
+    !(s.cx === found.fromX && s.cz === found.fromZ));
+  const quality = marches >= 2 ? "flight"
+    : reversal ? (found.sign < 0 ? "basin" : "mound")
+    : onward >= 1 ? "ledge" : "trap";
+  return { ...found, onward, marches, quality };
+}
+
+// Every eligible candidate, classified (the exposure tracker reads
+// these; the best-only scan below serves the draws).
+export function scanStepAll(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false) {
+  return scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd).map((f) => classifyStep(mob, f));
+}
+
+// Nearest-first order (tie-break smallest turn) behind every scan: the
+// single ranking the best-candidate reads below share.
+function rankCandidates(list) {
+  return [...list].sort((a, b) =>
+    (a.d - b.d) || (a.turn - b.turn));
+}
+
+// The best eligible drop/jump from (cx0, cz0, level L): nearest first,
+// tie-break smallest turn from refYaw, classified (see classifyStep).
+export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false) {
+  const list = rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd));
+  if (!list.length) return null;
+  return classifyStep(mob, list[0]);
+}
+
+// The best classified FLIGHT (escalier) in the same ranking: candidates
+// classify nearest-first and the first flight wins, so a nearer ledge or
+// mound never masks a flight behind it (the witness door's question is
+// "is any flight on offer", never "is the nearest edge a flight").
+export function scanFlight(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false) {
+  for (const f of rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd))) {
+    const c = classifyStep(mob, f);
+    if (c.quality === "flight") return c;
+  }
+  return null;
+}
+
+// Directed level-change edge (lip cell -> landing cell @ level). The
+// lip is approach-independent: the same edge reads identically from
+// any takeoff cell along its flat run, which is what makes exposure
+// and per-episode draw records stable across approaches.
+export function ledgeKey(found) {
+  return `${found.lipX},${found.lipZ}>${found.cx},${found.cz}@${found.y}`;
+}
+
+// How long a refused oblique draw holds for the same edge (one draw per
+// approach episode, never per tick), and the stagnation bookkeeping:
+// failed encounters with one edge, cell revisits in the window.
+export const LEDGE_DRAW_COOL = 6;
+export const LEDGE_FAIL_TAKE = 3;
+export const LEDGE_CONTACT_COOL = 2;
+export const LEDGE_TTL = 60;
+export const VISIT_WINDOW = 20;
+export const VISIT_REPEAT = 3;
+// A flight counts as "in the trajectory" when its direction lies
+// within this cone of the chosen heading (clear is the tighter
+// STEP_CLEAR_TURN inside it).
+export const TRAJECTORY_TURN = Math.PI / 4;
+
+// Opportunistic draw at a free-choice point (the witness door): only a
+// classified *flight* (escalier) qualifies — ledges and traps are taken
+// only through the exposure door below or a route commit. A flight
+// straight ahead within dock range is clear: taken with no draw (the
+// general law — a mob headed straight at a continuation takes it
+// rather than turning away in front of it). An oblique flight draws
+// 50/50 off the mob's own step stream, ONCE per approach episode
+// (per directed edge, LEDGE_DRAW_COOL window): a refusal is cached so
+// repeated offers in the same approach never re-roll. `clearOnly`
+// restricts the offer to the clear case (frontal contact). Installing
+// drops any held lane/line: a step commit owns a lane-less mob.
+export function offerLevelChange(mob, rand = Math.random, ctx = {}) {
+  const heading = ctx.heading ?? mob.yaw;
+  const turnMax = ctx.turnMax ?? STEP_TURN_MAX;
+  const clearOnly = ctx.clearOnly === true;
   // Yellow yields to every other commit: violet entries, commit-bearing
   // 2-wide crossings and latched plans own the mob — a step only draws
   // with no other reason to walk somewhere (arbiter.js canStepDraw; a
   // systematic geometry note owns nothing and never blocks the draw).
-  // Callers already offer steps at free-choice points only; this is the
-  // backstop that makes the priority structural.
   if (!canStepDraw(mob)) return false;
   // Datum stance holds wet or dry: floating counts as supported, so a mob
   // at the surface draws the same yellow steps as a walker (drops, wet
   // rises, sunken descents) instead of staying step-blind afloat.
   const held = hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw) || mobFloatDrive(mob);
   if (!held) return false;
-  // Fresh draws never reverse the mob (turns past 90° belong to chains,
-  // which own onward flight, and to the unstick escape — never to an
-  // opportunistic draw): a flight that just ended never immediately walks
-  // back into itself.
-  const found = scanStep(mob, STEP_SCAN, turnMax, mob.yaw);
+  // Trajectory door: the scan is referenced on the chosen heading, and
+  // the flight must lie within the trajectory cone of it. A staircase
+  // merely visible to the side is remembered (exposure below), never
+  // taken opportunistically — ground travel wins by default. The
+  // facing is a second reference: a flight straight ahead of the body
+  // is taken even when the ground heading had to turn away around it
+  // (a raycast heading reads a multi-tread flight as blocked at the
+  // second tread, so the chosen heading alone would never see it).
+  let found = scanFlight(mob, STEP_SCAN, turnMax, heading);
+  if ((!found || found.turn > TRAJECTORY_TURN + 1e-9) &&
+    Math.abs(normYaw(mob.yaw - heading)) > 1e-9) {
+    const alt = scanFlight(mob, STEP_SCAN, turnMax, mob.yaw);
+    if (alt && alt.turn <= TRAJECTORY_TURN + 1e-9) found = alt;
+  }
   if (!found) return false;
+  if (found.turn > TRAJECTORY_TURN + 1e-9) return false;
+  // Afloat, a dry-bank jump is shore-exit business (lottery/entry
+  // dock), never a witness take: the water exit owns its hops.
+  if (mobFloatDrive(mob) && found.sign > 0 &&
+    !isLiquid(getBlock(found.cx, Math.floor(found.y), found.cz))) return false;
   const clear = found.turn <= STEP_CLEAR_TURN && found.d <= STEP_CLEAR_DIST;
   const head = found.via != null && found.d <= STEP_CLEAR_DIST;
   if (clearOnly && !clear && !head) return false;
-  if (!clear) {
+  if (!clear && !head) {
+    const draws = mob._ledgeDraws ??= new Map();
+    const key = ledgeKey(found);
+    const rec = draws.get(key);
+    if (rec != null && (mob._ledgeClock ?? 0) - rec.t < LEDGE_DRAW_COOL) return false;
     const srng = mob.stepRng ?? (mob.stepRng = spawnRng(rand));
-    if (srng() >= 0.5) return false;
+    if (srng() >= 0.5) {
+      draws.set(key, { t: mob._ledgeClock ?? 0 });
+      return false;
+    }
   }
   installStepCommit(mob, found, found.yaw);
+  return true;
+}
+
+// Stagnation tracker (the escape door): remembers validated edges
+// seen nearby and watches whether exploration actually stalls — cell
+// revisits inside VISIT_WINDOW while covering distance, or repeated
+// FAILED encounters with one edge (leaving its scan disc without
+// taking it, or a stuck episode at its lip). Mere transit alongside an
+// edge never counts: progress along the ground is not stagnation.
+// When stagnation is established, the best remembered present edge
+// (any quality but trap) is taken deterministically. Closed rails are
+// excluded (R10); violet/nav/commit passages never reach here
+// (canStepDraw). Scans run only on cell changes.
+export function tickLedgeExposure(mob, dt = 0, stuck = false, fairGame = true) {
+  // The clock always advances (episode windows and draw cooldowns read
+  // it, including ticks where no offer stands); the tracker itself only
+  // runs where a step draw could stand (fairGame, computed by the mover
+  // beside the standing offer — same guards, one gate).
+  mob._ledgeClock = (mob._ledgeClock ?? 0) + dt;
+  if (!fairGame || mob._onewide?.closed || !canStepDraw(mob) || isStepCommit(mob) || mob.hop || mob.liquid) {
+    return false;
+  }
+  const held = hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw) || mobFloatDrive(mob);
+  if (!held) return false;
+  const now = mob._ledgeClock;
+  const cellKey = `${Math.floor(mob.pos.x)},${Math.floor(mob.pos.z)}`;
+  const seen = mob._ledgeSeen ??= new Map();
+  const scanNow = mob._ledgeCell !== cellKey;
+  let cands = mob._ledgeCands;
+  if (scanNow) {
+    cands = scanStepAll(mob);
+    mob._ledgeCands = cands;
+    mob._ledgeCell = cellKey;
+    // Visit log: cell entries with timestamps, window-pruned.
+    const visits = mob._visits ??= [];
+    const prevCell = visits.length ? visits[visits.length - 1] : null;
+    if (prevCell) {
+      const [px, pz] = prevCell.cell.split(",").map(Number);
+      mob._visitDist = (mob._visitDist ?? 0) +
+        Math.hypot(Math.floor(mob.pos.x) - px, Math.floor(mob.pos.z) - pz);
+    }
+    visits.push({ cell: cellKey, t: now, dist: mob._visitDist ?? 0 });
+    while (visits.length && now - visits[0].t > VISIT_WINDOW) visits.shift();
+    while (visits.length > 256) visits.shift();
+    const counts = new Map();
+    for (const v of visits) counts.set(v.cell, (counts.get(v.cell) ?? 0) + 1);
+    const maxRepeat = counts.size ? Math.max(...counts.values()) : 0;
+    const windowDist = visits.length > 1
+      ? visits[visits.length - 1].dist - visits[0].dist : 0;
+    mob._stagnant = maxRepeat >= VISIT_REPEAT && windowDist >= 4;
+  }
+  const present = new Set((cands ?? []).map(ledgeKey));
+  // Failed encounters: an edge that leaves the scan disc untaken, or a
+  // stuck episode at its lip (front hemisphere, spaced by cooldown).
+  for (const [key, rec] of seen) {
+    if (rec.present && !present.has(key)) rec.fails++;
+    rec.present = present.has(key);
+    if (now - rec.lastT > LEDGE_TTL) seen.delete(key);
+  }
+  if (!cands?.length) return false;
+  let best = null, bestScore = -Infinity;
+  // Basin/mound exits are last-class: taken only when no flight or
+  // ledge candidate stands present (the sole way to unblock).
+  const hasPlainExit = cands.some((f) => f.quality === "flight" || f.quality === "ledge");
+  for (const f of cands) {
+    const key = ledgeKey(f);
+    let rec = seen.get(key);
+    if (!rec) {
+      rec = { fails: 0, lastIncT: -1e9, lastT: now, present: true };
+      seen.set(key, rec);
+    }
+    rec.present = true;
+    rec.lastT = now;
+    if (stuck && f.turn <= Math.PI / 2 && now - rec.lastIncT >= LEDGE_CONTACT_COOL) {
+      rec.fails++;
+      rec.lastIncT = now;
+    }
+    const triggered = (mob._stagnant && rec.fails >= 1) || rec.fails >= LEDGE_FAIL_TAKE;
+    if (!triggered || f.quality === "trap") continue;
+    if ((f.quality === "basin" || f.quality === "mound") && hasPlainExit) continue;
+    const score = (f.quality === "flight" ? 2 : 0) + f.onward * 0.5 + f.marches - f.d * 0.01;
+    if (score > bestScore) { bestScore = score; best = { f, rec }; }
+  }
+  while (seen.size > 16) seen.delete(seen.keys().next().value);
+  if (!best) return false;
+  // Revalidate on a fresh scan if this install comes from a cached
+  // candidate (world edits since the cell scan).
+  let cand = best.f;
+  if (!scanNow) {
+    cand = scanStepAll(mob).find((s) => ledgeKey(s) === ledgeKey(best.f));
+    if (!cand || cand.quality === "trap") return false;
+  }
+  installStepCommit(mob, cand, cand.yaw);
+  best.rec.fails = 0;
+  best.rec.present = false;
+  mob._visits = [];
+  mob._visitDist = 0;
+  mob._stagnant = false;
+  return true;
+}
+
+// Deterministic failed encounter, registered by an ordinary drive whose
+// datum gate refused the step (roamStep aborts the commit the same tick
+// — see step.js groundStepOk): the front-most non-trap edge in scan
+// range gains one failure, so repeated returns to the same lip escalate
+// to the exposure take in a counted number of encounters instead of
+// waiting out cooldowns. One call per abort (the commit drops with it).
+export function noteLedgeFailure(mob) {
+  const cands = scanStepAll(mob);
+  mob._ledgeCands = cands;
+  mob._ledgeCell = `${Math.floor(mob.pos.x)},${Math.floor(mob.pos.z)}`;
+  let best = null;
+  for (const f of cands) {
+    if (f.quality === "trap" || f.turn > Math.PI / 2 + 1e-9) continue;
+    if (!best || f.turn < best.turn - 1e-9) best = f;
+  }
+  if (!best) return false;
+  const now = mob._ledgeClock ?? 0;
+  const seen = mob._ledgeSeen ??= new Map();
+  const key = ledgeKey(best);
+  let rec = seen.get(key);
+  if (!rec) {
+    rec = { fails: 0, lastIncT: -1e9, lastT: now, present: true };
+    seen.set(key, rec);
+  }
+  rec.fails++;
+  rec.lastIncT = now;
+  rec.lastT = now;
+  rec.present = true;
   return true;
 }
 
@@ -463,6 +719,17 @@ export function chainStepCommit(mob) {
   const straight = scanStep(mob, STEP_SCAN, STEP_STRAIGHT, mob.yaw, true);
   const found = straight ?? scanStep(mob, STEP_SCAN, STEP_TURN_MAX, mob.yaw, true);
   if (!found) return false;
+  // Ground exit: a tread that already walks on at this level leaves
+  // the flight to ordinary ground travel — the chain keeps only the
+  // straight continuation (the flight's own axis) and turns where the
+  // flight itself turns with nothing straight to walk on.
+  if (!straight) {
+    const cx0 = Math.floor(mob.pos.x), cz0 = Math.floor(mob.pos.z);
+    const lvl = commitStanceCellY(mob);
+    const run = onwardRun(mob, cx0, cz0, lvl, found.cx, found.cz,
+      Math.round(Math.sin(found.yaw)), Math.round(Math.cos(found.yaw)));
+    if (run.count >= 2) return false;
+  }
   // Same profile straight ahead: keep walking the line we are on. A face
   // change here would read as a stutter step mid-flight. (Back-tracks are
   // already filtered by the step trail inside the scan.)

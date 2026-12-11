@@ -631,6 +631,53 @@ export function datumCellAt(mob, x, z) {
   return datumSupportAt(mob, x, z)?.cell ?? null;
 }
 
+// Datum-flat pose: every column under the whole footprint (`hw` box, the
+// same zero-overlap column skip as hasSupport) stands at the datum —
+// dry ground exactly at the datum (wet poses exempt wholesale, below).
+// This is the ONE level rule for ordinary (ground) travel: a mob
+// whose footprint is datum-flat never has legs over a drop or against a
+// riser, so it turns before the lip instead of straddling it. Level-
+// owning commits (arbiter.js commitOwnsLevel) never consult it.
+export function datumFlatAt(mob, x, z, lvl = null) {
+  const datum = lvl ?? commitStanceCellY(mob);
+  // Wet poses are exempt as a whole (the legacy lock's rule): a flush
+  // pool reads one float cell below the dry datum mid-to-mid, and the
+  // base gate's float validation owns every wet step — the datum gate
+  // only ever polices dry level changes.
+  if (liquidSurface(x, mob.pos.y - 1, z, mob.hw, mob.h) != null) return true;
+  const x0 = Math.floor(x - mob.hw), x1 = Math.floor(x + mob.hw);
+  const z0 = Math.floor(z - mob.hw), z1 = Math.floor(z + mob.hw);
+  for (let bx = x0; bx <= x1; bx++) {
+    if (bx + 1 <= x - mob.hw || bx >= x + mob.hw) continue;
+    for (let bz = z0; bz <= z1; bz++) {
+      if (bz + 1 <= z - mob.hw || bz >= z + mob.hw) continue;
+      const g = groundBelow(bx + 0.5, datum + 1 + 1e-3, bz + 0.5);
+      if (g == null || Math.abs(g - datum) > 1e-3) return false;
+    }
+  }
+  return true;
+}
+
+// Ground gate for ordinary drives (separating-aware, like peerStepOk):
+// wraps a step predicate so a pose is legal only while the footprint
+// stays datum-flat. When the CURRENT pose is already off-datum (a
+// straddle from a spawn, a separation push, or standing on a muret
+// top), the gate passes everything the base predicate allows — walking
+// out of the straddle, down or back, is always legal, so the mob either
+// finishes the descent or retreats fluidly instead of freezing with
+// its legs in the void. `onRefuse` fires when the base predicate would
+// have allowed a step the datum clause refuses (the caller aborts the
+// commit the same tick — a lip refusal is a decision, never a stall).
+export function groundStepOk(mob, stepOk, onRefuse = null) {
+  const lvl = commitStanceCellY(mob);
+  if (!datumFlatAt(mob, mob.pos.x, mob.pos.z, lvl)) return stepOk;
+  return (nx, nz) => {
+    if (!stepOk(nx, nz)) return false;
+    if (!datumFlatAt(mob, nx, nz, lvl)) { onRefuse?.(); return false; }
+    return true;
+  };
+}
+
 // Tolerance when comparing a liquid surface against ground level: feet and
 // surfaces are integer tops, this only absorbs float dust — never a drop.
 export const SWIM_LEVEL_EPS = 0.05;
@@ -1394,12 +1441,15 @@ export function descendOk(mob, nx, nz) {
 
 // Segment walkability: the whole heading+dist strides legal — body fits
 // at 0.5 m samples (overlapping coverage: 0.5 step < 0.64 body, no blind
-// spots at voxel scale) with chained legal steps (never up, down at most
-// maxDrop per sample, same dropAllowed as the stepper), dry feet at the
-// destination (water en route stays swimmable for float walkers). One
-// shared validation behind the farm picker and roam commits: picked
-// targets never aim through walls, over cliffs, or uphill, so fences,
-// house walls, and troughs bound targets emergently — no pen fork.
+// spots at voxel scale) with chained legal steps (up at most stepUp,
+// down at most maxDrop per sample, same dropAllowed as the stepper),
+// dry feet at the destination (water en route stays swimmable for float
+// walkers). The `ground` mode (ordinary picks) rejects every dry level
+// change instead: level changes are taken only through a qualified
+// step commit (stairs.js) or a route commit (nav/entry). One shared
+// validation behind the farm picker and roam commits: picked targets
+// never aim through walls, over cliffs, or uphill, so fences, house
+// walls, and troughs bound targets emergently — no pen fork.
 //
 // Float-capable movers additionally validate mixed dry/water segments:
 // water samples must hold a continuous reachable float level (drift level
@@ -1408,7 +1458,7 @@ export function descendOk(mob, nx, nz) {
 // surface level, and wet-to-air samples may be plain lateral air exits
 // (the same rule the stepper allows) whose landing carries the rest of
 // the segment at its own level.
-export function segmentWalkable(mob, x0, z0, x1, z1) {
+export function segmentWalkable(mob, x0, z0, x1, z1, ground = false) {
   const floatCapable = mobCanFloat(mob);
   const dist = Math.hypot(x1 - x0, z1 - z0);
   const steps = Math.max(1, Math.ceil(dist / 0.5));
@@ -1460,6 +1510,12 @@ export function segmentWalkable(mob, x0, z0, x1, z1) {
       // Water-to-dry exit: only a shore at most at the water surface level
       // is plannable; the executor performs the physical hop onto it.
       if (prevSurface == null || g > prevSurface + SHORE_EXIT_EPS) return false;
+    } else if (ground && Math.abs(g - prevG) > 1e-3) {
+      // Ground mode (ordinary picks): any dry level change reads as a
+      // wall — level changes are taken only through a qualified step
+      // commit (stairs.js) or a route commit (nav/entry), never by
+      // aiming a stride across a lip.
+      return false;
     } else if (g > prevG + (mob.stepUp ?? 0) + 1e-3 || prevG - g > mob.maxDrop + 1e-3) {
       return false;
     }
@@ -1477,7 +1533,7 @@ export function segmentWalkable(mob, x0, z0, x1, z1) {
 // path for the farm picker and roam commits. The range defaults to the
 // wander stride (4–10 m); lane-drop follow-throughs pass a shorter one so
 // a mob can commit a step or two out of a mouth instead of re-deciding.
-export function strideTarget(mob, heading = null, rand = Math.random, minD = WANDER_MIN, maxD = WANDER_MAX) {
+export function strideTarget(mob, heading = null, rand = Math.random, minD = WANDER_MIN, maxD = WANDER_MAX, ground = true) {
   const floatCapable = mobCanFloat(mob);
   for (let t = 0; t < 12; t++) {
     const h = heading ?? rand() * Math.PI * 2;
@@ -1486,6 +1542,7 @@ export function strideTarget(mob, heading = null, rand = Math.random, minD = WAN
     const sz = Math.floor(mob.pos.z + Math.cos(h) * dist) + 0.5;
     const gy = groundBelow(sx, mob.pos.y + 1, sz);
     let destOk = gy != null
+      && (!ground || Math.abs(gy - commitStanceCellY(mob)) <= 1e-3)
       && dropAllowed(mob.pos.y, gy, mob.maxDrop ?? 1, mob.stepUp ?? 0)
       && !isLiquid(getBlock(Math.floor(sx), gy, Math.floor(sz)))
       && centerHeadroom(sx, gy, sz, mob.h);
@@ -1503,7 +1560,7 @@ export function strideTarget(mob, heading = null, rand = Math.random, minD = WAN
       }
     }
     if (!destOk) continue;
-    if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, sx, sz)) continue;
+    if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, sx, sz, ground)) continue;
     return { x: sx, z: sz };
   }
   return null;

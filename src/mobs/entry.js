@@ -45,6 +45,7 @@ import { ENTRY_P, ENTRY_SCAN_T, ENTRY_TIMEOUT, ENTRY_COOL_T, ENTRY_STALL_T, CARD
 import { makeCellFree, makeCellSolid, makeCellSolidTall, dropLane, NO_EXPIRY, segmentWalkable, mobFloatDrive, commitStanceCellY, datumCellAt, levelFreeAt, levelBankAt, levelSolidAt, effStepUp, makeStepOk, aabbIntersectsSolid, SOFT_NOSE_GRACE } from "./step.js";
 import { roamSpan, ARRIVE_D, SPAN_MAX, exitMouth, ALIGN_T } from "./roam.js";
 import { navOnPath } from "./nav.js";
+import { isStepCommit } from "./stairs.js";
 
 // Deciding mob per passage (mouth cell, or cell pair for 2-wide),
 // dimension-scoped: block keys collide across dimensions. Claims and
@@ -120,6 +121,16 @@ export const VIOLET_DOCK_YAW = 0.3;
 // straight push (plus the stall slide) threads cleanly; past it the mob
 // realigns instead of mounting the muret.
 export const VIOLET_ALIGN_T = 0.5;
+
+// Datum gate behind the capture and the systematic note: every given
+// world point stands at the mob's commit datum (a stepped trough or
+// bank door is a level change — entry/flight business — never a flat
+// 2-wide crossing). One read for both callers.
+function cellsAtDatum(mob, points) {
+  const datum = commitStanceCellY(mob);
+  return points.every((p) => datumCellAt(mob, p.x, p.z) === datum);
+}
+
 function captureTwoWide(mob) {
   if (mob.lane || mob.passage) return false;
   const axis = snapCardinal(mob.yaw);
@@ -146,6 +157,10 @@ function captureTwoWide(mob) {
     if (dist > CAPTURE_R + 1e-9) continue;
     if (dist > 1e-9 && (dx * fx + dz * fz) / dist < CAPTURE_COS) continue;
     if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, mx, mz)) continue;
+    // Datum gate (cellsAtDatum): a capture is a flat crossing backstop —
+    // a stepped mouth (trough descent, bank door) is entry/flight
+    // business, never opened as a passage here.
+    if (!cellsAtDatum(mob, [{ x: mx, z: mz }])) continue;
     // Same-mouth cooldown: the threaded mouth re-blocks while its timer
     // runs; any other mouth captures through.
     if ((mob.entryCoolT ?? 0) > 0 && key === mob.entryCoolKey) continue;
@@ -591,6 +606,10 @@ export function noteCrossing(mob) {
   for (const axis of axes) {
     const pair = mouthPairCells(cx, cz, axis, cellFree, cellSolid);
     if (!pair) continue;
+    // Datum gate (cellsAtDatum): a stepped trough/descent reads as
+    // 2-wide geometry cell-wise but is a level change, not a crossing —
+    // no note.
+    if (!cellsAtDatum(mob, pair.map((c) => ({ x: c.x + 0.5, z: c.z + 0.5 })))) continue;
     const key = mouthCellKey(dim, 2, pair[0].x, pair[0].z, pair[1].x, pair[1].z);
     // Same-mouth cooldown: the threaded mouth re-blocks while its timer
     // runs (lets the vetoed mob walk out without re-threading orange);
@@ -622,6 +641,11 @@ export function passageTick(mob, dt, supported, floating, rand = Math.random, pi
   if (mob.passage == null && mob.roam?.entry !== true) noteCrossing(mob);
   const p = mob.passage;
   if (p == null || p.kind !== 2 || mob.roam?.entry === true) return;
+  // A step commit owns a stepped descent/ascent through the geometry:
+  // the crossing machinery never overwrites it (no exit draw, no
+  // crossing install while the flight drives — the lifecycle resumes
+  // and closes normally once the commit drops).
+  if (isStepCommit(mob)) return;
   p.t = (p.t ?? 0) + dt;
   if (p.t > ENTRY_TIMEOUT) {
     closePassage(mob, p);

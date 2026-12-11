@@ -20,14 +20,15 @@ import {
 import {
   makeStepOk, makeCellFree, makeCellSolid, turnTo, moveClamped, moveVector, driveToward, strideTarget,
   dropLane, TURN_RATE, VIRTUAL_W, NO_EXPIRY, SPIN, descendOk, slideDeflect,
-  segmentWalkable, aabbIntersectsSolid, mobFloatDrive, commitStanceCellY, outerCornerPass,
+  segmentWalkable, aabbIntersectsSolid, mobFloatDrive, commitStanceCellY, datumFlatAt, groundStepOk, outerCornerPass,
   SOFT_NOSE_GRACE,
 } from "./step.js";
+import { commitOwnsLevel } from "./arbiter.js";
 import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
 import { onewidePeers } from "./onewide.js";
 import { WALL_ALLOW } from "./collide.js";
-import { maybeStepCommit, chainStepCommit, updateStepVia, isStepCommit, STEP_STALL_T, VIA_LEAVE_DROP } from "./stairs.js";
+import { offerLevelChange, chainStepCommit, updateStepVia, isStepCommit, noteLedgeFailure, STEP_STALL_T, VIA_LEAVE_DROP } from "./stairs.js";
 
 // Whether the followed face is liquid: touch rides latched on a water
 // edge break at the first corner instead of rounding it, so the corner
@@ -542,10 +543,11 @@ function exitRoamCommit(mob, h, supported, floating, rand) {
 // exits): the mover and roamStep honor the marker (no stuck re-pick, no
 // contact latch, no plan override) until the span watchdog releases it.
 function installExitRoam(mob, heading, target, rand) {
-  // A visible drop/jump preempts the exit roam (mouth exits free the mob).
+  // A visible flight in the exit heading preempts the exit roam (mouth
+  // exits free the mob, and a staircase in the exit line is taken).
   // Returns true when a step commit took over (no exit installed, and no
   // smooth stamp on top of it).
-  if (maybeStepCommit(mob, rand)) return true;
+  if (offerLevelChange(mob, rand, { heading })) return true;
   mob.target = target;
   mob.wanderT = NO_EXPIRY;
   mob.roam = {
@@ -1032,6 +1034,9 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     !aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, Math.max(0.05, mob.hw - WALL_ALLOW), mob.h);
   const shrink = (mob._passT ?? 0) > 0 || (mob._passSettle ?? 0) > 0 ||
     onewidePeers(mob).length || (mob._lineOff ?? 0) !== 0 || inGrazeBand ? WALL_ALLOW : 0;
+  // Datum refusal flag for this tick's drive (set by groundStepOk when
+  // the base gate would allow a step the datum clause refuses).
+  const groundHit = { refused: false };
   const makeCommit = () => {
     // The step commit drives with the soft nose: a staircase is walked
     // around a newel post, and a snout that grazes it must not stall the
@@ -1046,7 +1051,15 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     const edge = c.via != null && mob.pos.y >= c.viaY - VIA_LEAVE_DROP;
     const base = makeStepOk(mob, supported, floating, mob.nose.along, mob.yaw, 0, shrink,
       isStepCommit(mob) || latched === true, edge, c.entry === true ? SOFT_NOSE_GRACE : null);
-    return blocked ? (nx, nz) => base(nx, nz) && !blocked(nx, nz) : base;
+    const inner = blocked ? (nx, nz) => base(nx, nz) && !blocked(nx, nz) : base;
+    // Ground gate (ordinary commits only — arbiter commitOwnsLevel owns
+    // the list): the footprint stays datum-flat, so the mob turns before
+    // a lip instead of straddling it. A refusal aborts the commit the
+    // same tick below (decide re-aims on ground-validated targets), and
+    // a mob already off-datum walks out freely (separating gate).
+    if (floating || commitOwnsLevel(mob, latched)) return inner;
+    groundHit.refused = false;
+    return groundStepOk(mob, inner, () => { groundHit.refused = true; });
   };
   // Detour arrival: reached the approach cell — drop the waypoint and push
   // frontal (re-armed, so a stall re-approaches from the new spot if still
@@ -1172,6 +1185,20 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     ({ err, dist } = driveToward(mob, dt, yawGoal, cornerCut ? makeCutStep : makeCommit, move,
       { turnOk: turnGate, rate: maneuver ? TURN_RATE * 5 : undefined, curve }));
   }
+  // Datum refusal release: an ordinary commit faced the lip and every
+  // stride was refused by the datum gate (not by a peer or a wall) — the
+  // descent is refused, so the commit ends NOW and decide re-aims on a
+  // ground-validated heading next tick. No stall timer ever owns a lip:
+  // the mob turns before the edge (footprint gate) or, when already
+  // straddling, walks out (separating gate). The refusal is registered
+  // as a failed ledge encounter (stairs.js) so repeated returns escalate.
+  if (!commitOwnsLevel(mob, latched) && groundHit.refused &&
+      dist <= 1e-9 && err < SPIN) {
+    noteLedgeFailure(mob);
+    mob.roam = null;
+    mob.stuckT = 0;
+    return true;
+  }
   // Step stall release: faced but going nowhere means the drop is blocked
   // (a peer parked on the tread) — drop the commit so decide re-aims
   // (a fresh 50/50 may re-commit once the tread clears). Turning in place
@@ -1275,8 +1302,10 @@ export function wallQuitHeading(mob, supported, floating) {
 // A visible drop/jump may preempt the open commit (the wall exit is a
 // free-to-choose moment).
 export function wallQuitCommit(mob, heading, rand = Math.random, pickTarget) {
-  if (maybeStepCommit(mob, rand)) return true;
   const target = strideTarget(mob, heading, rand) ?? (pickTarget ? pickTarget(mob, rand) : null);
+  // Ground first: the flight is taken only in the quit heading (or
+  // when no ground target stands).
+  if (offerLevelChange(mob, rand, { heading })) return true;
   if (!target) return false;
   mob.lane = null; mob.followLine = null; mob.turnHold = 0;
   mob.followCool = FOLLOW_COOL; mob.stuckT = 0; mob.servoStall = 0;
@@ -1287,10 +1316,10 @@ export function wallQuitCommit(mob, heading, rand = Math.random, pickTarget) {
 function decide(mob, dt, supported, floating, rand = Math.random, pickTarget, blocked = null) {
   const prev = mob.roam;
   mob.roam = null;
-  // Free to choose: a visible drop/jump within 3 cells may preempt the
-  // open commit (50/50 — the mob can also walk on by). Entry commits are
-  // excluded (the entry machinery owns mouths, never the step).
-  if (!prev?.entry && maybeStepCommit(mob, rand)) return;
+  // Ground first: the open heading is chosen below; a staircase is
+  // taken only when it lies in that heading (or when no ground
+  // heading stands). Entry commits are excluded (the entry machinery
+  // owns mouths, never the step).
   const yaw = snapCardinal(mob.yaw);
   // Peer-aware winds (optional): veto headings whose ray runs into another
   // body, so the commit routes around the scrum instead of aiming through
@@ -1326,7 +1355,19 @@ function decide(mob, dt, supported, floating, rand = Math.random, pickTarget, bl
   const cands = [mob.yaw, ...shuffled(
     WINDS8.filter((dd) => yawDiff(dd, mob.yaw) > 1e-6), rand)];
   const heading = openHeading(mob, supported, floating, cands, rand, dirGate);
-  if (heading == null) return;
+  if (heading == null) {
+    // No ground heading stands: a flight in the facing cone is the
+    // only walkable offer left.
+    if (!prev?.entry) offerLevelChange(mob, rand, { heading: mob.yaw });
+    return;
+  }
+  // Staircase in the chosen heading: clear flights are taken without
+  // a draw, oblique ones draw once per approach episode. Past the
+  // run budget the commit turns for real instead (below), so no
+  // offer stands against the turn.
+  const runOut = prev?.heading != null && yawDiff(heading, prev.heading) < RUN_ALIGN &&
+    (prev.runT ?? 0) + (prev.t ?? 0) >= RUN_MAX;
+  if (!runOut && !prev?.entry && offerLevelChange(mob, rand, { heading })) return;
   if (prev?.heading != null && yawDiff(heading, prev.heading) < RUN_ALIGN &&
       (prev.runT ?? 0) + (prev.t ?? 0) >= RUN_MAX) {
     const turned = openHeading(mob, supported, floating, shuffled(
@@ -1361,7 +1402,11 @@ function shortStride(mob, supported, floating, first, blocked = null) {
   let best = null, bestD = SHORT_MIN;
   for (const h of [first, mob.yaw, ...WINDS8]) {
     if (h == null) continue;
-    const ok = makeStepOk(mob, supported, floating, mob.nose.along, h);
+    // Ground-validated run: the base step gate plus datum-flat footprint
+    // (the same rule the commit drive enforces), so a short stride never
+    // aims across a lip the drive would refuse at the edge.
+    const base = makeStepOk(mob, supported, floating, mob.nose.along, h);
+    const ok = floating ? base : (x, z) => base(x, z) && datumFlatAt(mob, x, z);
     const sx = Math.sin(h), sz = Math.cos(h);
     let d = rayDist(mob.pos.x, mob.pos.z, sx, sz, (x, z) => !ok(x, z), SHORT_MAX + 0.1, 0.1) - 0.1;
     if (blocked && d > 0) {
