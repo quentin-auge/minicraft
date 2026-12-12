@@ -249,14 +249,38 @@ export function endBulkWrite() {
   if (revHold === 0 && revDirty) { revDirty = false; worldRevision++; }
 }
 
+// Dirty-cell tracking for the dynamic nav layer (mobs/nav.js): while at
+// least one nav is latched, every successful write records its packed key
+// in a coalescing set (a chain stroke or a blast tick lands as one batch),
+// drained once per tick by the consumer. Off by default so worldgen and
+// plain edits pay nothing; dimension switches and resets drop the batch
+// (keys carry no dimension).
+let dirtyTracking = false;
+const dirtyCells = new Set();
+export function setDirtyTracking(on) {
+  dirtyTracking = !!on;
+  if (!dirtyTracking) dirtyCells.clear();
+}
+export function takeDirtyKeys() {
+  if (!dirtyCells.size) return [];
+  const out = [...dirtyCells];
+  dirtyCells.clear();
+  return out;
+}
+function noteDirty(x, y, z) {
+  if (dirtyTracking) dirtyCells.add(key(x, y, z));
+}
+
 export function setDimension(name) {
   worldRevision++;
+  dirtyCells.clear();
   dim = name;
   world = worlds[name];
 }
 
 export function resetWorld(name) {
   worldRevision++;
+  dirtyCells.clear();
   worlds[name].clear();
   colTops[name].clear();
   colOcc[name].clear();
@@ -333,6 +357,7 @@ export function setBlock(x, y, z, id) {
   const occ = colOcc[dim];
   const transp = colTransp[dim];
   if (id !== AIR) {
+    noteDirty(x, y, z);
     world.set(k, id);
     let set = occ.get(ci);
     if (!set) { set = new Set(); occ.set(ci, set); }
@@ -356,6 +381,7 @@ export function setBlock(x, y, z, id) {
     return true;
   }
   if (!world.has(k)) return false;
+  noteDirty(x, y, z);
   world.delete(k);
   const set = occ.get(ci);
   if (set) {
@@ -405,6 +431,7 @@ export function fillColumn(x, z, y0, y1, id) {
   let tset = transp.get(ci);
   if (tc && !tset) { tset = new Set(); transp.set(ci, tset); }
   for (let y = y0; y <= y1; y++) {
+    noteDirty(x, y, z);
     world.set(base + (y + KEY_OFF) * KEY_YSTRIDE, id);
     set.add(y);
     if (tc) tset.add(y);

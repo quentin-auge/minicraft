@@ -10,6 +10,7 @@ import { mobXZLimit, mobLevelHalf } from "../world/level.js";
 import { MOON_MIN_Y, moonDimHas } from "../world/moon.js";
 import { anyBodyAlive } from "../world/planets.js";
 import { dropLane, aabbIntersectsSolid, groundBelow, hasSupport, liquidSurface } from "./step.js";
+import { clearNav } from "./nav.js";
 import { roamSpan } from "./roam.js";
 
 const noBodyAlive = () => !anyBodyAlive();
@@ -25,7 +26,7 @@ export const BLAST_FLIGHT_TIMEOUT = 6;
 export const BLAST_SUBSTEP = 0.5;
 export function launchMobBlast(mob, vx, vy, vz) {
   dropLane(mob);
-  mob.nav = null;
+  clearNav(mob);
   mob.roam = null;
   mob.followLine = null;
   mob.passage = null;

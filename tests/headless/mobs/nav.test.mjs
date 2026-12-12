@@ -11,6 +11,7 @@ import {
   beginSearch, stepSearch, searchStatus,
 } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
+import { generateOverworld } from "../../../src/world/overworld.js";
 import { diagonalSweepFree } from "../../../src/mobs/step.js";
 import { scanStep as scanStepParity } from "../../../src/mobs/stairs.js";
 
@@ -344,7 +345,26 @@ floor(-6, -6, 10, 10);
   assert.ok(p2, "stair: a mob at a tread lip still plans");
   assert.equal(p2.cells[0].y, 4, "stair: the plan starts from the tread that supports the mob");
 }
-console.log("nav.test.mjs: PASS stair-plan");
+// --- long range: no fixed fine radius cap --------------------------------
+// Seed 9 across the map: mob (-81,34,91) -> block (66,34,-95) is ~237 m —
+// past the old shipped 192 m search disc, which refused it ("No Path")
+// while a route exists. The radius now follows the target distance; the
+// node budget stays the only hard bound.
+{
+  resetWorld("over");
+  setDimension("over");
+  generateOverworld(9);
+  const mob = makeMob(-80.5, 34, 91.5);
+  const target = createTarget("block", { x: 66, y: 34, z: -95 });
+  const p = plan(mob, target);
+  assert.ok(p, "longrange: a path exists past 192 m");
+  assert.deepEqual(p.cells[0], { x: -81, y: 34, z: 91, wet: false, surface: null },
+    "longrange: starts at the mob's cell");
+  assert.ok(p.cells.length > 192, `longrange: the route is longer than the old cap (${p.cells.length} cells)`);
+  assert.deepEqual(p.goal, { x: 65, y: 34, z: -95 }, "longrange: the side goal beside the block");
+  assert.equal(p.tier, 1, "longrange: reached on the side tier");
+}
+console.log("nav.test.mjs: PASS stair-plan + long-range");
 
 // --- step up/down parity: the plan climbs what the step scan draws ---
 // Climbers (stepUp 1): straight hills with 1/2/3-long treads plan up and

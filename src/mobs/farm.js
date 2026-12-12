@@ -16,6 +16,7 @@ import {
   tickFarmMob, separateFarmMobs, mobBlockedAt,
 } from "./mover.js";
 import { planGroup } from "./forecast.js";
+import { flushDynamicNavs } from "./nav.js";
 import { buildMobGrid } from "./grid.js";
 import { aabbIntersectsSolid, strideTarget } from "./step.js";
 import { getBlockIn } from "../core/store.js";
@@ -331,6 +332,9 @@ export function tickFarmMobs(dt, dimName) {
   // backstop. One spatial hash per tick (cell 3 m) feeds every O(N^2) peer
   // scan — same neighbor sets as a full scan, only faster (see grid.js).
   const grid = buildMobGrid(sepBuf, 3);
+  // Dynamic nav wakes land before any mob ticks — including mobs whose
+  // navTick the mover gates this tick (liquid regime, shore hop).
+  flushDynamicNavs();
   planGroup(sepBuf, dt, grid);
   for (const mob of flyers) {
     tickFarmMob(mob, dt, pickTarget, mob.rand ?? Math.random);

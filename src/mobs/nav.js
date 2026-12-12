@@ -21,7 +21,10 @@
 //
 // Three-free: plain cell math over the voxel store, no THREE. Headless
 // rigs drive it on live voxels.
-import { getBlock } from "../core/store.js";
+import {
+  getBlock, dim as currentDim, key as storeKey, keyXYZ,
+  setDirtyTracking, takeDirtyKeys,
+} from "../core/store.js";
 import { isLiquid } from "../core/blocks.js";
 import { mobXZLimit } from "../world/level.js";
 import {
@@ -35,7 +38,7 @@ import { dirVec, normYaw } from "./corridor.js";
 import { cornerCrossing, stairDiagonal, VIA_LEAVE_DROP } from "./stairs.js";
 import { ARRIVE_D } from "./roam.js";
 import { mobType, mobCanFloat } from "./registry.js";
-import { contactGoalTiers, targetCells, targetKind } from "./targets.js";
+import { contactGoalTiers, targetCells, targetKind, registerTargetKind, createTarget } from "./targets.js";
 
 // Traversal strategy registry (stable keys).
 const TRAVERSAL_STRATEGIES = [];
@@ -232,10 +235,12 @@ registerTraversalStrategy({
 });
 
 // Planner budget: the search gives up rather than crawling a huge world.
-// Node count bounds the work per plan; the radius keeps the search local
-// to the target.
+// The node count bounds the work per plan and is the only hard bound by
+// default: the search radius follows the target distance (plus margin),
+// never a fixed cap — a goal farther than any shipped radius (seed 9:
+// 237 m across the map) must still plan. Callers may still pass an
+// explicit maxRadius to bound a search tighter.
 export const NAV_MAX_NODES = 20000;
-export const NAV_MAX_RADIUS = 192;
 export const NAV_RADIUS_MARGIN = 24;
 
 // Executor tuning.
@@ -263,6 +268,21 @@ export const NAV_PROGRESS = 0.05;
 // this much (a route shifted by a push keeps its shape; a detour around
 // a new wall is longer).
 export const NAV_SAME_ROUTE = 1.0;
+// Dynamic replan slice: the per-tick wall-clock budget one mob's suspended
+// search may spend while it keeps walking its current route (the search
+// below resumes next tick, never restarts).
+export const NAV_DYNAMIC_SLICE_MS = 2;
+// A blockage this close along the route (metres) is imminent: the search
+// gets the bigger slice below and the mob holds instead of pressing into
+// the wall while it runs.
+export const NAV_HOLD_DIST = 3;
+export const NAV_DYNAMIC_SLICE_IMMINENT_MS = 8;
+// Local reconnect search (see serviceDynamicNav): candidates are the
+// still-standing route cells within this many cells past the break, and
+// the search never expands more than this many nodes before the full
+// replan takes over.
+export const NAV_LOCAL_WINDOW = 32;
+export const NAV_LOCAL_NODES = 4000;
 // The replan is uncapped: a blocked mob replans until it arrives. A route
 // that exists is never abandoned — only a world without any path left
 // ends the plan (there is nothing left to arrive at).
@@ -508,7 +528,8 @@ function primeTierSearch(search) {
     const capabilities = resolveCapabilities(search.mob, search.opts);
     const strategy = pickStrategy(capabilities);
     const start = strategy
-      ? (strategy.startCell ? strategy.startCell(search.mob) : startCell(search.mob))
+      ? (search.opts.startCellOverride
+        ?? (strategy.startCell ? strategy.startCell(search.mob) : startCell(search.mob)))
       : null;
     if (!strategy || !start) { search.tier++; continue; }
     const goalCells = capGoals(search.tiers[search.tier], start);
@@ -526,13 +547,12 @@ function primeTierSearch(search) {
       return true;
     }
     const ctx = makeCtx(search.mob, search.mob.maxDrop ?? 1, search.opts.obstacles ?? null);
-    // Search radius: the target plus a margin, bounded. Callers that must
-    // reach past the shipped radius (soak dispatch: no distance limit) pass
-    // maxRadius (Infinity keeps the node cap as the only bound); maxNodes
-    // caps the work per plan either way.
+    // Search radius: the target distance plus a margin, uncapped by
+    // default (the node budget below is the time bound); an explicit
+    // maxRadius still clamps it for callers that want a tighter search.
     let far = 0;
     for (const g of goalCells) far = Math.max(far, heuristic(start, g));
-    const cap = search.opts.maxRadius ?? NAV_MAX_RADIUS;
+    const cap = search.opts.maxRadius ?? Infinity;
     const budget = search.opts.maxNodes ?? NAV_MAX_NODES;
     const maxR = Math.min(cap, Math.max(NAV_RADIUS_MARGIN, far + NAV_RADIUS_MARGIN));
     const open = new MinHeap();
@@ -653,6 +673,383 @@ function capGoals(goalCells, start) {
   return sorted.slice(0, NAV_MAX_GOALS);
 }
 
+// --- dynamic replanning ---------------------------------------------------
+// The best route NOW, not the route at assign time: voxel writes recorded
+// by the store (store.js dirty tracking, on only while a nav is latched)
+// are flushed once per tick into per-nav wake flags, and navTick services
+// them with the resumable search — the current route stays walked until a
+// validated replacement lands (a hold only when a blockage is imminent
+// and unresolved), a proven-dead target gives up,
+// and an inconclusive (capped) search keeps the old route for the stall
+// safety net below. Two wake reasons: "blocked" (a write lands in the
+// footprint of a remaining path cell — support, body, headroom, or a
+// diagonal's orthogonal corner) and "better" (a write could shortcut:
+// the admissible bound mob→cell→goal beats the remaining route by more
+// than NAV_SAME_ROUTE, so opening a wall replans at once while random
+// edits near the route stay free). Soak heads ride the same motion: a
+// proven give-up drops the nav and soak.js requeues the block to pending
+// (its own retry), so this layer never touches soak state. A route
+// spliced by the local reconnect is valid but not necessarily optimal:
+// it queues a background "optimize" wake — one full replan at a time
+// across all mobs, sliced like any search while the mob walks the
+// spliced route, adopted only when it beats the remaining route by
+// more than NAV_SAME_ROUTE (and never a give-up: a route is in hand).
+const dynMobs = new Set();
+
+// Background optimization single-flight: after a local splice lands, ONE
+// full replan may run at a time across all mobs (the rest keep their
+// "optimize" wake queued on their nav). The spliced route is already
+// valid, so the full search is pure refinement — sliced at the normal
+// rate while the mob walks, adopted only past the shortcut margin.
+let dynOptNav = null;
+let dynOptOwnerMob = null;
+function releaseDynOpt() { dynOptNav = null; dynOptOwnerMob = null; }
+
+function dynRegister(mob) {
+  if (!mob) return;
+  const was = dynMobs.size;
+  dynMobs.add(mob);
+  if (!was && dynMobs.size) setDirtyTracking(true);
+}
+
+function dynUnregister(mob) {
+  if (dynMobs.delete(mob) && !dynMobs.size) setDirtyTracking(false);
+}
+
+// Internal target kind for a local reconnect search: the candidate
+// cells ARE the goals (no on-top/beside tiers — the route cell itself is
+// where the spliced plan rejoins the old line).
+registerTargetKind({
+  key: "nav-reconnect",
+  cells: (t) => (t.cells ?? []).map((c) => ({ x: c.x, y: c.y, z: c.z })),
+  goalTiers: (t) => [(t.cells ?? []).map((c) => ({ x: c.x, y: c.y, z: c.z }))],
+});
+
+// The wake indexes for one latched plan: its cells as packed store keys
+// (consumed cells stay as harmless false positives — revalidation below
+// is exact) and the goal nearest the plan start, for the shortcut bound.
+// Wet cells ride a fractional feet level (surface − h/3), so they index
+// at floor AND ceil y — integer dirty keys could never match the exact
+// float. Goal cells index too: a write on an unchosen tier can block or
+// open the arrival without touching the latched route cells.
+function dynIndexNav(nav) {
+  const keys = new Set();
+  const add = (c) => {
+    const y0 = Math.floor(c.y);
+    keys.add(storeKey(c.x, y0, c.z));
+    const y1 = Math.ceil(c.y);
+    if (y1 !== y0) keys.add(storeKey(c.x, y1, c.z));
+  };
+  for (const c of nav.path) add(c);
+  for (const g of nav.goalCells ?? []) add(g);
+  nav._dynCells = keys;
+  let best = null, bd = Infinity;
+  const s = nav.path[0] ?? { x: 0, y: 0, z: 0 };
+  for (const g of nav.goalCells ?? []) {
+    const d = heuristic(s, g);
+    if (d < bd) { bd = d; best = g; }
+  }
+  nav._dynGoal = best;
+}
+
+// Drain one tick's writes into wake flags on every latched nav. Runs at
+// the farm tick head (farm.js) and again inside navTick (headless rigs
+// and mobs ticked outside the farm loop): the first caller drains the
+// batch and distributes to all registered navs, later callers find it
+// empty. Exported for the farm pre-pass, so wakes land even for mobs
+// whose navTick is gated that tick (liquid regime, shore hop).
+export function flushDynamicNavs() {
+  const keys = takeDirtyKeys();
+  if (!keys.length) return;
+  const cells = keys.map((k) => { const [x, y, z] = keyXYZ(k); return { x, y, z }; });
+  for (const mob of [...dynMobs]) {
+    const nav = mob.nav;
+    if (!nav || mob.alive === false) {
+      dynMobs.delete(mob);
+      if (dynOptOwnerMob === mob) releaseDynOpt();
+      continue;
+    }
+    if ((mob.dim ?? currentDim) !== currentDim) continue;
+    if (!nav._dynCells) dynIndexNav(nav);
+    const rem = remainingLength(nav);
+    const start = nav.path[Math.min(nav.index ?? 0, nav.path.length - 1)]
+      ?? { x: Math.floor(mob.pos.x), z: Math.floor(mob.pos.z) };
+    const goal = nav._dynGoal;
+    let want = null;
+    for (const d of cells) {
+      // Blocked: a remaining path cell depends on this write. Inverse of
+      // the footprint rule — path cell p reads voxels at p.y−1 (support)
+      // through p.y+2 (headroom), x/z within one (diagonal corners), and
+      // the ground scan under p reaches 8 deep, so a write up to 8 below
+      // p (or 2 above) can change p's walkability: p.y ∈ [d.y−2, d.y+8].
+      let hit = false;
+      for (let px = d.x - 1; px <= d.x + 1 && !hit; px++) {
+        for (let pz = d.z - 1; pz <= d.z + 1 && !hit; pz++) {
+          for (let py = d.y - 2; py <= d.y + 8; py++) {
+            if (nav._dynCells.has(storeKey(px, py, pz))) { hit = true; break; }
+          }
+        }
+      }
+      if (hit) { want = "blocked"; break; }
+      // Better: only a write that could beat the remaining route wakes a
+      // replan (the bound is admissible: Euclidean ≤ any walk).
+      if (goal && rem > NAV_SAME_ROUTE) {
+        const yLo = Math.min(start.y ?? 0, goal.y ?? 0) - 3;
+        const yHi = Math.max(start.y ?? 0, goal.y ?? 0) + 3;
+        if (d.y >= yLo && d.y <= yHi
+          && heuristic(start, d) + heuristic(d, goal) < rem - NAV_SAME_ROUTE) {
+          want = want ?? "better";
+        }
+      }
+    }
+    if (want) nav._dynWant = (want === "blocked" || nav._dynWant === "blocked") ? "blocked" : want;
+  }
+  if (!dynMobs.size) setDirtyTracking(false);
+}
+
+// Exact revalidation of a route (or a candidate plan, index 0) against
+// the live voxels, replaying the strategy's own neighbour rule — a
+// found plan whose cells were written over mid-search reads stale here.
+// Returns the index of the first invalid cell (the destination of the
+// first broken transition, or `from` itself when that cell no longer
+// walks), or -1 when the tail from `from` stands.
+function firstInvalidCell(mob, cells, from, capabilities) {
+  if (!cells?.length) return Math.max(0, from ?? 0);
+  const strategy = pickStrategy(capabilities ?? resolveCapabilities(mob, {}));
+  if (!strategy) return Math.max(0, from ?? 0);
+  const ctx = makeCtx(mob, mob.maxDrop ?? 1, null);
+  const start = Math.max(0, from ?? 0);
+  const first = cells[start];
+  if (first && !first.wet && !ctx.walkable(first.x, first.y, first.z)) return start;
+  for (let i = start; i + 1 < cells.length; i++) {
+    const a = cells[i], b = cells[i + 1];
+    let ok = false;
+    for (const nb of strategy.neighbors(ctx, a)) {
+      if (nb.x !== b.x || nb.y !== b.y || nb.z !== b.z) continue;
+      if (b.wet && (!nb.wet || Math.abs((nb.surface ?? 0) - (b.surface ?? 0)) > 1e-3)) continue;
+      ok = true;
+      break;
+    }
+    if (!ok) return i + 1;
+  }
+  return -1;
+}
+
+function pathStillValid(mob, nav) {
+  if (!nav.path?.length) return false;
+  return firstInvalidCell(mob, nav.path, nav.index ?? 0, nav.capabilities) < 0;
+}
+
+// Route metres from the mob's arc position to the start of path cell
+// `idx` (the imminent-blockage measure).
+function routeLenTo(nav, idx) {
+  const cum = nav.cum;
+  if (!cum?.length) return 0;
+  const i = Math.max(0, Math.min(cum.length - 2, Math.floor(nav.arc ?? 0)));
+  const arcLen = cum[i] + ((nav.arc ?? 0) - i) * (cum[i + 1] - cum[i]);
+  return Math.max(0, (cum[Math.min(idx, cum.length - 1)] ?? 0) - arcLen);
+}
+
+// Swap a validated plan onto the nav, projecting the mob onto the new
+// line (it kept walking while the search ran). Returns nothing.
+function adoptDynamicPlan(mob, nav, plan) {
+  const route = routeOf(plan.cells);
+  nav.path = plan.cells;
+  nav.points = route.points;
+  nav.cum = route.cum;
+  nav.goalCells = plan.goalCells;
+  nav.tier = plan.tier ?? 0;
+  nav.moves3D = !!plan.moves3D;
+  nav.index = 0;
+  nav.arc = 0;
+  nav.dev = 0;
+  const proj = projectPath(nav, mob.pos);
+  if (proj) {
+    nav.arc = proj.arc;
+    nav.index = Math.max(0, Math.min(nav.points.length - 2, Math.floor(proj.arc)));
+    nav.dev = proj.cellD;
+  }
+  nav.plan = planDirection(nav, nav.arc);
+  nav.steer = pointAhead(nav, nav.arc, NAV_PURSUIT);
+  nav.pressT = 0;
+  nav.stillT = 0;
+  nav.lastRem = null;
+  nav.wedged = false;
+  nav.replans = (nav.replans ?? 0) + 1;
+  nav._dynSearch = null;
+  nav._dynReason = null;
+  dynIndexNav(nav);
+}
+
+// Begin the full mob→target search for a wake. No start cell (airborne,
+// embedded) defers to a later tick instead of letting the search read
+// "proven" over unprimed tiers; returns false then (wake re-latched).
+function beginDynFullSearch(mob, nav, want) {
+  const strategy = pickStrategy(nav.capabilities);
+  const start = strategy
+    ? (strategy.startCell ? strategy.startCell(mob) : startCell(mob))
+    : null;
+  if (!start) { nav._dynWant = want; return false; }
+  const caps = { capabilities: nav.capabilities, ...(nav.caps ?? {}) };
+  delete caps.maxMs; // a suspended search must not die on its head cap
+  nav._dynSearch = beginSearch(mob, nav.target, caps);
+  nav._dynReason = want;
+  if (want === "optimize") { dynOptNav = nav; dynOptOwnerMob = mob; }
+  return true;
+}
+
+// A local attempt failed (window/caps evidence only): skip the local
+// retry on this same break and let the full replan decide next tick.
+function dynFallbackFull(nav, bad) {
+  nav._dynSkipLocalFor = bad;
+  if (!nav._dynWant) nav._dynWant = "blocked";
+}
+
+// Land a validated replacement plan: swap it in, clear the break state,
+// restore any wake queued behind the search, and (after a local splice)
+// queue the background optimization when a full replan could conceivably
+// beat the spliced route by the margin (admissible bound).
+function finishDynAdoption(mob, nav, plan, queueOptimize = false) {
+  const want = nav._dynWant;
+  adoptDynamicPlan(mob, nav, plan);
+  nav._dynBlockedAt = null;
+  nav._dynImminent = false;
+  nav._dynSkipLocalFor = null;
+  if (want && want !== "better") nav._dynWant = want;
+  if (queueOptimize && !nav._dynWant && nav._dynGoal) {
+    const lb = heuristic({ x: Math.floor(mob.pos.x), z: Math.floor(mob.pos.z) }, nav._dynGoal);
+    if (remainingLength(nav) - lb > NAV_SAME_ROUTE) nav._dynWant = "optimize";
+  }
+}
+
+// One mob's share of the dynamic layer per nav tick: begin/resume its
+// suspended search in a NAV_DYNAMIC_SLICE_MS slice (the imminent slice
+// when a blockage is close and unresolved). Returns "adopted", "gaveup",
+// "hold" (imminent blockage, search still running — the caller holds the
+// mob off the wall), or null (still searching, or nothing pending —
+// either way the current route carries this tick).
+//
+// A "blocked" wake first revalidates exactly: a footprint false positive
+// costs no search, and a real break yields its index. The first attempt
+// is then a LOCAL reconnect — from the last standing cell before the
+// break to the still-standing route cells just past it, spliced into
+// the old route — whose cost is independent of the mob→goal distance
+// (the old full replan took ~1 s across the map while the mob walked
+// into the wall). Local failure (proven within its window, capped, or a
+// splice that no longer validates) falls back to the full replan at the
+// next tick, never to a give-up on local evidence.
+function serviceDynamicNav(mob) {
+  const nav = mob.nav;
+  if (!nav) return null;
+  if (!nav._dynSearch) {
+    const want = nav._dynWant;
+    if (!want) return null;
+    if (want === "optimize" && dynOptNav && dynOptNav !== nav) {
+      // Single-flight: queue behind the running optimization (the wake
+      // stays latched on this nav). A stale owner (its nav gone or
+      // replaced) releases instead of blocking the queue forever.
+      const om = dynOptOwnerMob;
+      if (!om || !om.nav || om.nav !== dynOptNav || om.alive === false || !om.nav._dynSearch) {
+        releaseDynOpt();
+      } else return null;
+    }
+    nav._dynWant = null;
+    nav._dynImminent = false;
+    if (want === "blocked") {
+      const bad = firstInvalidCell(mob, nav.path, nav.index ?? 0, nav.capabilities);
+      if (bad < 0) { nav._dynBlockedAt = null; return null; } // false positive: the route still stands
+      nav._dynBlockedAt = bad;
+      nav._dynImminent = routeLenTo(nav, bad) < NAV_HOLD_DIST;
+      const lastValid = bad - 1;
+      if (lastValid >= (nav.index ?? 0) && nav._dynSkipLocalFor !== bad) {
+        const ctx = makeCtx(mob, mob.maxDrop ?? 1, null);
+        const cand = [];
+        const hi = Math.min(nav.path.length - 1, bad - 1 + NAV_LOCAL_WINDOW);
+        for (let j = bad; j <= hi; j++) {
+          const c = nav.path[j];
+          if (!c.wet && !ctx.walkable(c.x, c.y, c.z)) continue;
+          cand.push({ x: c.x, y: c.y, z: c.z });
+        }
+        if (cand.length) {
+          const startNode = nav.path[lastValid];
+          nav._dynSearch = beginSearch(mob, createTarget("nav-reconnect", { cells: cand }), {
+            capabilities: nav.capabilities,
+            startCellOverride: { x: startNode.x, y: startNode.y, z: startNode.z, wet: !!startNode.wet, surface: startNode.surface ?? null },
+            maxNodes: NAV_LOCAL_NODES,
+          });
+          nav._dynReason = "local";
+        }
+      }
+    }
+    if (!nav._dynSearch && !beginDynFullSearch(mob, nav, want)) return null;
+  }
+  const search = nav._dynSearch;
+  stepSearch(search, nav._dynImminent ? NAV_DYNAMIC_SLICE_IMMINENT_MS : NAV_DYNAMIC_SLICE_MS);
+  const status = searchStatus(search);
+  if (status === "suspended") return nav._dynImminent ? "hold" : null;
+  nav._dynSearch = null;
+  const reason = nav._dynReason;
+  nav._dynReason = null;
+  if (reason === "optimize") releaseDynOpt();
+  if (status === "found") {
+    const plan = search.plan;
+    if (reason === "local") {
+      const bad = nav._dynBlockedAt ?? -1;
+      // The rejoin cell: the candidate the local plan landed on.
+      let joinIdx = -1, joinD = Infinity;
+      for (let j = bad; j < nav.path.length; j++) {
+        const c = nav.path[j];
+        if (c.x !== plan.goal.x || c.z !== plan.goal.z) continue;
+        const d = Math.abs(c.y - plan.goal.y);
+        if (d < joinD) { joinD = d; joinIdx = j; }
+      }
+      const spliced = joinIdx >= bad
+        ? [...nav.path.slice(0, bad), ...plan.cells.slice(1), ...nav.path.slice(joinIdx + 1)]
+        : null;
+      if (spliced && pathStillValid(mob, { path: spliced, index: nav.index ?? 0, capabilities: nav.capabilities })) {
+        finishDynAdoption(mob, nav, {
+          cells: spliced, goalCells: nav.goalCells, goal: plan.goal,
+          tier: nav.tier ?? 0, moves3D: nav.moves3D, cost: plan.cost,
+        }, true);
+        return "adopted";
+      }
+      // Stale splice: go full next tick (no loop on the same break).
+      dynFallbackFull(nav, bad);
+      return null;
+    }
+    const facet = { path: plan.cells, index: 0, capabilities: nav.capabilities };
+    if (!pathStillValid(mob, facet)) {
+      // Written over while the search ran: retry next tick (a newer wake
+      // may already be queued behind this one). An optimization never
+      // retries on its own — the spliced route stands.
+      if (reason !== "optimize") nav._dynWant = nav._dynWant ?? reason;
+      return null;
+    }
+    if ((reason === "better" || reason === "optimize") && !(plan.cost < remainingLength(nav) - NAV_SAME_ROUTE)) {
+      return null; // no longer better by the margin — keep the route
+    }
+    finishDynAdoption(mob, nav, plan);
+    return "adopted";
+  }
+  if (reason === "local") {
+    // No reconnect inside the local window/caps — evidence about the
+    // window only, never about the route: the full replan decides.
+    dynFallbackFull(nav, nav._dynBlockedAt);
+    return null;
+  }
+  // An optimization that finds/proves nothing changes nothing: the
+  // spliced route in hand is walked regardless (its existence is not
+  // in question, only its optimality was).
+  if (reason === "optimize") return null;
+  if (status === "proven") {
+    // No route exists within the head plan's caps: give the target up
+    // (the C overlay ends on the dropped nav; a soak head requeues).
+    clearNav(mob);
+    return "gaveup";
+  }
+  return null; // unknown (capped): keep the route; stall/flush decides
+}
+
 // Assign a target: plan the path and latch it on the mob. Returns the
 // plan, or null (no path — the mob keeps walking free and the caller
 // knows the target was refused).
@@ -691,7 +1088,18 @@ export function assignNav(mob, target, opts = {}, preplanned = null) {
     lastX: mob.pos.x,
     lastZ: mob.pos.z,
     replans: 0,
+    _dynWant: null,
+    _dynSearch: null,
+    _dynReason: null,
+    _dynCells: null,
+    _dynGoal: null,
+    _dynBlockedAt: null,
+    _dynImminent: false,
+    _dynSkipLocalFor: null,
   };
+  if (dynOptOwnerMob === mob) releaseDynOpt(); // a fresh assignment moots any running optimization
+  dynIndexNav(mob.nav);
+  dynRegister(mob);
   return plan;
 }
 
@@ -747,7 +1155,10 @@ export function navUnstick(mob, peers = null) {
 
 export function clearNav(mob) {
   if (!mob) return;
+  const had = mob.nav;
   mob.nav = null;
+  if (dynOptOwnerMob === mob) releaseDynOpt();
+  if (had) dynUnregister(mob);
   // The stale commit still pointed into the wall: drop it so the mob
   // decides at once (the mover picks a fresh target this very tick)
   // instead of pushing into the wall until the next re-pick. The turn
@@ -1207,6 +1618,22 @@ export function navTick(mob, dt, supported, floating, peers = null) {
     clearNav(mob);
     return false;
   }
+  // Dynamic layer (see flushDynamicNavs): voxel writes since the last tick
+  // may have blocked this route or opened a better one — service that
+  // before the stall net, on the resumable search, route kept meanwhile.
+  flushDynamicNavs();
+  const dyn = serviceDynamicNav(mob);
+  if (dyn === "gaveup" || !mob.nav) return false;
+  if (dyn === "hold") {
+    // Imminent blockage, search unresolved: hold position this tick
+    // instead of pressing into the wall (the route resumes on adoption).
+    publishNavCommit(mob, mob.pos.x, mob.pos.z, { heading: mob.yaw, hold: true });
+    return true;
+  }
+  if (dyn === "adopted") {
+    navCommit(mob);
+    return true;
+  }
   // Wedged: decide now. The replan reads the live mobs as obstacles (a
   // moving one exactly like a parked one), so the route goes around them
   // instead of pushing through; with no route around, the plain plan
@@ -1217,7 +1644,9 @@ export function navTick(mob, dt, supported, floating, peers = null) {
   // keeps retrying, so a world that opens (a bridge built, a peer gone,
   // a staircase finished) still delivers it. Only a target no route can
   // reach at all ends the plan — there is nothing left to arrive at.
-  if (nav.pressT >= NAV_BLOCKED_T) {
+  // A dynamic search already running owns the decision this tick (the
+  // stall net below would only double-spend the same replan).
+  if (nav.pressT >= NAV_BLOCKED_T && !nav._dynSearch) {
     nav.pressT = 0;
     nav.replans++;
     // Replan with the head plan's search caps (radius/nodes ride
@@ -1225,34 +1654,57 @@ export function navTick(mob, dt, supported, floating, peers = null) {
     // abandon a reachable route on a timeout): a replan far from the
     // goal uses the same budget the head plan used instead of failing
     // under the shipped defaults.
-    const caps = { capabilities: nav.capabilities, ...(nav.caps ?? {}), obstacles: nav.avoid ?? undefined };
+    const caps = { capabilities: nav.capabilities, ...(nav.caps ?? {}) };
     const obstacles = [...peerObstacles(peers, mob), ...(nav.avoid ?? [])];
-    let plan = obstacles.length ? planPath(mob, nav.target, { ...caps, obstacles }) : null;
-    if (!plan) plan = planPath(mob, nav.target, caps);
+    let plan = null;
+    let unknown = false;
+    if (obstacles.length) {
+      const st = {};
+      plan = planPath(mob, nav.target, { ...caps, obstacles, stats: st });
+      unknown = !!(st.capped || st.timedOut);
+    }
+    if (!plan) {
+      const st = {};
+      plan = planPath(mob, nav.target, { ...caps, obstacles: nav.avoid ?? undefined, stats: st });
+      unknown = !!(st.capped || st.timedOut);
+    }
     if (!plan) {
       // Unreachable: no route exists now and none can be built. The mob
       // gives the target up — it cannot arrive at what nothing reaches.
-      clearNav(mob);
-      return false;
+      // A capped-out search proves nothing: keep the route (and target)
+      // and let the next stall / voxel flush retry.
+      if (unknown) nav.wedged = true;
+      else {
+        clearNav(mob);
+        return false;
+      }
     }
-    const route = routeOf(plan.cells);
-    if (sameRoute(nav, route, plan.goal)) {
-      // Nothing new to try. A mob that keeps sliding is still getting
-      // somewhere; a mob that stands still cannot walk this route yet.
-      // The target stays: the route may open later, and the mob must
-      // still arrive.
-      nav.wedged = true;
+    if (plan) {
+      const route = routeOf(plan.cells);
+      if (sameRoute(nav, route, plan.goal)) {
+        // Nothing new to try. A mob that keeps sliding is still getting
+        // somewhere; a mob that stands still cannot walk this route yet.
+        // The target stays: the route may open later, and the mob must
+        // still arrive.
+        nav.wedged = true;
+      }
+      nav.path = plan.cells;
+      nav.points = route.points;
+      nav.cum = route.cum;
+      nav.goalCells = plan.goalCells;
+      nav.tier = plan.tier ?? 0;
+      nav.moves3D = !!plan.moves3D;
+      nav.index = 0;
+      nav.steer = null;
+      nav.dev = 0;
+      nav.lastRem = null;
+      nav._dynWant = null;
+      nav._dynReason = null;
+      nav._dynBlockedAt = null;
+      nav._dynImminent = false;
+      nav._dynSkipLocalFor = null;
+      dynIndexNav(nav);
     }
-    nav.path = plan.cells;
-    nav.points = route.points;
-    nav.cum = route.cum;
-    nav.goalCells = plan.goalCells;
-    nav.tier = plan.tier ?? 0;
-    nav.moves3D = !!plan.moves3D;
-    nav.index = 0;
-    nav.steer = null;
-    nav.dev = 0;
-    nav.lastRem = null;
   }
   navCommit(mob);
   return true;
