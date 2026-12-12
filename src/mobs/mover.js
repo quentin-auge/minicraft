@@ -1780,7 +1780,13 @@ function senseLane(mob, supported, floating) {
     return wrapStepOk(mob, (nx, nz) => base(nx, nz) && descendOk(mob, nx, nz));
   };
   const pointFree = (nx, nz, dirYaw) => fitBody(dirYaw)(nx, nz);
-  const cellFreeReal = makeCellFree(mob, mobFloatDrive(mob, floating));
+  // A 1-wide member senses flat: opens are exact-datum neighbours
+  // only, so drop flanks (muret tops, ledge strips, terraces) read
+  // walled and the lane engages there like in a tunnel. Non-members
+  // keep the legacy legal-drop reading.
+  const cellFreeReal = mob._onewide
+    ? makeCellFree(mob, mobFloatDrive(mob, floating), false, true)
+    : makeCellFree(mob, mobFloatDrive(mob, floating));
   const v = virtualWall(mob);
   const cellFree = v
     ? (bx, bz) => (v.side * ((v.latIsX ? bx : bz) + 0.5 - v.V) > 0 ? false : cellFreeReal(bx, bz))
@@ -1809,12 +1815,27 @@ function senseLane(mob, supported, floating) {
   }
   const [pax, paz] = dirVec(axisProbe);
   const fwdOpen = pointFree(mob.pos.x + pax * PROBE_DIST, mob.pos.z + paz * PROBE_DIST, axisProbe);
-  // Blocked cardinals through the wrapped probes (virtual wall counts):
-  // the tunnel gate behind lane engagement, and the strict hold below.
+  // Blocked cardinals: the tunnel gate behind lane engagement, and
+  // the strict hold below. Members read the UNION of topology and
+  // body-fit: a flank is walled when its cell is not flat (wall,
+  // step or any drop — the legacy probes alone read a legal drop-1
+  // as passable and refused engagement on every muret top / lone
+  // strip) OR when the wrapped point probe itself is blocked (the
+  // junction-centre nose geometry that historically held lanes
+  // through junction cells, where every arm cell reads flat-free).
   const walled = [];
-  for (const d of CARDINALS) {
-    const [dx, dz] = dirVec(d);
-    if (!pointFree(mob.pos.x + dx * PROBE_DIST, mob.pos.z + dz * PROBE_DIST, d)) walled.push(d);
+  if (mob._onewide) {
+    const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
+    for (const d of CARDINALS) {
+      const [dx, dz] = dirVec(d);
+      if (!cellFree(cx + dx, cz + dz) ||
+        !pointFree(mob.pos.x + dx * PROBE_DIST, mob.pos.z + dz * PROBE_DIST, d)) walled.push(d);
+    }
+  } else {
+    for (const d of CARDINALS) {
+      const [dx, dz] = dirVec(d);
+      if (!pointFree(mob.pos.x + dx * PROBE_DIST, mob.pos.z + dz * PROBE_DIST, d)) walled.push(d);
+    }
   }
   return { axisProbe, cellFree, opens, fwdOpen, walled: closed ? closed.walled : walled };
 }

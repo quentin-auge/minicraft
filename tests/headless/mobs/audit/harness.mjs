@@ -141,6 +141,9 @@ export function createAudit(name, mobs, opts = {}) {
 // with its kind, duration, swap and the R8 activity it saw.
 // Modes a 1-wide member may legitimately be in; anything else (roam,
 // wander, turn-away, detour) is a member that lost its rail (R10).
+// Only CLOSED members count: an open member is a transient strip
+// crosser (a tread cell on rugged terraces, a corridor mouth slice)
+// with no rail to keep — R10 binds the closed rail only.
 const RAIL_MODES = new Set(["rail", "yield", "step", "entry", "passage", "nav", "carried", "frozen", "blast", "hop", "liquid-column", "air", "swim"]);
 function sampleOnewide(audit) {
   const ow = audit.ow;
@@ -152,7 +155,7 @@ function sampleOnewide(audit) {
     const mode = mobMode(m);
     // The first second is the spawn transient (scattered bodies start on
     // their own commits before any rail engages).
-    if (audit.ticks * audit.dt >= 1 && !RAIL_MODES.has(mode)) {
+    if (ctx.closed && audit.ticks * audit.dt >= 1 && !RAIL_MODES.has(mode)) {
       ow.lostRailS += audit.dt;
       if (ow.lostEps.length < 8 && !ow.lostEps.some((e) => e.mob === i && audit.ticks * audit.dt - e.t < 1))
         ow.lostEps.push({ mob: i, t: +(audit.ticks * audit.dt).toFixed(2), mode, x: +m.pos.x.toFixed(2), z: +m.pos.z.toFixed(2) });

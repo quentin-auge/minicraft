@@ -1137,11 +1137,23 @@ export function treadWide(mob, cx, cz, level, yaw) {
 // bank-level mouths draw with no hop-aware special case; lateral reads
 // (walls, rails, census) keep up = 0, so banks stay wall faces to parade.
 // Wall sensing keeps the live float drive, so banks still latch.
-export function makeCellFree(mob, floating = false, step = false) {
+export function makeCellFree(mob, floating = false, step = false, flat = false) {
   const floatDrive = floating && mobCanFloat(mob);
   const up = step ? effStepUp(mob) : 0;
   return (bx, bz) => {
     const refY = mob.pos.y;
+    if (flat) {
+      // Topology only (1-wide classification): free means standable at
+      // EXACTLY the commit datum — dry tread at the datum, or a water
+      // surface riding at the datum cell. Any level change reads
+      // blocked: a wall in the body column, a step up, or a drop of ANY
+      // depth (no maxDrop legality — classification is not execution).
+      // So a muret top, a ledge strip and a tunnel read alike: blocked
+      // on both flanks, free only along the strip.
+      const fromCell = commitStanceCellY(mob);
+      const s = supportCellAt(mob, bx + 0.5, bz + 0.5, fromCell, 0);
+      return s != null && s.cell === fromCell && (s.dry === true || floatDrive);
+    }
     if (floatDrive) {
       // Datum support first (dry bank as step up +1, flush runs, sunken
       // water as step down -1, rise entries as flat), then tall water above

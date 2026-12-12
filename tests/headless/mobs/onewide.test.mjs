@@ -292,4 +292,71 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
   }
   console.log("PASS onewide-t-junction");
 }
+// --- R1 flat: a drop of any depth reads as a flank (no maxDrop rule in
+// the topology), so muret tops and wall+drop strips are 1-wide exactly
+// like tunnels; a lane between 1-high murets stays 1-wide.
+{
+  // Muret top strip (drop both sides).
+  resetWorld("over"); setDimension("over");
+  fill(-12, 0, -12, 24, 0, 24, STONE);
+  fill(0, 1, 0, 5, 1, 0, STONE);
+  const onTop = makeFarmMob("pig", 2.5, 2, 0.5, Math.PI / 2, 51);
+  for (const x of [1, 2, 3]) assert.ok(isOnewideCell(onTop, x, 0), `R1-flat: muret-top cell ${x} is 1-wide`);
+  assert.ok(!isOnewideCell(onTop, 2, 1), "R1-flat: ground cell beside the top is not (wrong datum)");
+  // Lane between two 1-high murets (walls both sides).
+  resetWorld("over"); setDimension("over");
+  fill(-12, 0, -12, 24, 0, 24, STONE);
+  fill(0, 1, -1, 5, 1, -1, STONE);
+  fill(0, 1, 1, 5, 1, 1, STONE);
+  const inLane = makeFarmMob("pig", 2.5, 1, 0.5, Math.PI / 2, 52);
+  assert.ok(isOnewideCell(inLane, 2, 0), "R1-flat: lane between 1-high murets is 1-wide");
+  // Wall one side (+1), drop the other: still 1-wide.
+  resetWorld("over"); setDimension("over");
+  fill(-12, 0, -12, 24, 0, 24, STONE);
+  fill(0, 1, 0, 5, 1, 0, STONE);
+  fill(0, 1, 1, 5, 2, 1, STONE);
+  const onStrip = makeFarmMob("pig", 2.5, 2, 0.5, Math.PI / 2, 53);
+  assert.ok(isOnewideCell(onStrip, 2, 0), "R1-flat: wall+drop strip is 1-wide");
+  console.log("PASS onewide-r1-flat");
+}
+// --- muret-top rail: two mobs on a 1-high muret form a closed rail
+// (servo lane + meetings on the faîte).
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-30, 0, -30, 32, 0, 30, STONE); // ground tops y=1
+  fill(-6, 1, 0, 6, 1, 0, STONE); // muret tops y=2
+  const a = makeFarmMob("pig", -3.5, 2, 0.5, Math.PI / 2, 42); a.target = null;
+  const b = makeFarmMob("cow", 3.5, 2, 0.5, -Math.PI / 2, 43); b.target = null;
+  let sawClosedLane = false, sawMeeting = false;
+  tickN([a, b], 3600, () => {
+    for (const m of [a, b]) {
+      if (m.lane && m._onewide?.closed) sawClosedLane = true;
+      assert.ok(Number.isFinite(m.pos.x) && m.pos.y >= 1 - 1e-3 && m.pos.y <= 2.6,
+        `muret-rail: mob stays on built levels (y=${m.pos.y.toFixed(2)})`);
+    }
+    if (a._onewide?.meetings?.get(b)?.active) sawMeeting = true;
+  });
+  assert.ok(sawClosedLane, "muret-rail: the faîte engages the closed-rail servo lane");
+  assert.ok(sawMeeting, "muret-rail: two pacers meet on the faîte");
+  console.log("PASS onewide-muret-rail");
+}
+// --- lone muret top: a single mob on a 1-high muret is an OPEN member
+// (never closed, <2 census) yet the servo lane still engages on the
+// faîte — its tunnel gate reads the flat topology (drop flanks are
+// walled), not legacy steppability.
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-30, 0, -30, 32, 0, 30, STONE);
+  fill(-6, 1, 0, 6, 1, 0, STONE);
+  const m = makeFarmMob("pig", -3.5, 2, 0.5, Math.PI / 2, 81);
+  m.target = null;
+  let sawOpenLane = false;
+  tickN([m], 600, () => {
+    if (m.lane && m._onewide && !m._onewide.closed) sawOpenLane = true;
+  });
+  assert.ok(sawOpenLane, "muret-lone: the servo lane engages for a lone mob on the faîte");
+  console.log("PASS onewide-muret-lone-lane");
+}
 console.log("onewide.test.mjs: ALL PASS");

@@ -77,34 +77,46 @@ function freshCaches() {
 }
 function bodyPrefix(mob) { return `${mob.dim}|${mob.pos.y}|${mob.h}|${mob.maxDrop}|`; }
 
-// Cell classifier for one body: "free" walkable for the body, "one" when no
-// free 2x2 block contains it. Liquid-blind for float-capable mobs (water
-// reads as free, flanks stay solid-only via the detectors), dry otherwise.
+// Cell classifier for one body: "free" walkable for the body (legacy
+// legal-drop reading, kept for yield/rail-axis retreats), "one" when no
+// FLAT 2x2 block contains it — flat means standable at exactly the
+// mob's datum (step.js makeCellFree flat mode), so a wall, a step up
+// and a drop of ANY depth all read as flanks: tunnels, trenches,
+// muret tops and ledge strips classify alike, with no maxDrop rule in
+// the topology. Liquid-blind for float-capable mobs (water at the
+// datum reads free, flanks stay solid-only via the detectors).
 // Memoized per body shape and world revision.
 function makeOnewideCell(mob) {
   freshCaches();
   const prefix = bodyPrefix(mob);
   const free = makeCellFree(mob, true);
+  const flat = makeCellFree(mob, true, false, true);
   const freeAt = (x, z) => {
     const k = prefix + "f" + x + "," + z;
     let v = cellCache.get(k);
     if (v === undefined) { v = free(x, z); cellCache.set(k, v); }
     return v;
   };
+  const flatAt = (x, z) => {
+    const k = prefix + "F" + x + "," + z;
+    let v = cellCache.get(k);
+    if (v === undefined) { v = flat(x, z); cellCache.set(k, v); }
+    return v;
+  };
   const oneAt = (x, z) => {
     const k = prefix + "o" + x + "," + z;
     let v = cellCache.get(k);
     if (v !== undefined) return v;
-    v = freeAt(x, z);
+    v = flatAt(x, z);
     if (v) {
       for (const [dx, dz] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
-        if (freeAt(x + dx, z) && freeAt(x, z + dz) && freeAt(x + dx, z + dz)) { v = false; break; }
+        if (flatAt(x + dx, z) && flatAt(x, z + dz) && flatAt(x + dx, z + dz)) { v = false; break; }
       }
     }
     cellCache.set(k, v);
     return v;
   };
-  return { freeAt, oneAt };
+  return { freeAt, flatAt, oneAt };
 }
 
 export function isOnewideCell(mob, x, z) {
@@ -127,21 +139,30 @@ export function closedRail(mob) {
 }
 
 function discoverRail(mob) {
-  // Liquid-blind census so a flooded 1-wide reads as one rail.
-  const free = makeCellFree(mob, true);
+  // Census over FLAT 1-wide cells (the R1 predicate at the mob's
+  // datum), so a flooded or muret-top strip reads as one rail exactly
+  // like a tunnel — level changes break the chain, as before. The
+  // chain floods oneAt cells, but an "exit" is any FLAT neighbour
+  // (walkable continuation at this level): a mouth opening onto flat
+  // ground still exits (2 flat exits at the mouth cell), so open
+  // corridors stay open, while a muret-top end (drop beyond, not
+  // flat) is a true dead end.
+  const pred = makeOnewideCell(mob);
   const start = [Math.floor(mob.pos.x), Math.floor(mob.pos.z)];
-  if (!free(...start)) return null;
+  if (!pred.oneAt(...start)) return null;
   const cells = new Map(), queue = [start];
   for (let i = 0; i < queue.length; i++) {
     if (queue.length > 128) return null;
     const p = queue[i], key = keyOf(p);
     if (cells.has(key)) continue;
-    const exits = NEIGHBOURS.map(([dx, dz]) => [p[0] + dx, p[1] + dz]).filter(p => free(...p));
+    const exits = NEIGHBOURS.map(([dx, dz]) => [p[0] + dx, p[1] + dz]).filter(p => pred.flatAt(...p));
     if (exits.length > 2 || exits.length === 0) return null;
-    cells.set(key, exits);
-    for (const p of exits) if (!cells.has(keyOf(p))) queue.push(p);
+    const chain = NEIGHBOURS.map(([dx, dz]) => [p[0] + dx, p[1] + dz]).filter(p => pred.oneAt(...p));
+    cells.set(key, chain);
+    if (exits.length === 1) cells.get(key).flatEnd = true;
+    for (const p of chain) if (!cells.has(keyOf(p))) queue.push(p);
   }
-  const ends = [...cells].filter(([, exits]) => exits.length === 1).map(([key]) => key).sort();
+  const ends = [...cells].filter(([, chain]) => chain.flatEnd === true).map(([key]) => key).sort();
   if (ends.length !== 2) return null;
   const path = [];
   let previous = null, current = ends[0];
@@ -618,11 +639,12 @@ function pairPoseOk(mob, peer, meeting, x, z, yaw, recover, deep) {
   return core <= Math.max(coreBudget, recover ? curCore : 0) + 1e-9;
 }
 
-// Closed-rail exits (R7): the census neighbours of the mob's cell
-// (liquid-blind, like the census).
+// Closed-rail exits (R7): the FLAT neighbours of the mob's cell
+// (liquid-blind, like the census) — a drop of any depth reads walled,
+// so a muret-top rail's opens run only along the top.
 export function onewideSense(mob) {
   if (!mob._onewide?.closed) return null;
-  const free = makeCellFree(mob, true), cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
+  const free = makeCellFree(mob, true, false, true), cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
   const opens = CARDINALS.filter(d => { const [x, z] = dirVec(d); return free(cx + x, cz + z); });
   return { opens, walled: CARDINALS.filter(d => !opens.includes(d)) };
 }
