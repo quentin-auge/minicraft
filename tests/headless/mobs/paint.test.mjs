@@ -6,6 +6,7 @@
 // Three-free, `node` direct.
 import assert from "node:assert/strict";
 import { paintEnabled, setGreenPaint, setModePaint } from "../../../src/mobs/paint.js";
+import { mobMode } from "../../../src/mobs/modes.js";
 
 // The gate reads the URL: the rigs drive it by swapping the stub.
 globalThis.location = { search: "" };
@@ -81,5 +82,15 @@ assert.equal(paintEnabled(), true, "the paint gate opens with ?color=1");
   setModePaint(m, null);
   assert.equal(materials(m), "coat/spot", "the green never becomes the natural coat");
 }
+
+// --- a step-climb hop reads as step, not hop: the dock-and-hop is part
+// of the step commit (mob.hop.stepClimb), so the whole climb keeps the
+// step label (yellow) instead of flashing the natural coat; a plain
+// shore hop keeps the hop label.
+assert.equal(mobMode({ hop: { stepClimb: true }, roam: { step: true } }), "step",
+  "climb hop: the step label owns the climb");
+assert.equal(mobMode({ hop: {}, roam: null }), "hop", "shore hop: the hop label stands");
+assert.equal(mobMode({ hop: null, roam: { step: true } }), "step", "step commit without a hop is step");
+console.log("PASS climb-hop-labels");
 
 console.log("paint.test.mjs: ALL PASS");

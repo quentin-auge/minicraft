@@ -158,14 +158,16 @@ export function installEscape(mob, esc, ghost = false) {
   mob._escapeT = ESCAPE_SPAN;
 }
 
-// Handle one trip. ctx: { supported, floating, peerBlocked, navUnstick, hop }.
+// Handle one trip. ctx: { supported, floating, peerBlocked, navUnstick, hop,
+// stepEscape } — stepEscape(mob) installs the generic escape step-up/
+// step-down (stairs.js tryEscapeStep) when no datum heading works.
 // navUnstick(mob) lets a planned mob resolve the wedge on its own route
 // first (arrival, detour around the blocked cell); it returns true when
 // handled. hop(mob, dx, dz) tries a shore exit leap (a floater boxed in a
 // trough or a pond nook can only leave by hopping out); a floater's exit
 // veto is cleared first — a held "ignore the shore" decision is exactly
 // what boxes it in. Returns the action taken: "nav", "escape",
-// "hop" or "boxed".
+// "hop", "step" or "boxed".
 export function unstick(mob, trip, ctx) {
   const p = ledger(mob);
   const repeat = p.since < REPEAT_T;
@@ -189,6 +191,10 @@ export function unstick(mob, trip, ctx) {
       }
     }
   }
+  // Generic escape step: no datum heading exists, but a level change
+  // out does (a pit rim, a muret side) — the same preferred step the
+  // exposure door takes, installed straight-line first.
+  if (!esc && ctx.stepEscape && ctx.stepEscape(mob)) return "step";
   if (!esc) return "boxed";
   p.lastHeading = esc.heading;
   installEscape(mob, esc, p.level >= GHOST_LEVEL);

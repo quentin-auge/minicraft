@@ -24,6 +24,7 @@ import {
   progressTick, holdProgress, escapeHeading, unstick, UNSTICK_T, UNSTICK_R, ESCAPE_MIN, PACE_T, DEFER_MAX,
 } from "../../../src/mobs/unstick.js";
 import { assignNav, navUnstick, NAV_UNSTICK_MAX } from "../../../src/mobs/nav.js";
+import { tryEscapeStep } from "../../../src/mobs/stairs.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { aabbIntersectsSolid, makeStepOk } from "../../../src/mobs/step.js";
 import { ARRIVE_D } from "../../../src/mobs/roam.js";
@@ -249,5 +250,19 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   const act = unstick(mob, "stuck", { supported: true, floating: false, navUnstick: (m) => navUnstick(m, null) });
   assert.equal(act, "nav", "unstick: a plan resolves its own wedge first");
   console.log("PASS unstick-nav-first");
+}
+{
+  // Generic escape step: boxed in a 1x1 pit (no datum heading exists),
+  // the unstick trip falls through to the escape step-up.
+  world();
+  fill(-10, 0, -3, 10, 1, 3, STONE); // ground tops y=2
+  fill(0, 1, 0, 0, 1, 0, AIR); // pit bottom y=1
+  const mob = makeFarmMob("pig", 0.5, 1, 0.5, Math.PI / 2, 43);
+  mob.target = null;
+  assert.equal(escapeHeading(mob, true, false, null, null), null, "step-escape: no datum heading out of the pit");
+  const act = unstick(mob, "stuck", { supported: true, floating: false, stepEscape: (m) => tryEscapeStep(m) });
+  assert.equal(act, "step", "step-escape: the trip takes the generic escape step");
+  assert.equal(mob.roam?.step, true, "step-escape: a step commit owns the mob");
+  console.log("PASS unstick-step-escape");
 }
 console.log("unstick.test.mjs: ALL PASS");

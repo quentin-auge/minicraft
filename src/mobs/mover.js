@@ -31,7 +31,7 @@ import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
 import { navTick, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, nextNavRiseCell } from "./nav.js";
-import { offerLevelChange, isStepCommit, tickLedgeExposure, STEP_ENCOUNTER_TURN } from "./stairs.js";
+import { offerLevelChange, isStepCommit, tickLedgeExposure, tryEscapeStep, STEP_ENCOUNTER_TURN } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
 import {
   aabbIntersectsSolid, noseHitsSolid, noseOverDrop, hasSupport,
@@ -3897,12 +3897,20 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   const laneFreeCase = mob.lane == null &&
     (mob.followLine == null ||
       (mob.followLine?.touch === true && (mob.stuckT ?? 0) >= STUCK_T));
+  // A 1-wide member mob is laned by construction (closed rail or an
+  // open/lone lane — a lone trench pacer is demoted from `closed` yet
+  // still servo-laned): its encounters must still accumulate. The
+  // exposure door itself refuses while a live meeting/yield owns the
+  // pair (stairs.js), so cruise ticks between meetings track and may
+  // take the step out — the witness offer below stays closed to any
+  // 1-wide member (explicit guard there).
+  const railCase = mob._onewide != null && mob.lane != null;
   const ordinaryStride = mob.roam?.mode === "commit" && mob.roam?.smooth !== true &&
     mob.roam?.noRide !== true && mob.roam?.escape !== true && !mob.roam?.ghost &&
     !mob.roam?.hold && !mob.roam?.detour && !mob.roam?.soak && !mob.roam?.cross &&
     !mob.roam?.diag;
   const stepFairGame = supported && !floating && !frozen && !escaping &&
-    !mob.liquid && (laneFreeCase || rideStalled) &&
+    !mob.liquid && (laneFreeCase || rideStalled || railCase) &&
     mob.roam?.entry !== true && !passageCommit(mob) && !mob._detour &&
     (mob._turnAway ?? 0) <= 0 && mob.roam?.escape !== true && mob.roam?.hold !== true &&
     mob.roam?.soak !== true && mob.roam?.smooth !== true && mob.roam?.ghost !== true;
@@ -3912,7 +3920,8 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // The witness offer additionally needs a live ordinary stride (or a
   // stalled ride): purpose commits and commit-less boxed ticks never
   // draw — the exposure door above owns the boxed case.
-  if (stepFairGame && (rideStalled || ordinaryStride) && !mob.nav && !isStepCommit(mob)) {
+  if (stepFairGame && (rideStalled || ordinaryStride) && !mob.nav && !isStepCommit(mob) &&
+    mob._onewide == null) {
     offerLevelChange(mob, rand, { turnMax: STEP_ENCOUNTER_TURN, heading: mob.roam?.heading ?? mob.yaw });
   }
   // The column regime drives itself (enter + cruise + exit, see
@@ -4105,6 +4114,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
         peerBlocked: peersEff ? (x, z) => mobBlockedAt(mob, x, z, mob.pos.y, peersEff, 0, grid, CROSS_BUDGET) : null,
         navUnstick: (m) => navUnstick(m, peersEff),
         railEscape: (m, kind) => railEscape(m, kind, floating),
+        stepEscape: (m) => tryEscapeStep(m),
         hop: (m, dx, dz) => !m.hop && installShoreHop(m, dx, dz),
       });
     }

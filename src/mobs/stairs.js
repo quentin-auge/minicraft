@@ -297,10 +297,12 @@ function mayEndFlight(turn, via, aheadBlocked, allowEnd) {
 // One commit install behind the opportunistic draw and the chain: a step
 // commit owns a lane-less mob (a rail would otherwise keep the servo
 // driving and starve the commit). The mob-level trail remembers where it
-// stepped lately (takeoffs and landings, flight after flight): neither a
-// chain nor a fresh draw steps back onto it, so a wall top surrounded by
-// drops walks through instead of orbiting them, and a fresh draw right
-// after a flight never reverses straight back into it.
+// stepped lately (takeoffs and landings, flight after flight, stamped
+// on the ledge clock and expiring after STEP_TRAIL_T): neither a
+// chain nor a fresh draw steps back onto it while fresh, so a wall top
+// surrounded by drops walks through instead of orbiting them, and a
+// fresh draw right after a flight never reverses straight back into
+// it — but the ban lapses, so a sole exit can be re-taken later.
 function installStepCommit(mob, found, heading) {
   const target = { x: found.x, z: found.z };
   mob.target = target;
@@ -309,10 +311,11 @@ function installStepCommit(mob, found, heading) {
   mob.lane = null;
   mob.followLine = null;
   mob.turnHold = 0;
-  const trail = [...(mob.stepTrail ?? [])];
-  const here = { x: mob.pos.x, z: mob.pos.z };
+  const now = mob._ledgeClock ?? 0;
+  const trail = (mob.stepTrail ?? []).filter((t) => t.t != null && now - t.t < STEP_TRAIL_T);
+  const here = { x: mob.pos.x, z: mob.pos.z, t: now };
   if (!trail.some((t) => Math.hypot(here.x - t.x, here.z - t.z) < 0.6)) trail.push(here);
-  trail.push({ x: found.x, z: found.z });
+  trail.push({ x: found.x, z: found.z, t: now });
   mob.stepTrail = trail.slice(-8);
   mob.roam = {
     mode: "commit", heading, target, tgt: target, stepY: found.y,
@@ -368,9 +371,12 @@ function scanRaw(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, al
       if (!isDrop && !isJump) break;
       // Step trail: never step back onto ground stood on lately — chains
       // keep their direction instead of orbiting, and a fresh draw right
-      // after a flight never reverses straight back into it.
+      // after a flight never reverses straight back into it. Entries
+      // expire (STEP_TRAIL_T on the ledge clock): recency, not a ban.
+      const trailNow = mob._ledgeClock ?? 0;
       const stepped = mob.stepTrail ?? [];
-      if (stepped.some((t) => Math.hypot(cx + 0.5 - t.x, cz + 0.5 - t.z) < 0.6)) break;
+      if (stepped.some((t) => t.t != null && trailNow - t.t < STEP_TRAIL_T &&
+        Math.hypot(cx + 0.5 - t.x, cz + 0.5 - t.z) < 0.6)) break;
       // A diagonal around a core: the body cannot sweep the corner, so the
       // mob takes it wide (the crossing point clear of the core) and drops
       // onto the tread beyond. The planner reads the same rule.
@@ -506,6 +512,18 @@ export const LEDGE_CONTACT_COOL = 2;
 export const LEDGE_TTL = 60;
 export const VISIT_WINDOW = 20;
 export const VISIT_REPEAT = 3;
+// A live meeting blocks an exposure take only while it is making its
+// way: waived in a tiny pocket (≤32 cells — a meeting there can never
+// clear, bodies cannot pass) and once a meeting has stayed open this
+// long without clearing (the wedged pair evacuates over the side
+// instead of waiting forever). Never a mob-count rule: one mob and
+// twenty take steps by the same geometry.
+export const MEETING_STUCK_T = 10;
+// Step-trail entries expire on the ledge clock: the anti-orbit ban is
+// a recency window (~VISIT_WINDOW), never a life sentence — a sole
+// exit re-approached much later (or a mob put back on the same
+// muret) can be taken again.
+export const STEP_TRAIL_T = 20;
 // A flight counts as "in the trajectory" when its direction lies
 // within this cone of the chosen heading (clear is the tighter
 // STEP_CLEAR_TURN inside it).
@@ -574,6 +592,120 @@ export function offerLevelChange(mob, rand = Math.random, ctx = {}) {
   return true;
 }
 
+// Same-level pocket test behind the basin door: the mob's own level
+// component (8-dir, corner-clean diagonals, capped) exhausts inside
+// the cap — no open same-level ground to walk away on. A basin entry
+// (-1 then +1 back up) is allowed only from such a pocket: crossing a
+// ditch is the sole way out, never a shortcut across open ground.
+function sameLevelPocket(mob, cap = 256) {
+  const L = commitStanceCellY(mob);
+  const sx = Math.floor(mob.pos.x), sz = Math.floor(mob.pos.z);
+  if (!landingHolds(mob, sx, L, sz)) return false;
+  const seen = new Set([`${sx},${sz}`]);
+  const queue = [[sx, sz]];
+  for (let i = 0; i < queue.length; i++) {
+    const [cx, cz] = queue[i];
+    for (const [dx, dz] of STEP_DIRS) {
+      const nx = cx + dx, nz = cz + dz, key = `${nx},${nz}`;
+      if (seen.has(key)) continue;
+      const g = surfaceAt(nx, nz, L);
+      if (g == null || Math.abs(g - L) > 1e-3 || !landingHolds(mob, nx, L, nz)) continue;
+      if (dx && dz && !cornerFree(mob, cx, cz, nx, nz, L)) continue;
+      seen.add(key);
+      queue.push([nx, nz]);
+      if (seen.size > cap) return false;
+    }
+  }
+  return true;
+}
+
+// Meeting state behind the exposure install gate: live = a running
+// yield or any active meeting; stuckLong = a meeting open past
+// MEETING_STUCK_T without clearing. Tracking runs through meetings
+// regardless; only the install is gated (see tickLedgeExposure).
+function onewideMeetingState(mob) {
+  const ctx = mob._onewide;
+  if (!ctx) return { live: false, stuckLong: false };
+  let live = (ctx.yieldT ?? 0) > 0, stuckLong = false;
+  for (const [peer, m] of ctx.meetings ?? []) {
+    if (m?.active && peer?.alive) {
+      live = true;
+      if ((m.openT ?? 0) > MEETING_STUCK_T) stuckLong = true;
+    }
+  }
+  return { live, stuckLong };
+}
+
+// Escape-step preference tiers (the generic step-up/step-down door):
+// straight ahead in the prolongation of travel first (a dead-end
+// exit straight over the end wall, a drop straight down the rail's
+// continuation), then a clean perpendicular cardinal (flank exit),
+// then diagonals (corner sweeps), then backward. The legacy score
+// (flight/onward/marches) only breaks ties inside a tier. Applied
+// solely among candidates the caller has already deemed eligible —
+// preference never creates eligibility.
+function escapeTier(f) {
+  if (f.turn <= STEP_CLEAR_TURN) return 0;
+  if (f.turn > Math.PI - STEP_CLEAR_TURN) return 3;
+  const cardinal = Math.abs(Math.sin(f.yaw)) < 1e-9 || Math.abs(Math.cos(f.yaw)) < 1e-9;
+  return cardinal ? 1 : 2;
+}
+export function pickEscapeStep(mob, cands) {
+  let best = null, bestTier = Infinity, bestScore = -Infinity;
+  for (const f of cands) {
+    if (f.quality === "trap") continue;
+    const tier = escapeTier(f);
+    const score = (f.quality === "flight" ? 2 : 0) + f.onward * 0.5 + f.marches - f.d * 0.01;
+    if (tier < bestTier || (tier === bestTier && score > bestScore)) {
+      best = f; bestTier = tier; bestScore = score;
+    }
+  }
+  return best;
+}
+
+// Once an escape door takes a step out, the exploration episode is
+// over: forget every remembered lip, visit and draw, so a mob put
+// back into the same pocket (or simply returning to it) re-proves
+// stagnation like a fresh arrival instead of exiting again on stale
+// failures. The step trail (anti-orbit recency, expiring on its own)
+// and the ledge clock (monotone; stamps compare against it) survive.
+export function clearLedgeMemory(mob) {
+  mob._ledgeSeen?.clear();
+  mob._visits = [];
+  mob._visitDist = 0;
+  mob._stagnant = false;
+  mob._tinyPocket = false;
+  mob._sameLevelPocket = false;
+  mob._ledgeCands = null;
+  mob._ledgeCell = null;
+  mob._ledgeCellSince = mob._ledgeClock ?? 0;
+  mob._ledgeDraws?.clear();
+}
+
+// The generic escape step: install the preferred level change now,
+// for callers that have already decided the mob must get out (the
+// unstick ledger's last resort — its datum headings found nothing).
+// Same guards as every step draw (canStepDraw: nav/entry/passage
+// commitments still own the mob) plus the meeting gate (waived by
+// tiny pocket or a stuck-open meeting, as exposure), and the basin
+// rule (entry only as the sole candidate from a bounded pocket —
+// the unstick trip itself is the hard evidence of being blocked).
+export function tryEscapeStep(mob) {
+  if (!canStepDraw(mob) || isStepCommit(mob) || mob.hop || mob.liquid) return false;
+  if (!hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw) && !mobFloatDrive(mob)) return false;
+  const cands = scanStepAll(mob).filter((f) => f.quality !== "trap");
+  if (!cands.length) return false;
+  const meet = onewideMeetingState(mob);
+  if (meet.live && sameLevelPocket(mob, 32) !== true && !meet.stuckLong) return false;
+  const eligible = cands.filter((f) => f.quality !== "basin" ||
+    (cands.every((g) => g.quality === "basin") && sameLevelPocket(mob)));
+  const best = pickEscapeStep(mob, eligible);
+  if (!best) return false;
+  installStepCommit(mob, best, best.yaw);
+  clearLedgeMemory(mob);
+  return true;
+}
+
 // Stagnation tracker (the escape door): remembers validated edges
 // seen nearby and watches whether exploration actually stalls — cell
 // revisits inside VISIT_WINDOW while covering distance, or repeated
@@ -581,8 +713,12 @@ export function offerLevelChange(mob, rand = Math.random, ctx = {}) {
 // taking it, or a stuck episode at its lip). Mere transit alongside an
 // edge never counts: progress along the ground is not stagnation.
 // When stagnation is established, the best remembered present edge
-// (any quality but trap) is taken deterministically. Closed rails are
-// excluded (R10); violet/nav/commit passages never reach here
+// (any quality but trap) is taken deterministically — except basin
+// entries (-1 then +1), which need the hard unblock trigger below.
+// Closed rails are NOT excluded (a pacer there accumulates encounters
+// like open ground, meetings included); a live meeting/yield blocks
+// only the install, waived by tiny pocket or a stuck-open meeting
+// (gate below); violet/nav/commit passages never reach here
 // (canStepDraw). Scans run only on cell changes.
 export function tickLedgeExposure(mob, dt = 0, stuck = false, fairGame = true) {
   // The clock always advances (episode windows and draw cooldowns read
@@ -590,7 +726,7 @@ export function tickLedgeExposure(mob, dt = 0, stuck = false, fairGame = true) {
   // runs where a step draw could stand (fairGame, computed by the mover
   // beside the standing offer — same guards, one gate).
   mob._ledgeClock = (mob._ledgeClock ?? 0) + dt;
-  if (!fairGame || mob._onewide?.closed || !canStepDraw(mob) || isStepCommit(mob) || mob.hop || mob.liquid) {
+  if (!fairGame || !canStepDraw(mob) || isStepCommit(mob) || mob.hop || mob.liquid) {
     return false;
   }
   const held = hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw) || mobFloatDrive(mob);
@@ -621,41 +757,90 @@ export function tickLedgeExposure(mob, dt = 0, stuck = false, fairGame = true) {
     const windowDist = visits.length > 1
       ? visits[visits.length - 1].dist - visits[0].dist : 0;
     mob._stagnant = maxRepeat >= VISIT_REPEAT && windowDist >= 4;
+    // Pocket read for the basin door, refreshed with the scan (only
+    // worth its flood when a basin candidate actually stands here).
+    mob._sameLevelPocket = cands.some((f) => f.quality === "basin")
+      ? sameLevelPocket(mob) : false;
+    // Tiny-pocket read for the stagnation waiver below: revisiting a
+    // component of a few cells in a loop is itself the blocked proof
+    // (no disc-exit failure can ever register inside it). The small
+    // cap keeps ordinary ground (pen interiors included) out.
+    mob._tinyPocket = cands.length > 0 && mob._stagnant === true
+      ? sameLevelPocket(mob, 32) : false;
+    mob._ledgeCellSince = now;
+  }
+  // Stationary boxed proof: a mob that never leaves its cell (a 1x1
+  // pit — no revisit, no disc exit, and decide keeps resetting the
+  // stuck clock) still accumulates stuck failures at its lip, one per
+  // contact cooldown of dwell. Walking mobs change cells well inside
+  // the cooldown; holders never reach here (fairGame gate above).
+  let dwellStuck = false;
+  if (!scanNow && (cands?.length ?? 0) > 0 &&
+    now - (mob._ledgeCellSince ?? now) > LEDGE_CONTACT_COOL) {
+    dwellStuck = true;
+    mob._ledgeCellSince = now;
   }
   const present = new Set((cands ?? []).map(ledgeKey));
-  // Failed encounters: an edge that leaves the scan disc untaken, or a
-  // stuck episode at its lip (front hemisphere, spaced by cooldown).
+  // Failed encounters: an edge that leaves the scan disc untaken, a
+  // stuck episode at its lip, or a full cooldown spent dwelling in one
+  // cell with the edge standing (front hemisphere, spaced by cooldown).
   for (const [key, rec] of seen) {
     if (rec.present && !present.has(key)) rec.fails++;
     rec.present = present.has(key);
     if (now - rec.lastT > LEDGE_TTL) seen.delete(key);
   }
   if (!cands?.length) return false;
-  let best = null, bestScore = -Infinity;
-  // Basin/mound exits are last-class: taken only when no flight or
-  // ledge candidate stands present (the sole way to unblock).
+  const eligible = [];
+  // Mound exits (+1 then -1 over a 1-wide obstacle) are last-class:
+  // taken only when no flight or ledge candidate stands present.
   const hasPlainExit = cands.some((f) => f.quality === "flight" || f.quality === "ledge");
+  // Basin entries (-1 then +1) are stricter still: never a shortcut.
+  // The sole unblock below requires no other step exit of any quality
+  // standing present (mound included) on top of the pocket read.
+  const hasOtherExit = cands.some((f) =>
+    f.quality === "flight" || f.quality === "ledge" || f.quality === "mound");
+  // Meeting install gate: a live meeting/yield blocks the take while
+  // it is making its way — waived in a tiny pocket (a meeting there
+  // can never clear: bodies cannot pass) and once a meeting has
+  // stuck open past MEETING_STUCK_T. Geometry and meeting age decide,
+  // never the mob count: one mob and twenty take steps alike.
+  const meet = onewideMeetingState(mob);
+  const meetingWaived = mob._tinyPocket === true || meet.stuckLong;
   for (const f of cands) {
     const key = ledgeKey(f);
     let rec = seen.get(key);
     if (!rec) {
-      rec = { fails: 0, lastIncT: -1e9, lastT: now, present: true };
+      rec = { fails: 0, stuckFails: 0, lastIncT: -1e9, lastT: now, present: true };
       seen.set(key, rec);
     }
     rec.present = true;
     rec.lastT = now;
-    if (stuck && f.turn <= Math.PI / 2 && now - rec.lastIncT >= LEDGE_CONTACT_COOL) {
+    if ((stuck || dwellStuck) && f.turn <= Math.PI / 2 && now - rec.lastIncT >= LEDGE_CONTACT_COOL) {
       rec.fails++;
+      rec.stuckFails = (rec.stuckFails ?? 0) + 1;
       rec.lastIncT = now;
     }
-    const triggered = (mob._stagnant && rec.fails >= 1) || rec.fails >= LEDGE_FAIL_TAKE;
-    if (!triggered || f.quality === "trap") continue;
-    if ((f.quality === "basin" || f.quality === "mound") && hasPlainExit) continue;
-    const score = (f.quality === "flight" ? 2 : 0) + f.onward * 0.5 + f.marches - f.d * 0.01;
-    if (score > bestScore) { bestScore = score; best = { f, rec }; }
+    if (f.quality === "trap") continue;
+    if (f.quality === "basin") {
+      // Hard unblock only: sole step exit standing, bounded pocket, and
+      // the hard trigger (repeated failures incl. a stuck episode at
+      // the lip) — stagnation alone never enters a basin. Exiting one
+      // (chainStepCommit from the bottom) is untouched.
+      const hardTrigger = rec.fails >= LEDGE_FAIL_TAKE && (rec.stuckFails ?? 0) >= 1;
+      if (!hardTrigger || hasOtherExit || mob._sameLevelPocket !== true) continue;
+    } else {
+      const triggered = (mob._stagnant && rec.fails >= 1) || rec.fails >= LEDGE_FAIL_TAKE ||
+        (mob._stagnant && mob._tinyPocket === true);
+      if (!triggered) continue;
+      if (f.quality === "mound" && hasPlainExit) continue;
+    }
+    if (meet.live && !meetingWaived) continue;
+    eligible.push(f);
   }
   while (seen.size > 16) seen.delete(seen.keys().next().value);
-  if (!best) return false;
+  const chosen = pickEscapeStep(mob, eligible);
+  if (!chosen) return false;
+  const best = { f: chosen, rec: seen.get(ledgeKey(chosen)) ?? { fails: 0, stuckFails: 0, present: false } };
   // Revalidate on a fresh scan if this install comes from a cached
   // candidate (world edits since the cell scan).
   let cand = best.f;
@@ -664,11 +849,7 @@ export function tickLedgeExposure(mob, dt = 0, stuck = false, fairGame = true) {
     if (!cand || cand.quality === "trap") return false;
   }
   installStepCommit(mob, cand, cand.yaw);
-  best.rec.fails = 0;
-  best.rec.present = false;
-  mob._visits = [];
-  mob._visitDist = 0;
-  mob._stagnant = false;
+  clearLedgeMemory(mob);
   return true;
 }
 
@@ -693,9 +874,11 @@ export function noteLedgeFailure(mob) {
   const key = ledgeKey(best);
   let rec = seen.get(key);
   if (!rec) {
-    rec = { fails: 0, lastIncT: -1e9, lastT: now, present: true };
+    rec = { fails: 0, stuckFails: 0, lastIncT: -1e9, lastT: now, present: true };
     seen.set(key, rec);
   }
+  // A datum refusal is a failed encounter, not a stuck episode: it
+  // counts toward the total, never toward the basin hard trigger.
   rec.fails++;
   rec.lastIncT = now;
   rec.lastT = now;

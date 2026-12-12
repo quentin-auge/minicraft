@@ -10,6 +10,7 @@ import {
   isOnewideCell, prepareOnewide, onewideMeeting, onewidePeers, onewideYield, onewideGhost, YIELD_T, GHOST_T,
 } from "../../../src/mobs/onewide.js";
 import { peerPenAt, peerStepOk } from "../../../src/mobs/mover.js";
+import { mobMode } from "../../../src/mobs/modes.js";
 import { runScene, makeFarmMob } from "./audit/harness.mjs";
 import { ONEWIDE_SHAPES, placeOnShape } from "./audit/scenes.mjs";
 
@@ -292,6 +293,96 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
   }
   console.log("PASS onewide-t-junction");
 }
+// --- rail exit: a closed rail is exitable through the exposure door.
+// Corridor floor y=1, flank walls one block higher (tops y=2: a mound
+// crossing to the outer ground at y=1), dead-end caps both ends. Two
+// opposed pacers accumulate encounters between meetings; one of them
+// eventually installs a step off the rail over a flank and gets out.
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-30, 0, -30, 32, 0, 30, STONE); // outer ground, tops y=1
+  fill(-7, 1, -1, 7, 1, -1, STONE); // flank walls, tops y=2
+  fill(-7, 1, 1, 7, 1, 1, STONE);
+  fill(-7, 1, 0, -7, 1, 0, STONE); // dead-end caps
+  fill(7, 1, 0, 7, 1, 0, STONE);
+  const a = mob("pig", -4.5, 0.5, Math.PI / 2, 21), b = mob("cow", 4.5, 0.5, -Math.PI / 2, 22);
+  let sawStepOut = false, maxOff = 0;
+  tickN([a, b], 3600, () => {
+    for (const m of [a, b]) {
+      maxOff = Math.max(maxOff, Math.abs(m.pos.z - 0.5));
+      if (m.roam?.step === true && Math.abs(m.pos.z - 0.5) > 0.9) sawStepOut = true;
+      assert.ok(Number.isFinite(m.pos.x) && m.pos.y >= 1 - 1e-3 && m.pos.y <= 2.6,
+        `rail-exit: mob stays on the built levels (y=${m.pos.y.toFixed(2)})`);
+    }
+  });
+  assert.ok(sawStepOut, "rail-exit: a mob steps off the rail over a flank (step commit off-row)");
+  assert.ok(maxOff > 1.4, "rail-exit: a mob gets fully off the rail row");
+  console.log("PASS onewide-rail-exit");
+}
+// --- trench pocket: a lone mob at the bottom of a 1-deep trench in
+// flat ground (1x1 pit and 2x1/3x1 slots) steps back out to rim level.
+// The 2-3 cell cases pace a servo lane (open member, never `closed` as
+// a lone mob); the 1x1 case never changes cell at all — both must
+// accumulate exposure encounters and take the rim step.
+{
+  for (const len of [1, 2, 3]) {
+    resetWorld("over");
+    setDimension("over");
+    fill(-30, 0, -30, 32, 1, 30, STONE); // ground tops y=2
+    fill(0, 1, 0, len - 1, 1, 0, AIR); // trench bottoms y=1
+    const m = mob("pig", 0.5, 0.5, Math.PI / 2, 30 + len);
+    let sawStep = false, exited = false;
+    tickN([m], 3600, () => {
+      if (m.roam?.step === true) sawStep = true;
+      const cx = Math.floor(m.pos.x), cz = Math.floor(m.pos.z);
+      const inTrench = cx >= 0 && cx < len && cz === 0 && Math.abs(m.pos.y - 1) < 0.01;
+      if (!inTrench && Math.abs(m.pos.y - 2) < 0.1) exited = true;
+    });
+    assert.ok(sawStep, `trench-${len}x1: a step commit installs out of the trench`);
+    assert.ok(exited, `trench-${len}x1: the lone mob steps back out to rim level`);
+  }
+  console.log("PASS onewide-trench-pocket");
+}
+// --- trench put-back: a lone mob that stepped out of a 2x1 trench,
+// placed back inside, forgets the episode — no stale failure re-takes
+// the rim immediately; it re-proves stagnation, then exits again (the
+// expiring step trail may steer it to another lip, never a life ban).
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-30, 0, -30, 32, 1, 30, STONE); // ground tops y=2
+  fill(0, 1, 0, 1, 1, 0, AIR); // trench bottoms y=1
+  const m = mob("pig", 0.5, 0.5, Math.PI / 2, 32);
+  const phase = (label) => {
+    let escaped = false, firstStep = -1, clearedAtTake = false;
+    const climbModes = new Set();
+    tickN([m], 3600, (t) => {
+      if (firstStep < 0 && m.roam?.step === true) {
+        firstStep = t;
+        clearedAtTake = (m._ledgeSeen?.size ?? 0) === 0 && (m._visits?.length ?? 0) === 0;
+      }
+      if (m.pos.y > 1.05 && m.pos.y < 1.95) climbModes.add(mobMode(m));
+      const cx = Math.floor(m.pos.x), cz = Math.floor(m.pos.z);
+      const inTrench = cx >= 0 && cx < 2 && cz === 0 && Math.abs(m.pos.y - 1) < 0.01;
+      if (!inTrench && Math.abs(m.pos.y - 2) < 0.1) escaped = true;
+    });
+    assert.ok(escaped, `trench-putback ${label}: the mob steps back out to rim level`);
+    assert.ok(climbModes.has("step") && ![...climbModes].some((mm) => mm === "hop"),
+      `trench-putback ${label}: the climb reads step (yellow), never hop (got ${[...climbModes].join(",")})`);
+    return { firstStep, clearedAtTake };
+  };
+  const p1 = phase("first");
+  assert.ok(p1.clearedAtTake, "trench-putback first: the exit forgets all remembered lips and visits");
+  m.pos.x = 0.5; m.pos.y = 1; m.pos.z = 0.5;
+  m.vel.x = 0; m.vel.y = 0; m.vel.z = 0;
+  m.lane = null; m.roam = null; m.followLine = null;
+  m.yaw = Math.PI / 2; m.yawTarget = Math.PI / 2; m.stuckT = 0;
+  const p2 = phase("put-back");
+  assert.ok(p2.firstStep > 30, `trench-putback put-back: no stale-memory instant re-take (first step @${p2.firstStep})`);
+  assert.ok(p2.clearedAtTake, "trench-putback put-back: the second exit forgets again");
+  console.log("PASS onewide-trench-putback");
+}
 // --- R1 flat: a drop of any depth reads as a flank (no maxDrop rule in
 // the topology), so muret tops and wall+drop strips are 1-wide exactly
 // like tunnels; a lane between 1-high murets stays 1-wide.
@@ -320,7 +411,8 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
   console.log("PASS onewide-r1-flat");
 }
 // --- muret-top rail: two mobs on a 1-high muret form a closed rail
-// (servo lane + meetings on the faîte).
+// (servo lane + meetings on the faîte), and a pacer eventually steps
+// off the top to the ground between meetings.
 {
   resetWorld("over");
   setDimension("over");
@@ -328,10 +420,11 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
   fill(-6, 1, 0, 6, 1, 0, STONE); // muret tops y=2
   const a = makeFarmMob("pig", -3.5, 2, 0.5, Math.PI / 2, 42); a.target = null;
   const b = makeFarmMob("cow", 3.5, 2, 0.5, -Math.PI / 2, 43); b.target = null;
-  let sawClosedLane = false, sawMeeting = false;
+  let sawClosedLane = false, sawMeeting = false, exited = false;
   tickN([a, b], 3600, () => {
     for (const m of [a, b]) {
       if (m.lane && m._onewide?.closed) sawClosedLane = true;
+      if (Math.abs(m.pos.y - 1) < 0.01 && Math.abs(m.pos.z - 0.5) > 0.9) exited = true;
       assert.ok(Number.isFinite(m.pos.x) && m.pos.y >= 1 - 1e-3 && m.pos.y <= 2.6,
         `muret-rail: mob stays on built levels (y=${m.pos.y.toFixed(2)})`);
     }
@@ -339,7 +432,51 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
   });
   assert.ok(sawClosedLane, "muret-rail: the faîte engages the closed-rail servo lane");
   assert.ok(sawMeeting, "muret-rail: two pacers meet on the faîte");
+  assert.ok(exited, "muret-rail: a pacer eventually steps off the top to the ground");
   console.log("PASS onewide-muret-rail");
+}
+// --- trench with two mobs: a live meeting in a 2-cell pocket never
+// clears (bodies cannot pass), yet both mobs abandon independently
+// through the tiny-pocket waiver — same geometry, same steps as alone.
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-30, 0, -30, 32, 1, 30, STONE);
+  fill(0, 1, 0, 1, 1, 0, AIR);
+  const a = mob("pig", 0.5, 0.5, Math.PI / 2, 61), b = mob("pig", 1.5, 0.5, -Math.PI / 2, 62);
+  const out = new Set();
+  tickN([a, b], 3600, () => {
+    for (const m of [a, b]) {
+      const cx = Math.floor(m.pos.x), cz = Math.floor(m.pos.z);
+      if (!((cx === 0 || cx === 1) && cz === 0) && Math.abs(m.pos.y - 2) < 0.1) out.add(m);
+    }
+  });
+  assert.ok(out.has(a) && out.has(b), "trench-2mobs: both mobs abandon the trench independently");
+  console.log("PASS onewide-trench-two-mobs");
+}
+// --- muret re-take: a mob that stepped down a height-2 muret via its
+// side step, put back on top (same mob, trail intact), steps down
+// again once the trail entry expires — no life-long ban on a sole exit.
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-30, 0, -30, 32, 0, 30, STONE); // ground tops y=1
+  fill(-6, 1, 0, 6, 2, 0, STONE); // muret tops y=3
+  fill(0, 1, 1, 0, 1, 1, STONE); // side step tops y=2
+  const m = makeFarmMob("pig", -3.5, 3, 0.5, Math.PI / 2, 71);
+  m.target = null;
+  const phase = (label) => {
+    let escaped = false;
+    tickN([m], 3600, () => { if (Math.abs(m.pos.y - 1) < 0.01) escaped = true; });
+    assert.ok(escaped, `muret-retake ${label}: the mob steps down to the ground`);
+  };
+  phase("first");
+  m.pos.x = -3.5; m.pos.y = 3; m.pos.z = 0.5;
+  m.vel.x = 0; m.vel.y = 0; m.vel.z = 0;
+  m.lane = null; m.roam = null; m.followLine = null;
+  m.yaw = Math.PI / 2; m.yawTarget = Math.PI / 2; m.stuckT = 0;
+  phase("put-back");
+  console.log("PASS onewide-muret-retake");
 }
 // --- lone muret top: a single mob on a 1-high muret is an OPEN member
 // (never closed, <2 census) yet the servo lane still engages on the

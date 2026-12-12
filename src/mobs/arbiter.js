@@ -66,7 +66,11 @@ function freshKey(mob, pipe) {
 export const OWNER_SPECS = [
   { key: "blast", category: "interrupt", rank: 0, test: (m) => !!m._blast },
   { key: "carried", category: "interrupt", rank: 0, test: (m) => !!(m._carried || m._riding) },
-  { key: "hop", category: "interrupt", rank: 0, test: (m) => !!m.hop },
+  // A step-climb hop (mover dock-and-hop for a step commit, flagged
+  // stepClimb) is part of the step commit, not an interrupt: it reads
+  // as step below, so the climb keeps the step label/tint. Shore hops
+  // keep the hop label.
+  { key: "hop", category: "interrupt", rank: 0, test: (m) => !!m.hop && m.hop.stepClimb !== true },
   { key: "liquid-column", category: "engaged", rank: 0, holds: true, test: (m) => !!m.liquid },
   {
     key: "frozen", category: "engaged", rank: 0, holds: true,
