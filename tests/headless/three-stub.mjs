@@ -5,6 +5,7 @@
 export class Vector3 {
   constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
   set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+  setScalar(s) { this.x = s; this.y = s; this.z = s; return this; }
   copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
   clone() { return new Vector3(this.x, this.y, this.z); }
   add(v) { this.x += v.x; this.y += v.y; this.z += v.z; return this; }
@@ -59,6 +60,7 @@ dummy.prototype.remove = function () { return this; };
 dummy.prototype.dispose = function () {};
 dummy.prototype.setUsage = function () { return this; };
 dummy.prototype.updateMatrixWorld = function () {};
+dummy.prototype.updateMatrix = function () {};
 dummy.prototype.setFromMatrixColumn = function () { return this; };
 dummy.prototype.setAttribute = function () { return this; };
 dummy.prototype.setIndex = function () { return this; };
@@ -66,12 +68,26 @@ dummy.prototype.getAttribute = function () { return { array: new Float32Array(0)
 dummy.prototype.computeVertexNormals = function () {};
 dummy.prototype.computeBoundingSphere = function () {};
 
-class DummyGeometry extends dummy {}
+class DummyGeometry extends dummy {
+  constructor() { super(); this.attributes = {}; }
+  setAttribute(name, attr) { this.attributes[name] = attr; return this; }
+  getAttribute(name) { return this.attributes[name]; }
+  setDrawRange() {}
+}
 class DummyMaterial extends dummy {}
-class DummyObject extends dummy {}
+class DummyObject extends dummy {
+  constructor() {
+    super();
+    this.position = new Vector3();
+    this.rotation = new Euler();
+    this.scale = new Vector3(1, 1, 1);
+  }
+}
 class DummyLight extends dummy {}
 class DummyMesh extends dummy {}
-class DummyPoints extends dummy {}
+class DummyPoints extends dummy {
+  constructor(geo, mat) { super(); this.geometry = geo; this.material = mat; }
+}
 class DummySprite extends dummy {}
 
 export const Scene = DummyObject;
@@ -94,14 +110,19 @@ export const SphereGeometry = DummyGeometry;
 export const BufferGeometry = DummyGeometry;
 export const InstancedMesh = class extends DummyMesh {
   constructor(geo, mat, n) { super(); this.geometry = geo; this.material = mat; this.count = n; this.instanceMatrix = { array: new Float32Array(n * 16), needsUpdate: false, setUsage() {} }; this.frustumCulled = true; }
+  setMatrixAt() {}
+  getMatrixAt() {}
 };
 export const MeshBasicMaterial = DummyMaterial;
 export const MeshLambertMaterial = DummyMaterial;
 export const PointsMaterial = DummyMaterial;
 export const SpriteMaterial = DummyMaterial;
 export const ShaderMaterial = DummyMaterial;
-export const BufferAttribute = dummy;
-export const Float32BufferAttribute = dummy;
+class DummyBufferAttribute extends dummy {
+  constructor(array, itemSize) { super(); this.array = array; this.itemSize = itemSize; this.needsUpdate = false; }
+}
+export const BufferAttribute = DummyBufferAttribute;
+export const Float32BufferAttribute = DummyBufferAttribute;
 export const Matrix4 = dummy;
 export const CanvasTexture = dummy;
 export const Sphere = dummy;

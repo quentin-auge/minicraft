@@ -2010,8 +2010,9 @@ export function tickChain(now, refresh) {
 // batch, so a mass chain stays O(1) draw calls (particles are hard-capped in
 // the backend).
 function spawnBlastFxBatch(centers, kind) {
-  spawnFlashBatch({ centers, life: 0.28, size: 1, growth: 4.2 });
-  spawnBurstBatch({ centers, count: kind.burst });
+  // fogOff like the mega shells: a fogged flash reads black on the space sky.
+  spawnFlashBatch({ centers, life: 0.28, size: 1, growth: 4.2, fogOff: true });
+  spawnBurstBatch({ centers, count: kind.burst, fogOff: true });
 }
 
 function spawnBlastFx(x, y, z, kind) {
@@ -2019,8 +2020,8 @@ function spawnBlastFx(x, y, z, kind) {
     kind.spawnBlastFx(x, y, z, kind);
     return;
   }
-  spawnFlash({ x: x + 0.5, y: y + 0.5, z: z + 0.5 });
-  spawnBurst({ x: x + 0.5, y: y + 0.5, z: z + 0.5, count: kind.burst });
+  spawnFlash({ x: x + 0.5, y: y + 0.5, z: z + 0.5, fogOff: true });
+  spawnBurst({ x: x + 0.5, y: y + 0.5, z: z + 0.5, count: kind.burst, fogOff: true });
 }
 
 // Carve one normal blast: clears the crater and queues neighbour TNT,

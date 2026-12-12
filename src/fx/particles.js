@@ -66,6 +66,9 @@ export function spawnBurst(o) {
     // Compositing band: the caller's own ladder (see src/render/orders.js).
     // Unset keeps the default (foreground draws on the top band).
     renderOrder = undefined,
+    // Fog-free read at any range (normal TNT blasts: a fogged flash turns
+    // to the fog colour, pure black against the space sky).
+    fogOff = false,
     // Optional normalized launch axis. spread is the cone half-angle in radians.
     direction = null, spread = 0.35,
     // Base velocity inheritance: added to every particle so the cloud
@@ -77,7 +80,7 @@ export function spawnBurst(o) {
   // and settle). Match on capacity plus the material signature — visuals
   // identical, only the allocation disappears. Bounded, scene-agnostic
   // (re-added to the live scene on spawn).
-  const sig = size + "|" + (additive ? 1 : 0) + "|" + (foreground ? 1 : 0);
+  const sig = size + "|" + (additive ? 1 : 0) + "|" + (foreground ? 1 : 0) + "|" + (fogOff ? 1 : 0);
   const pooled = takePooledBurst(count, sig);
   const positions = pooled ? pooled.positions : new Float32Array(count * 3);
   const colors = pooled ? pooled.colors : new Float32Array(count * 3);
@@ -152,7 +155,7 @@ export function spawnBurst(o) {
     geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
     mat = new THREE.PointsMaterial({
       size, vertexColors: true, transparent: true, depthWrite: false,
-      depthTest: !foreground,
+      depthTest: !foreground, fog: !fogOff,
       blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
     });
     pts = new THREE.Points(geo, mat);
@@ -247,7 +250,7 @@ export function spawnBurstBatch(o) {
   const {
     centers, count = 64, life = 0.8, size = 0.18, gravity = 22, additive = true,
     color = [1, 0.6, 0.15], variance = [0, 0.4, 0.2],
-    speedMin = 4, speedMax = 12, up = 3, foreground = false,
+    speedMin = 4, speedMax = 12, up = 3, foreground = false, fogOff = false,
     directions = null, spread = 0.45,
     // Base velocity inheritance, as in spawnBurst.
     baseVel = null,
@@ -263,7 +266,7 @@ export function spawnBurstBatch(o) {
   } = o;
   const n = Math.min(centers.length * count, BURST_BATCH_MAX);
   if (n <= 0) return;
-  const sig = size + "|" + (additive ? 1 : 0) + "|" + (foreground ? 1 : 0);
+  const sig = size + "|" + (additive ? 1 : 0) + "|" + (foreground ? 1 : 0) + "|" + (fogOff ? 1 : 0);
   const pooled = takePooledBatch(n, sig);
   const positions = pooled ? pooled.positions : new Float32Array(n * 3);
   const colors = pooled ? pooled.colors : new Float32Array(n * 3);
@@ -347,7 +350,7 @@ export function spawnBurstBatch(o) {
   }
   const mat = pooled ? pooled.mat : new THREE.PointsMaterial({
     size, vertexColors: true, transparent: true, depthWrite: false,
-    depthTest: !foreground,
+    depthTest: !foreground, fog: !fogOff,
     blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
   });
   const pts = pooled ? pooled.pts : new THREE.Points(geo, mat);
@@ -1231,7 +1234,12 @@ export function prewarmBursts() {
   // frame. Same pixels — only the allocation disappears.
   spawnBurst({ x: 0.5, y: -100, z: 0.5, count: 14, life: 0.05, size: 0.22, gravity: 22, additive: true, direction: [0, -1, 0], speedMin: 1, speedMax: 3, up: 0 });
   spawnBurstBatch({ centers: [[0.5, -100, 0.5]], directions: [[0, -1, 0]], count: 1, life: 0.05 });
+  // Fog-free variants (normal TNT blasts): separate pooled materials, so
+  // the first distant blast pays no program link either.
+  spawnBurst({ ...seed, additive: true, fogOff: true });
+  spawnBurstBatch({ centers: [[0.5, -100, 0.5]], count: 1, life: 0.05, fogOff: true });
   spawnFlash({ x: 0.5, y: -100, z: 0.5, life: 0.05 });
+  spawnFlashBatch({ centers: [[0.5, -100, 0.5]], life: 0.05, fogOff: true });
   spawnDebris({ x: 0.5, y: -100, z: 0.5, R: 1, count: 1, life: 0.05 });
 }
 let lastDenseEnd = -1;
@@ -1331,11 +1339,11 @@ export function spawnFireballBatch(o) {
 // one draw call instead of one Mesh each. Grows in place, fades as a unit.
 export function spawnFlashBatch(o) {
   if (!sceneRef) return;
-  const { centers, color = 0xffdd77, life = 0.28, size = 1, growth = 4.2, renderOrder = undefined, baseVel = null } = o;
+  const { centers, color = 0xffdd77, life = 0.28, size = 1, growth = 4.2, renderOrder = undefined, baseVel = null, fogOff = false } = o;
   if (!centers.length) return;
   const mesh = new THREE.InstancedMesh(
     sharedFlashGeo(),
-    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95, depthWrite: false }),
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95, depthWrite: false, fog: !fogOff }),
     centers.length
   );
   mesh.frustumCulled = false;
