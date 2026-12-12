@@ -1,9 +1,29 @@
 // Arbitration table (three-free): the ONE place that decides who owns a
 // mob right now, what avoidance rank the group planner gives it, and
-// which commits block which draws. The mover's drives never branch on
-// the label; they consult the predicates here (passageCommit,
-// canStepDraw, holdsProgress) so the label, the rank and the guards
-// cannot drift apart. Adding a mode is one spec entry below.
+// which commits block which draws. Every predicate the mover consults
+// (canStepDraw, commitOwnsLevel, holdsProgress, rankOf, ownerOf) is
+// derived from the spec fields below, so label, rank and guards cannot
+// drift apart. Adding a mode is one spec entry.
+//
+// Spec fields:
+//   key          displacement label (debug tint + audit)
+//   test         intent fields only (plus derived flags the mover
+//                refreshes each tick for paint/tests)
+//   category     execution tier in the tick cascade:
+//                interrupt > engaged > lane > maneuver > free > support
+//   rank         avoidance tier for the group planner (forecast.js);
+//                -1 = moving wall (red rail, never planned), 0 = free.
+//                rankOf resolves by RANK_PRECEDENCE, not label order:
+//                nav outranks every lane, red rails are obstacles, and
+//                a laned touch ride (blue) ranks BELOW its entry commit
+//                so guided rides detach like pure blues.
+//   rankWhen     optional narrowing of `rank` (systematic passage notes
+//                and fresh-leave windows ride on passage/step specs)
+//   ownsLevel    this owner may cross a dry level change mid-commit
+//   holds        legitimate hold: the unstick ledger must not trip
+//   blocksStep   a live owner of this kind forbids a step draw
+//                (canStepDraw); passage narrows it via blocksStepWhen
+//                to commit-bearing crossings only.
 //
 // Semantics kept deliberately split where the old code conflated them:
 //   - passage LABEL: any live 2-wide geometry reads orange (commit-
@@ -13,8 +33,8 @@
 //     A systematic note (noteCrossing) is geometry-only: it never
 //     steers, so it must not block a step draw or hold a planner tier.
 //   - The universal unstick (unstick.js) outranks every intent below:
-//     step/smooth/entry are NOT in holdsProgress — their local stall
-//     rules fire first in practice, but the ledger is the last word.
+//     step/smooth/entry are NOT holds — their local stall rules fire
+//     first in practice, but the ledger is the last word.
 import { ENTRY_COOL_T, LEAVE_FRESH_T } from "./corridor.js";
 
 // A commit-bearing 2-wide crossing (violet arrival or capture). The
@@ -38,52 +58,83 @@ function freshKey(mob, pipe) {
     (mob.entryCoolKey ?? "").includes(pipe);
 }
 
-// Owner specs, strongest first — the single order behind the label.
-// `test` reads intent fields only (plus the derived flags the mover
-// refreshes each tick for paint/tests). Support states (swim/air) sit
-// below every laned/nav owner, exactly as the old classifier had them.
+// Owner specs, strongest label first — the single order behind the label,
+// the rank resolution, and every guard below. Support states
+// (swim/air) sit below every laned/nav owner, exactly as the old
+// classifier had them; they are states of the support physics, not
+// pilots, and rank 0 like free roam.
 export const OWNER_SPECS = [
-  { key: "blast", test: (m) => !!m._blast },
-  { key: "carried", test: (m) => !!(m._carried || m._riding) },
-  { key: "hop", test: (m) => !!m.hop },
-  { key: "liquid-column", test: (m) => !!m.liquid },
+  { key: "blast", category: "interrupt", rank: 0, test: (m) => !!m._blast },
+  { key: "carried", category: "interrupt", rank: 0, test: (m) => !!(m._carried || m._riding) },
+  { key: "hop", category: "interrupt", rank: 0, test: (m) => !!m.hop },
+  { key: "liquid-column", category: "engaged", rank: 0, holds: true, test: (m) => !!m.liquid },
   {
-    key: "frozen",
+    key: "frozen", category: "engaged", rank: 0, holds: true,
     test: (m) => (m._soakDwell ?? 0) > 0 || m._soakFace === true || m._soakPivot === true,
   },
-  { key: "entry", test: (m) => m.roam?.entry === true },
+  { key: "entry", category: "engaged", rank: 2, ownsLevel: true, blocksStep: true, test: (m) => m.roam?.entry === true },
   // Orange over any ride: commit-bearing passage, systematic note, or
   // the derived geometry flag (a ride still inside after a close).
-  { key: "passage", test: (m) => passageHeld(m) || !!m.inPassage },
-  { key: "step", test: (m) => isStepIntent(m) },
+  // Rank/level/step-blocking narrow to the intent, never the note.
   {
-    key: "yield",
+    key: "passage", category: "engaged", rank: 4, ownsLevel: true,
+    rankWhen: (m) => passageCommit(m) || (m.inPassage === true && m.passage == null) || freshKey(m, "|2:"),
+    blocksStepWhen: (m) => passageCommit(m),
+    test: (m) => passageHeld(m) || !!m.inPassage,
+  },
+  {
+    key: "step", category: "engaged", rank: 3, ownsLevel: true, test: (m) => isStepIntent(m),
+    rankWhen: (m) => isStepIntent(m) || freshKey(m, "|1:"),
+  },
+  {
+    key: "yield", category: "lane", rank: 0, holds: true,
     test: (m) => (m._onewide?.yieldT ?? 0) > 0 && !!m._onewide?.yieldFrom,
   },
-  { key: "rail", test: (m) => !!m.lane && m.followLine?.touch !== true },
-  { key: "ride", test: (m) => !!m.lane },
-  { key: "nav", test: (m) => !!m.nav },
-  { key: "swim", test: (m) => !!m._wasFloating },
-  { key: "air", test: (m) => (m.vel?.y ?? 0) < -0.5 },
-  { key: "turnaway", test: (m) => (m._turnAway ?? 0) > 0 },
-  { key: "detour", test: (m) => !!m._detour },
-  { key: "smooth", test: (m) => m.roam?.smooth === true },
-  { key: "roam", test: (m) => m.roam?.mode === "commit" },
+  { key: "rail", category: "lane", rank: -1, test: (m) => !!m.lane && m.followLine?.touch !== true },
+  { key: "ride", category: "lane", rank: 1, test: (m) => !!m.lane },
+  { key: "nav", category: "engaged", rank: 5, ownsLevel: true, blocksStep: true, test: (m) => !!m.nav },
+  { key: "swim", category: "support", rank: 0, test: (m) => !!m._wasFloating },
+  { key: "air", category: "support", rank: 0, test: (m) => (m.vel?.y ?? 0) < -0.5 },
+  { key: "turnaway", category: "maneuver", rank: 0, ownsLevel: true, test: (m) => (m._turnAway ?? 0) > 0 },
+  { key: "detour", category: "maneuver", rank: 0, ownsLevel: true, test: (m) => !!m._detour },
+  { key: "smooth", category: "engaged", rank: 4, ownsLevel: true, test: (m) => m.roam?.smooth === true },
+  {
+    // Ordinary roam commit; the escape/ghost/soak sub-flags are
+    // route-validated commits that own their level crossing.
+    key: "roam", category: "free", rank: 0,
+    ownsLevelWhen: (m) => m.roam?.escape === true || m.roam?.nav === true ||
+      m.roam?.soak === true || m.roam?.ghost === true,
+    test: (m) => m.roam?.mode === "commit",
+  },
 ];
 
 export const OWNER_KEYS = [...OWNER_SPECS.map((s) => s.key), "wander"];
 
+// All specs whose intent test fires on this mob, strongest label first.
+export function matchingSpecs(mob) {
+  return OWNER_SPECS.filter((s) => s.test(mob));
+}
+
+// The label spec of a mob (null = wander fallback).
+export function specOf(mob) {
+  return OWNER_SPECS.find((s) => s.test(mob)) ?? null;
+}
+
 // The displacement owner of a mob right now (label + audit read this;
 // steering reads the predicates below, never the label).
 export function ownerOf(mob) {
-  for (const s of OWNER_SPECS) if (s.test(mob)) return s.key;
-  return "wander";
+  return specOf(mob)?.key ?? "wander";
 }
 
+const specByKey = new Map(OWNER_SPECS.map((s) => [s.key, s]));
+const flagOn = (spec, mob, field, whenField) =>
+  spec?.[field] === true || (typeof spec?.[whenField] === "function" && spec[whenField](mob));
+
 // Yellow draws only with no other commit owning the mob: violet,
-// a commit-bearing 2-wide crossing, or a latched plan.
+// a commit-bearing 2-wide crossing, or a latched plan — exactly the
+// specs carrying blocksStep (passage narrowed to its intent).
 export function canStepDraw(mob) {
-  return mob.roam?.entry !== true && !passageCommit(mob) && mob.nav == null;
+  return !matchingSpecs(mob).some((s) => flagOn(s, mob, "blocksStep", "blocksStepWhen"));
 }
 
 // Level ownership: the ONE list of commits allowed to cross a dry level
@@ -94,11 +145,8 @@ export function canStepDraw(mob) {
 // its targets validate ground-flat and its drive carries the datum gate
 // (step.js groundStepOk). `latched` is the roamStep plan/pin flag.
 export function commitOwnsLevel(mob, latched = false) {
-  const c = mob.roam;
-  return latched === true || c?.step === true || c?.entry === true ||
-    c?.escape === true || c?.detour === true || c?.smooth === true ||
-    c?.nav === true || c?.soak === true || c?.ghost === true || mob.nav != null ||
-    mob._detour === true || (mob._turnAway ?? 0) > 0 || mob.passage != null;
+  if (latched === true) return true;
+  return matchingSpecs(mob).some((s) => flagOn(s, mob, "ownsLevel", "ownsLevelWhen"));
 }
 
 // Legitimate holds the progress ledger must not trip on: soak freeze,
@@ -106,37 +154,28 @@ export function commitOwnsLevel(mob, latched = false) {
 // until its yields fail). Everything else — step, smooth, entry — is
 // covered by its own stall rule first, with unstick as last word.
 export function holdsProgress(mob) {
-  if ((mob._soakDwell ?? 0) > 0 || mob._soakFace === true || mob._soakPivot === true) return true;
-  if (mob.liquid != null) return true;
-  const ow = mob._onewide;
-  return (ow?.yieldT ?? 0) > 0 && !!ow?.yieldFrom;
+  return matchingSpecs(mob).some((s) => s.holds === true);
 }
 
-// Avoidance rank behind the group planner (forecast.js): one total
-// order, read live every planning tick. RED rails are moving-wall
-// obstacles only (-1, never planned); JAUNE 2-wide threads hold (4);
-// SORTIE-1 exits and staircase flights hold (3); VIOLET is the unlaned
-// entry commit only (2); BLUE covers every laned touch ride (1) —
-// including entry-carrying guided rides, which detach like pure blues;
-// FREE roam is 0. A systematic geometry note holds no tier: it falls
-// through to whatever its lane/commit reads.
+// Rank resolution order (NOT label order): nav (5) plans first and
+// holds its line; a red rail (-1) is a moving-wall obstacle that never
+// plans; then JAUNE holders (4), staircase flights and fresh 1-wide
+// exits (3), laned touch rides (1 — guided entry rides included, they
+// detach like pure blues), and only then a pure violet commit (2).
+// Anything unmatched ranks 0 (free roam). A systematic geometry note
+// holds no tier: its rankWhen stays dark and it falls through.
+const RANK_PRECEDENCE = ["nav", "rail", "passage", "smooth", "step", "ride", "entry"];
+
 export function rankOf(mob) {
-  // A mob on a plan is the top tier: it holds its line and everybody
-  // else yields to it (the forecast plans it first).
-  if (mob.nav) return 5;
-  const laned = mob.lane != null;
-  const blue = mob.followLine?.touch === true && laned;
-  const red = laned && mob.followLine?.touch !== true;
-  if (red) return -1;
-  // JAUNE: a commit-bearing passage, a ride still threading geometry
-  // after its lifecycle closed (inPassage with no record), a locked
-  // smooth line, or a fresh 2-wide leave inside the fresh window.
-  if (passageCommit(mob) || (mob.inPassage === true && mob.passage == null) ||
-    mob.roam?.smooth === true || freshKey(mob, "|2:")) return 4;
-  // A staircase flight owns its level change (3, like a 1-wide exit).
-  if (isStepIntent(mob)) return 3;
-  if (freshKey(mob, "|1:")) return 3;
-  if (blue || mob.wallFollow === true) return 1;
-  if (mob.roam?.entry === true) return 2;
+  const matched = new Set(matchingSpecs(mob).map((s) => s.key));
+  for (const key of RANK_PRECEDENCE) {
+    const spec = specByKey.get(key);
+    const whenOk = typeof spec.rankWhen !== "function" || spec.rankWhen(mob);
+    // A fresh-leave window ranks even with no live step/passage intent:
+    // rankWhen alone (step/passage specs) is enough to hold the tier.
+    if ((matched.has(key) && whenOk) || (!matched.has(key) && spec.rankWhen?.(mob) === true)) {
+      return spec.rank;
+    }
+  }
   return 0;
 }

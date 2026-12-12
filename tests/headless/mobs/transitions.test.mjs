@@ -1,23 +1,15 @@
-// Contact lottery for air <-> water <-> liquid transitions: weighted draws
-// (60/20/20 dry-water allow/ride/ignore and water->low shore
-// exit/ride/ignore, 50/50 water->high wall ride/ignore, 100%
-// open-air exit), one draw per contact (rising edge + TRANS_COOL), frontal
-// contacts only (flank grazes keep the legacy latch), water draws
-// dry-approach only for the lottery, and flooded 1-wide tunnels / 2-wide
-// doors detected by the unified liquid-blind entry scan.
+// Deterministic air <-> water <-> liquid transitions (transitions.js
+// deleted): reachable surface-level water is entered, a validated low
+// shore is hopped out of, high walls are rounded along their bearing,
+// tall columns/lids belong to liquidcolumn.js, and flooded 1-wide
+// tunnels / 2-wide doors are detected by the unified liquid-blind
+// entry scan. No draws, no vetoes: geometry decides.
 import assert from "node:assert/strict";
 import { AIR, STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles, floatTargetY } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob, aabbIntersectsSolid } from "../../../src/mobs/mover.js";
-import { liquidSurface } from "../../../src/mobs/step.js";
-import {
-  TRANS_COOL, MAX_REROLLS,
-  drawIndex, drawWithRerolls,
-  resolveDryWaterContact, resolveShoreLow, resolveShoreHigh,
-  coolReady, contactKey, transitionTick, tickTransitionTimers,
-  entryVetoed, exitVetoed,
-} from "../../../src/mobs/transitions.js";
+import { liquidSurface, makeStepOk, resolveSupport } from "../../../src/mobs/step.js";
 import { findEntries } from "../../../src/mobs/corridor.js";
 import { makeCellFree, makeCellSolid, makeCellSolidTall } from "../../../src/mobs/step.js";
 import { entryTick } from "../../../src/mobs/entry.js";
@@ -48,14 +40,11 @@ function makeMob(kind, x, y, z, yaw, opts = {}) {
     floatCapable: opts.floatCapable ?? true,
     yaw, yawTarget: yaw, target: null, wanderT: 1e9,
     legPhase: 0, speed: FARM_WALK, rand: opts.rand ?? (() => 0.5),
-    trng: opts.trng ?? null,
     stuckT: 0, lastX: x, lastZ: z, fallFrom: y, lane: null, servoStall: 0,
     blendFrom: null, blendT: 0, roam: null, followLine: null, followCool: 0,
     turnHold: 0, entryScanT: 0, jrng: null, wallFollow: false,
     oneWide: false, tunnelPass: false, inPassage: false, passage: null,
     entryCoolT: 0, entryCoolKey: null,
-    transCoolT: 0, _transPrev: null, _transDecision: null,
-    _transNoEntryT: 0, _transNoExitT: 0,
     pinWallRide: false,
   };
 }
@@ -64,110 +53,26 @@ function floatMob() {
   return makeMob("pig", 0, floatTargetY(SURFACE, PIG_H), 0, 0);
 }
 
-// --- weighted tables ------------------------------------------------------
-assert.equal(resolveDryWaterContact(() => 0.1), "allow", "dry 0.1 allows");
-assert.equal(resolveDryWaterContact(() => 0.7), "ride", "dry 0.7 rides");
-assert.equal(resolveDryWaterContact(() => 0.95), "ignore", "dry 0.95 ignores");
-assert.equal(resolveShoreLow(() => 0.1), "exit", "shore 0.1 exits");
-assert.equal(resolveShoreLow(() => 0.7), "ride", "shore 0.7 rides");
-assert.equal(resolveShoreLow(() => 0.95), "ignore", "shore 0.95 ignores");
-assert.equal(resolveShoreHigh(() => 0.1), "ride", "high 0.1 rides");
-assert.equal(resolveShoreHigh(() => 0.9), "ignore", "high 0.9 ignores");
-console.log("PASS trans-tables");
-
-// --- renormalization + bounded rerolls ------------------------------------
+// --- deterministic entry probe -------------------------------------------
+// A dry float-capable mob steps onto surface-level water (buoyancy is
+// support) in both directions along the bank — no draw gates it.
 {
-  // Allow unavailable: 0.1 rerolls onto 0.7 (ride).
-  const r = scripted([0.1, 0.7]);
-  const pick = resolveDryWaterContact(r, (k) => k !== "allow");
-  assert.equal(pick, "ride", "unavailable allow rerolls to ride");
-  assert.equal(r.calls(), 2, "one reroll consumed");
-  // Nothing available: exactly MAX_REROLLS + 1 draws, then null fallback.
-  const r2 = scripted([0.1, 0.2, 0.3, 0.4]);
-  assert.equal(resolveDryWaterContact(r2, () => false), null, "all-unavailable falls back");
-  assert.equal(r2.calls(), MAX_REROLLS + 1, "rerolls stay bounded");
+  resetWorld("over"); setDimension("over");
+  for (let x = 0; x <= 12; x++) for (let z = 0; z <= 12; z++) setBlock(x, 0, z, STONE);
+  for (let x = 0; x <= 12; x++) for (let z = 0; z <= 12; z++) setBlock(x, 1, z, x >= 4 && x <= 8 && z >= 4 && z <= 8 ? WATER : STONE);
+  const mob = makeMob("pig", 3.4, 2, 6.5, Math.PI / 2);
+  const step = makeStepOk(mob, true, false, mob.nose.along, Math.PI / 2);
+  assert.ok(step(4.3, 6.5), "deterministic: surface-level water ahead is enterable");
+  const back = makeStepOk(mob, true, false, mob.nose.along, -Math.PI / 2);
+  assert.ok(back(3.0, 6.5), "deterministic: stepping back off the bank walks");
+  const dry = resolveSupport(mob);
+  assert.ok(dry.supported && !dry.floating && dry.surface == null, "resolveSupport: dry stance is supported, not floating");
+  const wet = resolveSupport(makeMob("pig", 6.5, floatTargetY(SURFACE, PIG_H), 6.5, 0));
+  assert.ok(wet.floating && wet.supported && wet.floatDrive, "resolveSupport: a body in the pool floats and is supported");
 }
-console.log("PASS trans-rerolls");
+console.log("PASS trans-deterministic");
 
-// --- drawIndex boundaries ---------------------------------------------------
-assert.equal(drawIndex([0.6, 0.2, 0.2], 0), 0, "index at 0");
-assert.equal(drawIndex([0.6, 0.2, 0.2], 0.599), 0, "index inside first");
-assert.equal(drawIndex([0.6, 0.2, 0.2], 0.6), 1, "index at boundary");
-assert.equal(drawIndex([0.6, 0.2, 0.2], 0.999), 2, "index at tail");
-console.log("PASS trans-index");
-
-// --- one draw per contact: rising edge + cooldown --------------------------
-{
-  const mob = floatMob();
-  const r = scripted([0.1]);
-  const contact = { kind: "dry-water", frontal: true, floating: false };
-  const first = transitionTick(mob, contact, r);
-  assert.equal(first.intent, "allow", "rising edge draws");
-  assert.ok(first.consumed, "rising draw consumes");
-  assert.ok((mob.transCoolT ?? 0) > 0, "draw arms the cooldown");
-  const held = transitionTick(mob, contact, r);
-  assert.equal(held.intent, "allow", "held contact replays");
-  assert.ok(!held.consumed, "held contact draws nothing");
-  assert.equal(r.calls(), 1, "single draw per contact");
-  assert.ok(!coolReady(mob), "cooldown gates fresh draws");
-  tickTransitionTimers(mob, TRANS_COOL);
-  assert.ok(coolReady(mob), "cooldown runs out");
-  // New contact kind draws again once cooled.
-  const r2 = scripted([0.95]);
-  const other = transitionTick(mob, { kind: "shore-low", frontal: true, floating: true }, r2);
-  assert.equal(other.intent, "ignore", "new contact draws fresh");
-  // Cooled contact of another kind while cooling draws nothing (legacy).
-  const mob2 = floatMob();
-  mob2.transCoolT = TRANS_COOL;
-  assert.equal(transitionTick(mob2, contact, scripted([0.1])), null, "cooling draws nothing");
-  // Broken contact re-arms the edge.
-  assert.equal(transitionTick(mob, null), null, "null clears");
-  assert.equal(mob._transPrev, null, "edge re-armed");
-}
-console.log("PASS trans-edge-cool");
-
-// --- gates: capability, flank, dry-only, open -------------------------------
-{
-  // Non-floaters never draw.
-  const mob = makeMob("pig", 0, 2, 0, 0, { floatCapable: false });
-  assert.equal(
-    transitionTick(mob, { kind: "dry-water", frontal: true, floating: false }, () => 0.1), null,
-    "non-floaters keep legacy");
-  // Flank graze never draws (legacy latch owns it).
-  const flank = floatMob();
-  assert.equal(
-    transitionTick(flank, { kind: "dry-water", frontal: false, floating: false }, () => 0.1), null,
-    "flank keeps legacy");
-  assert.equal(flank._transDecision, null, "flank stores no decision");
-  // Water draws are dry-approach only.
-  const wet = floatMob();
-  assert.equal(
-    transitionTick(wet, { kind: "dry-water", frontal: true, floating: true }, () => 0.1), null,
-    "floating mobs never draw water entries");
-  // Open air edges exit outright with no draw.
-  const open = floatMob();
-  const ro = scripted([0.99]);
-  const res = transitionTick(open, { kind: "open", frontal: true, floating: true }, ro);
-  assert.equal(res.intent, "exit", "open edge exits");
-  assert.ok(!res.consumed, "open edge draws nothing");
-  assert.equal(ro.calls(), 0, "open edge consumes no rand");
-  assert.equal(contactKey({ kind: "dry-water", frontal: true }), "dry-water:F", "contact key");
-  assert.equal(contactKey(null), null, "null key");
-}
-console.log("PASS trans-gates");
-
-// --- veto timers tick down ---------------------------------------------------
-{
-  const mob = floatMob();
-  mob._transNoEntryT = TRANS_COOL;
-  mob._transNoExitT = TRANS_COOL;
-  assert.ok(entryVetoed(mob) && exitVetoed(mob), "vetoes hold");
-  tickTransitionTimers(mob, TRANS_COOL);
-  assert.ok(!entryVetoed(mob) && !exitVetoed(mob), "vetoes run out");
-}
-console.log("PASS trans-veto");
-
-// --- pool fixture: scripted allow still crosses -------------------------------
+// --- pool fixture: deterministic crossing -----------------------------------
 function buildPool() {
   resetWorld("over");
   setDimension("over");
@@ -188,9 +93,7 @@ function pinCommit(mob, heading, target) {
 {
   buildPool();
   const feet = floatTargetY(SURFACE, PIG_H);
-  // Scripted lottery stream: allow in, exit out, then neutral.
-  const trng = scripted([0.1, 0.1]);
-  const mob = makeMob("pig", 2.5, 2, 6.5, Math.PI / 2, { rand: () => 0.5, trng });
+  const mob = makeMob("pig", 2.5, 2, 6.5, Math.PI / 2, { rand: () => 0.5 });
   pinCommit(mob, Math.PI / 2, { x: 11.5, z: 6.5 });
   let done = false, hops = 0, wasHop = false;
   for (let t = 0; t < 1500; t++) {
@@ -199,72 +102,43 @@ function pinCommit(mob, heading, target) {
     wasHop = mob.hop != null;
     if (mob.pos.x > 10.5) { done = true; break; }
   }
-  assert.ok(done, `scripted lottery crosses (x=${mob.pos.x.toFixed(2)})`);
-  assert.equal(hops, 1, `scripted lottery hops once (got ${hops})`);
-  assert.ok(trng.calls() >= 2, "lottery drew allow + exit");
+  assert.ok(done, `deterministic crossing (x=${mob.pos.x.toFixed(2)})`);
+  assert.ok(hops >= 1, `deterministic shore hop fires (got ${hops})`);
 }
-console.log("PASS trans-scripted-cross");
+console.log("PASS trans-cross");
 
-// --- scripted ignore: the mob holds the bank ---------------------------------
+// --- deterministic entry: reachable water is entered ------------------------
 {
   buildPool();
-  // Every draw refuses: the first approach ignores and holds the bank.
-  const trng = scripted([0.95], 0.95);
-  const mob = makeMob("pig", 2.5, 2, 6.5, Math.PI / 2, { rand: () => 0.5, trng });
+  const mob = makeMob("pig", 2.5, 2, 6.5, Math.PI / 2, { rand: () => 0.5 });
   pinCommit(mob, Math.PI / 2, { x: 11.5, z: 6.5 });
-  let sawWet = false, sawIgnore = false;
-  for (let t = 0; t < 120; t++) {
+  let sawWet = false;
+  for (let t = 0; t < 600; t++) {
     tickFarmMob(mob, DT, (m) => m.target, mob.rand);
     if (liquidSurface(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h) != null) sawWet = true;
-    if (mob._transDecision === "ignore") sawIgnore = true;
+    if (mob.pos.x > 10.5) break;
   }
-  assert.ok(!sawWet, "ignore holds the bank dry");
-  assert.ok(sawIgnore, "ignore decision stored");
+  assert.ok(sawWet, "deterministic: the mob enters reachable water");
+  assert.ok(mob.pos.x > 10.5, `deterministic: and crosses (x=${mob.pos.x.toFixed(2)})`);
 }
-console.log("PASS trans-ignore-holds");
+console.log("PASS trans-enter");
 
-// --- scripted ride: the edge ride latches without diving ----------------------
-{
-  buildPool();
-  // Every draw rides: the mob works the edge without diving — a rail only
-  // erects where a real wall stands, so open water reads as a dry slide
-  // along the bank instead.
-  const trng = scripted([0.7], 0.7);
-  const mob = makeMob("pig", 2.5, 2, 6.5, Math.PI / 2, { rand: () => 0.5, trng });
-  pinCommit(mob, Math.PI / 2, { x: 11.5, z: 6.5 });
-  let sawWet = false, sawRide = false, lateral = 0;
-  for (let t = 0; t < 240; t++) {
-    tickFarmMob(mob, DT, (m) => m.target, mob.rand);
-    if (liquidSurface(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h) != null) sawWet = true;
-    if (mob._transDecision === "ride") sawRide = true;
-    lateral = Math.max(lateral, Math.abs(mob.pos.z - 6.5));
-  }
-  assert.ok(!sawWet, "ride stays dry");
-  assert.ok(sawRide, "ride decision stored");
-  assert.ok(lateral > 1.0, `ride works the edge (dz=${lateral.toFixed(2)})`);
-}
-console.log("PASS trans-ride-latches");
-
-// --- floating ignore: no hop while the veto holds ------------------------------
+// --- floating exit: the low shore is hopped deterministically --------------
 {
   buildPool();
   const feet = floatTargetY(SURFACE, PIG_H);
-  // Every draw ignores: the veto holds and no hop ever fires.
-  const trng = scripted([0.95], 0.95);
-  const mob = makeMob("pig", 7.5, feet, 6.5, Math.PI / 2, { rand: () => 0.5, trng });
+  const mob = makeMob("pig", 7.5, feet, 6.5, Math.PI / 2, { rand: () => 0.5 });
   pinCommit(mob, Math.PI / 2, { x: 11.5, z: 6.5 });
-  let sawHop = false, sawIgnore = false;
-  for (let t = 0; t < 200; t++) {
+  let sawHop = false, done = false;
+  for (let t = 0; t < 1500; t++) {
     tickFarmMob(mob, DT, (m) => m.target, mob.rand);
     if (mob.hop) sawHop = true;
-    if (mob._transDecision === "ignore") sawIgnore = true;
-    assert.ok(Math.abs(mob.pos.y - feet) < 0.3, `ignore keeps swimming (y=${mob.pos.y.toFixed(3)})`);
-    assert.ok(mob.pos.y < 1.95, `ignore never leaves the water (y=${mob.pos.y.toFixed(3)})`);
+    if (mob.pos.x > 10.5) { done = true; break; }
   }
-  assert.ok(!sawHop, "ignore never hops");
-  assert.ok(sawIgnore, "ignore decision stored afloat");
+  assert.ok(sawHop, "deterministic: the shore hop fires");
+  assert.ok(done, `deterministic: the swimmer crosses out (x=${mob.pos.x.toFixed(2)})`);
 }
-console.log("PASS trans-afloat-ignore");
+console.log("PASS trans-afloat-exit");
 
 // --- deep spawn rises to the surface, then floats free of the regime -------
 // A B-spawn dropped on the pool floor (2-deep: surface well above the
@@ -628,7 +502,7 @@ console.log("PASS trans-bank-door-parade");
 // nose never turns in — the bank is paraded, never entered.
 {
   buildPool();
-  const mob = makeMob("pig", 3.55, 2, 4.5, 0, { rand: () => 0.0, trng: scripted([0.1], 0.1) });
+  const mob = makeMob("pig", 3.55, 2, 4.5, 0, { rand: () => 0.0 });
   pinCommit(mob, 0, { x: 3.55, z: 11.5 });
   let sawWet = false;
   for (let t = 0; t < 200; t++) {
@@ -644,7 +518,7 @@ console.log("PASS trans-graze-dry");
 {
   buildPool();
   const feet = floatTargetY(SURFACE, PIG_H);
-  const mob = makeMob("pig", 4.6, feet, 4.8, 0, { rand: () => 0.0, trng: scripted([0.1], 0.1) });
+  const mob = makeMob("pig", 4.6, feet, 4.8, 0, { rand: () => 0.0 });
   pinCommit(mob, 0, { x: 4.6, z: 11.5 });
   let sawHop = false, sawDry = false;
   for (let t = 0; t < 80; t++) {

@@ -8,10 +8,9 @@
 //    running maneuver defers the trip.
 //  - escape-graze: a body parked in the wall graze band still finds an
 //    escape (the probe shares the drive's graze rights).
-//  - bank-veto: a dry mob holding "don't dive" with its centre over the
-//    water column can step back off it (it used to freeze there).
-//  - trough-hop: a swimmer boxed in a 1-deep trough with a held "ignore
-//    the shore" veto leaves by a shore hop.
+//  - bank-step: a dry mob with its centre over the water column can step
+//    back off it and further in alike (deterministic water entry).
+//  - trough-hop: a swimmer boxed in a 1-deep trough leaves by a shore hop.
 //  - gridlock: three bodies facing into a 1-wide dead end all get out.
 //  - nav-end: a plan wedged beside its goal (snout facing another wall)
 //    arrives instead of pressing forever; nav-unstick routes around the
@@ -137,21 +136,20 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   console.log("PASS escape-graze");
 }
 
-// --- bank-veto ------------------------------------------------------------
-// A dry mob holding "don't enter" whose centre hangs over the water column
-// (a bank slide left it there, footprint still on the bank) may step back
-// off; the nose still refuses heading further in.
+// --- bank-step ------------------------------------------------------------
+// A dry mob whose centre hangs over the water column (a bank slide left
+// it there, footprint still on the bank) steps back off freely and
+// further in freely: reachable water is entered deterministically.
 {
   world();
   fill(0, 0, 0, 12, 0, 12, STONE);
   for (let x = 0; x <= 12; x++) for (let z = 0; z <= 12; z++) setBlock(x, 1, z, x >= 4 && x <= 8 && z >= 4 && z <= 8 ? WATER : STONE);
   const mob = makeFarmMob("pig", 4.1, 2, 6.5, -Math.PI / 2, 12);
-  mob._transNoEntryT = 2;
   const back = makeStepOk(mob, true, false, mob.nose.along, -Math.PI / 2);
-  assert.ok(back(4.07, 6.5), "bank-veto: stepping back off the water column walks");
+  assert.ok(back(4.07, 6.5), "bank-step: stepping back off the water column walks");
   const deeper = makeStepOk(mob, true, false, mob.nose.along, Math.PI / 2);
-  assert.ok(!deeper(4.13, 6.5), "bank-veto: heading further in stays refused");
-  console.log("PASS bank-veto");
+  assert.ok(deeper(4.13, 6.5), "bank-step: heading further in walks (deterministic entry)");
+  console.log("PASS bank-step");
 }
 
 // --- trough-hop ---------------------------------------------------------
@@ -162,7 +160,6 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   // Pen-like posts around the trough leave the shore as the only way out.
   const mob = makeFarmMob("pig", 0.6, 0.66, 0.6, 0, 11);
   mob.target = null;
-  mob._transNoExitT = 30;
   let out = false;
   for (let t = 0; t < 600 && !out; t++) {
     tickFarmMob(mob, DT, pickTarget, mob.rand);

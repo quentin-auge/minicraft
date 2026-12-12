@@ -117,7 +117,7 @@ function newTrack(mob) {
     hiccups: 0, wobbles: 0, lastRev: -1, lastRate: 0, flips: 0, lastD: null,
     snaps: 0, vsnaps: 0,
     stuck: null, stuckEps: [], pace: null, paceEps: [], spin: null, spinEps: [],
-    mode: null, modeT: 0, prevMode: null, prevModeDur: 0, modeTime: {},
+    mode: null, modeT: 0, prevMode: null, prevModeDur: 0, modeTime: {}, modeChanges: 0,
     wallTicks: 0, wallMax: 0,
   };
 }
@@ -247,6 +247,7 @@ function sampleTrack(audit, tr, dt) {
   tr.modeTime[mode] = (tr.modeTime[mode] ?? 0) + dt;
   if (mode !== tr.mode) {
     if (tr.mode != null) {
+      tr.modeChanges++;
       bump(audit.trans, `${tr.mode} -> ${mode}`);
       // Flap: back to the mode left less than FLAP_MAX ago.
       if (mode === tr.prevMode && tr.modeT < FLAP_MAX) bump(audit.flaps, `${tr.prevMode} <-> ${tr.mode}`);
@@ -392,7 +393,9 @@ export function finishAudit(audit) {
       flips: +(sum((tr) => tr.flips) / mobMin).toFixed(2),
       snaps: +(sum((tr) => tr.snaps) / mobMin).toFixed(2),
       flaps: +([...audit.flaps.values()].reduce((a, b) => a + b, 0) / mobMin).toFixed(2),
+      owners: +(sum((tr) => tr.modeChanges) / mobMin).toFixed(2),
     },
+    blockedS: +stuckLong.reduce((s, e) => s + e.dur, 0).toFixed(1),
     stuck: { count: stuck.length, long: stuckLong.length, maxS: +Math.max(0, ...stuck.map((e) => e.dur)).toFixed(1) },
     pace: { count: eps("pace", PACE_WIN).length },
     spin: { count: eps("spin", SPIN_WIN).length },

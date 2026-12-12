@@ -19,7 +19,7 @@
 //
 // Three-free: plain cell math over the voxel store.
 import {
-  groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, spawnRng, NO_EXPIRY,
+  groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, NO_EXPIRY,
   cellFitsLevel, floatLevelAt, commitStanceCellY, mobFloatDrive,
 } from "./step.js";
 import { isLiquid } from "../core/blocks.js";
@@ -27,6 +27,7 @@ import { getBlock } from "../core/store.js";
 import { mobCanFloat } from "./registry.js";
 import { dropAllowed } from "./livestock.js";
 import { canStepDraw } from "./arbiter.js";
+import { mobStream } from "./rng.js";
 import { normYaw } from "./corridor.js";
 
 // The 8 directions a step may take: cardinals first, then diagonals, so
@@ -563,7 +564,7 @@ export function offerLevelChange(mob, rand = Math.random, ctx = {}) {
     const key = ledgeKey(found);
     const rec = draws.get(key);
     if (rec != null && (mob._ledgeClock ?? 0) - rec.t < LEDGE_DRAW_COOL) return false;
-    const srng = mob.stepRng ?? (mob.stepRng = spawnRng(rand));
+    const srng = mobStream(mob, "stepRng", rand);
     if (srng() >= 0.5) {
       draws.set(key, { t: mob._ledgeClock ?? 0 });
       return false;

@@ -15,8 +15,9 @@
 // quantizing the cap up to half a wind off the re-aim is the gauche-droite
 // stutter).
 // Nothing here writes a position: it only fills `mob._plan =
-// {heading, slow, forced} | null` plus one-shot `_wantDetach` (blue → free
-// roam) / `_wantAbort` (wedged 1-wide committer → giveUp path) flags,
+// {heading, slow, forced, detach?, abort?} | null` — detach (blue → free
+// roam) and abort (wedged 1-wide committer → giveUp path) ride ON the
+// plan object, consumed once by the mover the tick they are dealt,
 // consumed by every drive while latched (`mob._planHold`, `PLAN_HOLD` max,
 // dropped only on expiry or a hard wall ahead — never on predicted peer
 // contact).
@@ -793,7 +794,7 @@ function freePhase(cx, intent, hit) {
       if (dropLine && cx.tryYield(intent, hit)) return true;
       cx.place(ep.heading, ep.slow);
       if (dropLine) {
-        mob._wantDetach = true;
+        (mob._plan ??= { heading: mob.yaw, slow: 1, forced: false }).detach = true;
         mob._detachFor = threatPeerAhead(mob, intent, peers, hit);
         mob._detachForAge = 0;
       }
@@ -924,7 +925,7 @@ function engagePhase(cx, intent, hit) {
     // 1-wide commits abort only for an exiter already inside coming out
     // (head-on yield); static wedges hold slowed, holders keep the old
     // rule (never abort — they already continued above).
-    if (rank === 2 && exiterBlocking1(mob, peers)) mob._wantAbort = true;
+    if (rank === 2 && exiterBlocking1(mob, peers)) (mob._plan ??= { heading: mob.yaw, slow: 1, forced: false }).abort = true;
     return true;
   }
   // Legacy fresh-sidestep deal (rank 0 free roam, bit-identical to before
@@ -949,17 +950,14 @@ function engagePhase(cx, intent, hit) {
 // its trajectory for the rest. Red 1-wide rails (rank -1) plan nothing
 // but stand as live-pose obstacles. Holders (rank >= 3) keep the legacy
 // cascade paced slowed — 2-wide steering untouched. Sets mob._plan on
-// every planned mob (null = no override) plus one-shot _wantDetach
-// (blue → free-roam commit) / _wantAbort (wedged 1-wide committer →
-// giveUp path) flags consumed by the mover this same tick.
+// every planned mob (null = no override); detach/abort ride on the plan
+// object and are consumed by the mover this same tick.
 export function planGroup(peers, dt, grid = null) {
   prepareOnewide(peers, dt);
   const reservations = new Map();
   for (const m of peers) {
     if (!m.alive) continue;
     m._plan = null;
-    m._wantDetach = false;
-    m._wantAbort = false;
     // Yield agreements age out for every alive mob each tick, whatever
     // the plan order: void when the window lapses, the holder dies, or
     // the yielder re-lanes (riding again — fresh mutual evaluation).
@@ -1031,7 +1029,7 @@ export function planGroup(peers, dt, grid = null) {
       place(deal.h, deal.slow);
       mob._prevForce = { heading: deal.h, slow: deal.slow, age: 0 };
       if (mob.lane) {
-        mob._wantDetach = true;
+        (mob._plan ??= { heading: mob.yaw, slow: 1, forced: false }).detach = true;
         mob._detachFor = deal.trigger;
         mob._detachForAge = 0;
       }

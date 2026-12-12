@@ -487,8 +487,6 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
   passageClaims.set(pickKey, mob);
   // Entry commits outrank the contact lottery: a drawn mouth clears any
   // held entry/exit veto so the approach walk can thread water.
-  mob._transNoEntryT = 0;
-  mob._transNoExitT = 0;
   if (mob.followLine?.touch === true) {
     // Pending guided slide: keep the line (no drop, no free pivot toward
     // the mouth) — the servo erects the hole-ward touch once the nose

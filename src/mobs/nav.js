@@ -665,8 +665,6 @@ export function assignNav(mob, target, opts = {}, preplanned = null) {
   const route = routeOf(plan.cells);
   // A latched plan outranks the contact lottery: clear any held entry/exit
   // veto so the planned water route stays walkable.
-  mob._transNoEntryT = 0;
-  mob._transNoExitT = 0;
   mob.nav = {
     target,
     path: plan.cells,

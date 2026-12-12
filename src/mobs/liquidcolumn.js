@@ -404,7 +404,7 @@ function shaftNewcomer(mob, span) {
 }
 // Lateral-entry trigger: tall liquid only. Pools, lake rims, and shallow
 // banks (surface within the step-up window) keep the legacy contact
-// lottery in transitions.js/mover.js; walls and columns standing above it
+// in mover.js; walls and columns standing above it
 // arm this regime instead, so the pool rules never change.
 //   dry: a frontal-cone probe ahead touches liquid whose surface stands
 //   above the step-up window (a wall/column face, never a pool rim);

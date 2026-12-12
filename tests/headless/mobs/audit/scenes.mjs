@@ -182,6 +182,36 @@ function liddedColumn({ lid = null, pillar = null, pillarTop = 10, n = 16 }) {
   };
 }
 
+// Pinned A<->B shuttle goals: a standing roam commit to the far goal,
+// reinstalled whenever the mob loses its target; a crossing counts on
+// arrival (+-1.2 m in XZ, any level). `swap(g)` gives the next goal.
+export function shuttle(mobs, goals, swap) {
+  let crossings = 0;
+  return {
+    mobs,
+    beforeTick() {
+      mobs.forEach((m, i) => {
+        if (m._liquidShuttle) return;
+        const g = goals[i];
+        if (m.target === g || m._detour) return;
+        m.target = g; m.wanderT = NO_EXPIRY;
+        const h = Math.atan2(g.x - m.pos.x, g.z - m.pos.z);
+        m.roam = { mode: "commit", heading: h, target: g, tgt: g, t: 0, span: 99, runT: 0 };
+      });
+    },
+    afterTick() {
+      mobs.forEach((m, i) => {
+        const g = goals[i];
+        if (!m.liquid && Math.hypot(m.pos.x - g.x, m.pos.z - g.z) < 1.2 && Math.abs(m.pos.y - g.y) < 1.6) {
+          crossings++;
+          goals[i] = swap(g);
+        }
+      });
+    },
+    report: () => ({ crossings }),
+  };
+}
+
 export const SCENES = [
   {
     name: "crowd-flat",
@@ -449,6 +479,94 @@ export const SCENES = [
     name: "column-pillar",
     note: "same column, no lid, pillar top level with the water (a perch)",
     build: liddedColumn({ pillar: [2, 0] }),
+  },
+  {
+    name: "deadend-jam",
+    note: "closed dead-end 1-wide rail, 6 mobs shuttling end to end (yield chains)",
+    build(seed) {
+      fresh();
+      carveShape(ONEWIDE_SHAPES.deadend, 0, 0);
+      const mobs = [];
+      placeOnShape(ONEWIDE_SHAPES.deadend, 0, 0, 6, seed + 3, mobs);
+      const goals = mobs.map((m, i) => i % 2
+        ? { x: 6.5, y: 1, z: 0.5 }
+        : { x: 0.5, y: 1, z: 0.5 });
+      return shuttle(mobs, goals, (g) => g.x < 3 ? { x: 6.5, y: 1, z: 0.5 } : { x: 0.5, y: 1, z: 0.5 });
+    },
+  },
+  {
+    name: "mouth-contest",
+    note: "two fields joined by a walled 2-wide mouth, 12 mobs shuttling through it",
+    build(seed) {
+      fresh();
+      field(-14, -6, 14, 6, 0, false);
+      // Wall at x=0 (2 high), mouth 2 wide at z=0..1.
+      for (let z = -6; z <= 6; z++) {
+        if (z === 0 || z === 1) continue;
+        fill(0, 1, z, 0, 3, z, STONE);
+      }
+      for (const x of [-14, 14]) fill(x, 1, -6, x, 2, 6, STONE);
+      for (const z of [-6, 6]) fill(-14, 1, z, 14, 2, z, STONE);
+      const mobs = scatter(12, standCells(-13, -5, -2, 5), seed);
+      scatter(0, [], seed, mobs);
+      const goals = mobs.map((m, i) => i % 2
+        ? { x: -8.5, y: 1, z: 0.5 }
+        : { x: 8.5, y: 1, z: 0.5 });
+      // Half the herd starts east so traffic meets inside the mouth.
+      for (let i = 0; i < mobs.length; i += 2) {
+        const m = mobs[i];
+        m.pos.x = 3 + (i % 4); m.pos.y = 1; m.pos.z = -2 + (i % 3);
+      }
+      return shuttle(mobs, goals, (g) => g.x < 0 ? { x: 8.5, y: 1, z: 0.5 } : { x: -8.5, y: 1, z: 0.5 });
+    },
+  },
+  {
+    name: "threshold-door",
+    note: "1-wide doorway on a +1 sill between two levels, 10 mobs shuttling (step-up through a mouth)",
+    build(seed) {
+      fresh();
+      fill(-14, 0, -5, -1, 0, 5, STONE);
+      fill(-14, 1, -5, -1, 1, -5, STONE);
+      fill(1, 0, -5, 14, 0, 5, STONE);
+      // Wall at x=0 rising from the lower east level; sill top at y=1 cell
+      // (feet 2) at z=0, i.e. +1 over the east floor, flush west.
+      for (let z = -5; z <= 5; z++) {
+        setBlock(0, 0, z, STONE);
+        if (z !== 0) { fill(0, 1, z, 0, 3, z, STONE); }
+      }
+      for (const x of [-14, 14]) fill(x, 1, -5, x, 2, 5, STONE);
+      for (const z of [-5, 5]) fill(-14, 1, z, 14, 2, z, STONE);
+      const mobs = scatter(10, standCells(-13, -4, -2, 4), seed);
+      const goals = mobs.map((m, i) => i % 2
+        ? { x: -8.5, y: 2, z: 0.5 }
+        : { x: 8.5, y: 1, z: 0.5 });
+      for (let i = 0; i < mobs.length; i += 2) {
+        const m = mobs[i];
+        m.pos.x = 3 + (i % 4); m.pos.y = 1; m.pos.z = -2 + (i % 3);
+      }
+      return shuttle(mobs, goals, (g) => g.x < 0 ? { x: 8.5, y: 1, z: 0.5 } : { x: -8.5, y: 2, z: 0.5 });
+    },
+  },
+  {
+    name: "spiral-stairs",
+    note: "3x3 spiral staircase (top y=7 to floor), 8 mobs shuttling top<->bottom",
+    build(seed) {
+      fresh();
+      field(-8, -8, 8, 8, 0, false);
+      // Spiral treads around a central newel at (0,0): heights 7..1.
+      const ring = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1], [2, -1], [2, 0], [2, 1]];
+      ring.forEach(([x, z], i) => {
+        const top = 7 - i;
+        if (top > 0) fill(x, 0, z, x, top, z, STONE);
+      });
+      fill(0, 0, 0, 0, 8, 0, STONE); // newel core
+      const mobs = scatter(4, [[2.5, 8, -0.5], [1.5, 7, 0.5], [2.5, 6, 1.5], [0.5, 4, 1.5]], seed);
+      scatter(8, standCells(4, -6, 7, 6), seed + 5, mobs);
+      const goals = mobs.map((m, i) => i % 2
+        ? { x: 2.5, y: 8, z: -0.5 }
+        : { x: 6.5, y: 1, z: 0.5 });
+      return shuttle(mobs, goals, (g) => g.x < 4 ? { x: 6.5, y: 1, z: 0.5 } : { x: 2.5, y: 8, z: -0.5 });
+    },
   },
 ];
 

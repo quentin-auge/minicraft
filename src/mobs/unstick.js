@@ -176,19 +176,10 @@ export function unstick(mob, trip, ctx) {
   if (mob.nav && ctx.navUnstick && ctx.navUnstick(mob)) return "nav";
   // A 1-wide body keeps its rail (onewide.js R10): the rail is its escape.
   if (ctx.railEscape && ctx.railEscape(mob, trip)) return "rail";
-  // A held "ignore the shore" is exactly what boxes a swimmer in.
-  if (ctx.floating) mob._transNoExitT = 0;
   const avoid = p.level > 0 ? p.lastHeading : null;
   const pick = () => escapeHeading(mob, ctx.supported, ctx.floating, p.level > 1 ? null : ctx.peerBlocked, avoid) ??
     (ctx.peerBlocked ? escapeHeading(mob, ctx.supported, ctx.floating, null, avoid) : null);
   let esc = pick();
-  // A dry mob's "don't enter" decision stands while a dry way out exists;
-  // boxed between rock it cannot climb and that water, the water is the
-  // way out (the lottery stays muted with the rails while the escape runs).
-  if (!esc && !ctx.floating && (mob._transNoEntryT ?? 0) > 0) {
-    mob._transNoEntryT = 0;
-    esc = pick();
-  }
   if (!esc && ctx.floating && ctx.hop) {
     for (let i = 0; i < HEADINGS; i++) {
       const h = normYaw(mob.yaw + (i * 2 * Math.PI) / HEADINGS);

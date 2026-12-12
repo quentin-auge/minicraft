@@ -880,7 +880,7 @@ function violetTo(m, tx, tz) {
   const blue = laneRide(tierMob(-2, -0.5, 0, 111, 0));
   const oncoming = violetTo(tierMob(-2, 2.5, Math.PI, 112, 1), -2, -6);
   planGroup([blue, oncoming], DT);
-  assert.equal(blue._wantDetach, true, "deep head-on contact detaches the wall ride");
+  assert.equal(blue._plan?.detach === true, true, "deep head-on contact detaches the wall ride");
   assert.ok(blue._plan?.forced, "detach carries a forced wind");
   assert.ok(Math.abs(normYaw(blue._plan.heading)) > 0.2, "detach bends off the wall line");
 }
@@ -890,7 +890,7 @@ function violetTo(m, tx, tz) {
   const abreast = laneRide(tierMob(-1.2, 0.5, 0, 122, 1));
   abreast.target = { x: -1.2, z: 6 };
   planGroup([blue, abreast], DT);
-  assert.equal(blue._wantDetach, false, "shallow abreast contact never detaches");
+  assert.equal(blue._plan?.detach === true, false, "shallow abreast contact never detaches");
   console.log("PASS tiers-blue-detach");
 }
 
@@ -903,22 +903,22 @@ function violetTo(m, tx, tz) {
   const b = laneRide(tierMob(-2, 2.5, Math.PI, 172, 1), Math.PI);
   const list = [a, b];
   planGroup(list, DT);
-  const detached = list.filter((m) => m._wantDetach);
+  const detached = list.filter((m) => m._plan?.detach === true);
   assert.equal(detached.length, 1, "head-on blue-blue detaches exactly one ride");
   const holder = detached[0] === a ? b : a;
   const yielder = detached[0];
-  assert.equal(holder._wantDetach, false, "holder never deals a second detach");
+  assert.equal(holder._plan?.detach === true, false, "holder never deals a second detach");
   assert.ok(holder.lane != null, "holder keeps its lane");
   // The mover drops the yielder (lane → free-roam commit); the agreement
   // then holds the keeper at full stride on the following ticks.
   yielder.lane = null; yielder.followLine = null;
   planGroup(list, DT);
-  assert.equal(holder._wantDetach, false, "holder never detaches after the yield");
+  assert.equal(holder._plan?.detach === true, false, "holder never detaches after the yield");
   assert.ok(holder._plan?.forced && holder._plan.slow === 1, "holder keeps full stride");
   assert.ok(Math.abs(normYaw(holder._plan.heading - holder.lane.axis)) < 1e-9, "holder holds its wall line");
   for (let t = 0; t < 4; t++) {
     planGroup(list, DT);
-    assert.equal(holder._wantDetach, false, `holder never detaches @tick${t}`);
+    assert.equal(holder._plan?.detach === true, false, `holder never detaches @tick${t}`);
   }
   console.log("PASS tiers-blue-crossing-yield");
 }
@@ -961,7 +961,7 @@ function wedgedEntry() {
   buildFlat();
   const list = wedgedEntry();
   planGroup(list, DT);
-  assert.equal(list[0]._wantAbort, false, "static wedge never aborts");
+  assert.equal(list[0]._plan?.abort === true, false, "static wedge never aborts");
   assert.ok(list[0]._plan?.forced && list[0]._plan.slow < 1, "wedged entry still walks slowed this tick (no freeze)");
   console.log("PASS tiers-entry-hold-empty");
 }
@@ -976,7 +976,7 @@ function wedgedEntry() {
   list.push(tierMob(0, 1.6, Math.PI, 999, list.length));
   planGroup(list, DT);
   const entry = list[0];
-  assert.equal(entry._wantAbort, true, "exiter inside flags abort");
+  assert.equal(entry._plan?.abort === true, true, "exiter inside flags abort");
   assert.ok(entry._plan?.forced && entry._plan.slow < 1, "wedged entry still walks slowed this tick (no freeze)");
   const pick = (m) => (m === entry ? entry.target : { x: m.pos.x, z: m.pos.z });
   tickFarmMob(entry, DT, pick, entry.rand, list);
@@ -992,7 +992,7 @@ function wedgedEntry() {
   const oncoming = violetTo(tierMob(-2, 2.5, Math.PI, 162, 1), -2, -6);
   const list = [blue, oncoming];
   planGroup(list, DT);
-  assert.equal(blue._wantDetach, true, "rig wedges the ride first");
+  assert.equal(blue._plan?.detach === true, true, "rig wedges the ride first");
   const pick = (m) => (m === blue ? blue.target : oncoming.target);
   tickFarmMob(blue, DT, pick, blue.rand, list);
   assert.equal(blue.lane, null, "detach drops the lane");
@@ -1013,7 +1013,7 @@ function wedgedEntry() {
   free.wanderT = NO_EXPIRY;
   free.roam = { mode: "commit", heading: Math.PI, target: free.target, tgt: free.target, t: 0, span: 30 };
   planGroup([blue, free], DT);
-  assert.equal(blue._wantDetach, false, "holder never detaches for a free roamer");
+  assert.equal(blue._plan?.detach === true, false, "holder never detaches for a free roamer");
   assert.ok(blue._plan?.forced, "holder keeps a forced plan");
   assert.ok(free._plan?.forced, "free roam routes around the holder");
   console.log("PASS tiers-free-yields");
@@ -1031,9 +1031,9 @@ function wedgedEntry() {
   const violet = violetTo(tierMob(-2, 2.5, Math.PI, 202, 1), -2, -6);
   const list = [guided, violet];
   planGroup(list, DT);
-  assert.equal(guided._wantDetach, true, "guided blue detaches like a pure blue");
+  assert.equal(guided._plan?.detach === true, true, "guided blue detaches like a pure blue");
   assert.ok(guided._plan?.forced, "guided detach carries a forced wind");
-  assert.equal(violet._wantDetach, false, "violet never detaches");
+  assert.equal(violet._plan?.detach === true, false, "violet never detaches");
   assert.ok(violet.lane == null, "violet stays unlaned");
   const pick = (m) => (m === guided ? guided.target : violet.target);
   tickFarmMob(guided, DT, pick, guided.rand, list);
@@ -1052,10 +1052,10 @@ function wedgedEntry() {
   const blue = laneRide(tierMob(-2, 2.5, Math.PI, 212, 1), Math.PI);
   const list = [sortie, blue];
   planGroup(list, DT);
-  assert.equal(sortie._wantDetach, false, "exit holder never detaches");
-  assert.equal(sortie._wantAbort, false, "exit holder never aborts");
+  assert.equal(sortie._plan?.detach === true, false, "exit holder never detaches");
+  assert.equal(sortie._plan?.abort === true, false, "exit holder never aborts");
   assert.ok(sortie._plan?.forced && sortie._plan.slow < 1, "holder keeps its slowed line");
-  assert.equal(blue._wantDetach, true, "blue detaches around the exit");
+  assert.equal(blue._plan?.detach === true, true, "blue detaches around the exit");
   console.log("PASS tiers-blue-avoids-exit1");
 }
 
@@ -1095,10 +1095,10 @@ function wallRun(x0, x1, z0, z1) {
   const b = laneRide(tierMob(2.4, 4.4, -Math.PI / 2, 232, 1), -Math.PI / 2);
   const list = [a, b];
   planGroup(list, DT);
-  const detached = list.filter((m) => m._wantDetach);
+  const detached = list.filter((m) => m._plan?.detach === true);
   assert.equal(detached.length, 1, "inner corner: exactly one blue detaches");
   const holder = detached[0] === a ? b : a;
-  assert.equal(holder._wantDetach, false, "inner corner: holder never double-detaches");
+  assert.equal(holder._plan?.detach === true, false, "inner corner: holder never double-detaches");
   assert.ok(holder._plan?.forced, "holder keeps a forced plan on its line");
   assert.ok(Math.abs(normYaw(holder._plan.heading - holder.lane.axis)) < 1e-9, "holder holds its wall line");
   console.log("PASS tiers-inner-corner-blues");
@@ -1112,7 +1112,7 @@ function wallRun(x0, x1, z0, z1) {
   const b = laneRide(tierMob(4.8, 0.8, -Math.PI / 2, 242, 1), -Math.PI / 2);
   const list = [a, b];
   planGroup(list, DT);
-  const detached = list.filter((m) => m._wantDetach);
+  const detached = list.filter((m) => m._plan?.detach === true);
   assert.equal(detached.length, 1, "wall tip: exactly one blue detaches");
   const holder = detached[0] === a ? b : a;
   assert.ok(holder._plan?.forced, "tip holder keeps a forced plan on its line");
@@ -1151,8 +1151,8 @@ function wallRun(x0, x1, z0, z1) {
   const violet = violetTo(tierMob(2.4, 3.2, -Math.PI / 2, 262, 1), -3, 3.2);
   const list = [blue, violet];
   planGroup(list, DT);
-  assert.equal(blue._wantDetach, true, "corner violet: guided blue detaches");
-  assert.equal(violet._wantDetach, false, "corner violet: violet never detaches");
+  assert.equal(blue._plan?.detach === true, true, "corner violet: guided blue detaches");
+  assert.equal(violet._plan?.detach === true, false, "corner violet: violet never detaches");
   assert.ok(!violet._plan?.forced ||
     Math.abs(normYaw(violet._plan.heading + Math.PI / 2)) < 0.2,
     "corner violet: violet never bends off its line");
@@ -1183,7 +1183,7 @@ function wallRun(x0, x1, z0, z1) {
       }
     }
     planGroup(list, DT);
-    if (blue._wantDetach) blueDetached = true;
+    if (blue._plan?.detach === true) blueDetached = true;
     if (blue.wallFollow) blueRode = true;
     if (free._plan?.forced && Math.abs(normYaw(free._plan.heading)) > 0.2) bent = true;
     for (const m of list) tickFarmMob(m, DT, pick, m.rand, list);
@@ -1230,7 +1230,7 @@ function runWallMeet(active, picks, { ticks = 700, laned = [] } = {}) {
     if (t === 60) for (const m of laned) assert.ok(everLan.has(m), "rig setup: expected a latched blue ride by tick 60");
     const grid = buildMobGrid(active, 3);
     planGroup(active, DT, grid);
-    for (const m of active) if (m._wantDetach) detached.add(m);
+    for (const m of active) if (m._plan?.detach === true) detached.add(m);
     const pick = (m) => picks.get(m) ?? m.target;
     for (const m of active) tickFarmMob(m, DT, pick, m.rand, active, grid);
     const pre = maxPen(active);
@@ -1452,7 +1452,7 @@ function runMerge(active, picks, { ticks = 700, laned = [], setup = null, name =
     for (const m of laned) if (m.lane != null) everLan.add(m);
     const grid = buildMobGrid(active, 3);
     planGroup(active, DT, grid);
-    for (const m of active) if (m._wantDetach) detached++;
+    for (const m of active) if (m._plan?.detach === true) detached++;
     for (const m of active) tickFarmMob(m, DT, pick, m.rand, active, grid);
     const pre = maxPen(active);
     if (pre > maxPre) maxPre = pre;

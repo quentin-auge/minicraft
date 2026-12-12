@@ -472,6 +472,23 @@ export function liquidSurface(px, py, pz, hw, h) {
   return top;
 }
 
+// The one support read for a whole mob tick: floating implies supported
+// (buoyancy is support), and floating locomotion is gated by the float
+// capability while vertical buoyancy stays universal. Under the
+// liquid-column regime the floating flag reads tail-inclusive (any of
+// the core/hw/tail discs wet, via bodyClearOfLiquid): the core-box read
+// would go dry while the rear still drags the surface, dropping the mob
+// mid-exit — the regime only releases once the whole rear is free, so
+// buoyancy must hold that long. Pools keep the exact core-box read.
+// Every consumer (entry, rails, crossings, drives, vertical plane)
+// reads this one result instead of re-deriving its own wet/dry line.
+export function resolveSupport(mob) {
+  const surface = liquidSurface(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h);
+  const floating = surface != null || (mob.liquid != null && !bodyClearOfLiquid(mob));
+  const supported = floating || hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw);
+  return { surface, floating, supported, floatDrive: floating && mobCanFloat(mob) };
+}
+
 // Highest liquid surface top under a footprint, scanning down from topY.
 // Unlike liquidSurface (which only reads liquid overlapping the body),
 // this finds the surface a move would float on, including water beside or
@@ -1110,7 +1127,7 @@ export function treadWide(mob, cx, cz, level, yaw) {
 // regime — never commit geometry). Named exceptions only:
 //   (1) capability gate — non-float-capable mobs keep the dry wall rule;
 //   (2) contact-lottery veto — a ride/ignore draw re-walls the water until
-//       stuck re-picks (transitions.js, open roam only);
+//       stuck re-picks;
 //   (3) solid overlap — rock is rock, lids included (no headroom, no match;
 //       the regime drifts under lids, commits never aim through one).
 // Dry cells keep the strict legacy rule (legal drop, headroom), so a
@@ -1296,34 +1313,13 @@ export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = 
     // Unified water-blind entry for float-capable movers still on dry land:
     // validate the whole step (core + nose columns) with buoyancy as
     // support, so water reads as free instead of a floor-depth air wall.
-    // The refusal gate lives in the contact lottery (transitions.js): a
-    // ride/ignore draw arms the veto below and the veto turns the
-    // same water back into a wall until stuck re-picks the mob away.
     // The hull itself stays checked at the current dry level above, so
     // walking onto the edge never clips: the descent below the bank top
     // happens through the vertical plane once the body overlaps water.
-    if (!floating && mobCanFloat(mob) && ((mob._transNoEntryT ?? 0) <= 0 || mob.liquid != null)
+    // Deterministic: reachable surface-level water is simply entered
+    // (tall columns/lids belong to liquidcolumn.js, armed upstream).
+    if (!floating && mobCanFloat(mob)
       && floatEntryOkAt(mob, nx, nz, mob.pos.y, yaw, foot)) return true;
-    // Vetoed entry (lottery refusal): the mob never steps onto liquid — the
-    // vetoed bank reads as a wall until it runs out. Covers the core and
-    // nose columns alike.
-    if (!floating && (mob._transNoEntryT ?? 0) > 0) {
-      const wetBelow = (x, z) => {
-        const bx = Math.floor(x), bz = Math.floor(z);
-        for (let by = Math.floor(mob.pos.y); by >= Math.floor(mob.pos.y) - (mob.maxDrop ?? 1) - 1; by--) {
-          if (isLiquid(getBlock(bx, by, bz))) return true;
-        }
-        return false;
-      };
-      // Already hanging over the liquid (a bank slide left the core column
-      // there, the footprint still on the bank): the core column no longer
-      // vetoes, so the body can step back off it — refusing every wet core
-      // destination froze it on the spot. The nose column still refuses
-      // heading further in.
-      if (!wetBelow(mob.pos.x, mob.pos.z) && wetBelow(nx, nz)) return false;
-      const gx = nx + Math.sin(yaw) * foot, gz = nz + Math.cos(yaw) * foot;
-      if (wetBelow(gx, gz)) return false;
-    }
     // Bounded drift, gated on the takeoff level: legal descents keep
     // their glide, falls over void drop straight from the first tick.
     if (!supported) {
