@@ -5,7 +5,8 @@
 //
 // Debug rendering (one rule, see nav-debug.js): 3D strategies draw cubes
 // everywhere; otherwise dry cells draw a floor slab while they hold their
-// level and a green cube on any level change (down or up), while wet cells
+// level and one green cube per level change on the lower cell (takeoff
+// cell going up, landing cell going down), while wet cells
 // draw a half-height box centred on their liquid surface (cruise, shore,
 // air-exit and water-landing legs alike). Only the unconsumed tail
 // (path.slice(nav.index)) draws, so walked cells disappear as the mob

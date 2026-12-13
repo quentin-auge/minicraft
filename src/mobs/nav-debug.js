@@ -3,12 +3,14 @@
 //
 // Rule (face vs volume vs surface): 3D strategies (moves3D true: future
 // swim/fly) draw everything as full green cubes. Otherwise the regime
-// decides: a DRY cell draws the face when it holds its level (thin floor
-// slab on the feet-cell floor, i.e. on top of the supporting block) and
-// the volume on any level change (a step down OR a step/jump up) as a
-// full 1-block green cube — except a dry landing out of water at the
-// exited surface level (the shore hop): it reads flat (slab), while a fall
-// out of the water below the surface reads like any other drop (cube);
+// decides: a DRY cell draws the face (thin floor slab on the feet-cell
+// floor, i.e. on top of the supporting block) and one green cube marks
+// each dry level change on the LOWER of the two cells — the landing cell
+// of a step down, the takeoff cell of a step/jump up (the upper landing
+// then reads slab like any stood-on tread) — except a dry landing out of
+// water at the exited surface level (the shore hop): it reads flat
+// (slab), while a fall out of the water below the surface reads like any
+// other drop (cube);
 // a WET cell (any float leg: cruise, shore or
 // air exit, water landing) draws a half-height 1x0.5x1 green box centred
 // on its liquid surface — half above, half below — the same read as a
@@ -67,17 +69,27 @@ export function nextNavCap(cap, need) {
   return Math.min(next, NAV_OVERLAY_MAX);
 }
 
-// One cell's kind: 'cube' for any 3D strategy or any DRY level change
-// (up or down), 'surf' for every wet cell, 'slab' for a dry level hold —
-// and for a dry landing out of water at the exited surface level (the
-// shore hop reads flat): only a fall below the surface reads as a drop.
-// prev null (first cell) reads slab — unless it is wet, which reads surf.
-export function navCellKind(prev, cur, moves3D) {
+// One cell's kind: 'cube' for any 3D strategy, for the takeoff cell of a
+// dry step up (next dry cell higher) and for the landing cell of a dry
+// step down (prev dry cell higher) — the cube sits on the lower cell of
+// the level change, so an upper landing reads 'slab' like any hold;
+// 'surf' for every wet cell; 'slab' otherwise, including a dry landing
+// out of water at the exited surface level (the shore hop reads flat —
+// only a fall below the surface reads as a drop).
+// prev null (first cell) reads slab unless it is wet (surf) or itself
+// takes off upward (cube, by the next-cell rule).
+export function navCellKind(prev, cur, moves3D, next = null) {
   if (moves3D) return "cube";
   if (cur?.wet === true) return "surf";
+  if (next && next.wet !== true && (next.y ?? cur.y) > cur.y + NAV_LEVEL_EPS) {
+    return "cube";
+  }
   if (prev == null) return "slab";
   if (prev.wet === true && prev.surface != null && cur.y >= prev.surface - NAV_LEVEL_EPS) {
     return "slab";
+  }
+  if (prev.wet !== true) {
+    return prev.y > cur.y + NAV_LEVEL_EPS ? "cube" : "slab";
   }
   const refY = prev.y ?? cur.y;
   return Math.abs(cur.y - refY) > NAV_LEVEL_EPS ? "cube" : "slab";
@@ -93,11 +105,14 @@ export function remainingNavCells(mob) {
 }
 
 // Iterate cells with their kind (single loop behind both overlays).
-// visit(kind, cell) — kind is 'slab', 'cube' or 'surf'.
+// visit(kind, cell) — kind is 'slab', 'cube' or 'surf'. Each cell reads
+// its predecessor (step-down landing, shore hop) and its successor (the
+// step-up takeoff cube sits on this cell, so the lookahead rides along).
 export function eachNavKind(cells, moves3D, visit) {
   let prev = null;
-  for (const c of cells) {
-    visit(navCellKind(prev, c, moves3D), c);
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i];
+    visit(navCellKind(prev, c, moves3D, cells[i + 1] ?? null), c);
     prev = c;
   }
 }

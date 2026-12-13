@@ -1,6 +1,7 @@
 // Nav-overlay rule: one rule behind every green nav path (cheat target
-// debug + soak dispatch). Dry flat cells read as floor slabs (the face),
-// dry level changes — down OR up — read as green cubes (the volume), 3D
+// debug + soak dispatch). Dry cells read as floor slabs (the face), and
+// one green cube (the volume) marks each dry level change on its lower
+// cell — the takeoff cell going up, the landing cell going down — 3D
 // movers read cubes everywhere, and every wet cell (any float leg: cruise,
 // entry, shore/air exit, water landing) reads as a half-height box centred
 // on its liquid surface. Only the unconsumed tail (path.slice(nav.index))
@@ -47,12 +48,17 @@ function kindsOf(cells, moves3D = false) {
 assert.equal(navCellKind(null, { y: 1 }, false), "slab", "first cell reads slab");
 assert.equal(navCellKind({ y: 1 }, { y: 1, wet: false }, false), "slab", "dry hold reads slab");
 assert.equal(navCellKind({ y: 1 }, { y: 0, wet: false }, false), "cube", "dry step down reads cube");
-assert.equal(navCellKind({ y: 1 }, { y: 2, wet: false }, false), "cube", "dry jump up reads cube too");
+assert.equal(navCellKind({ y: 1 }, { y: 2, wet: false }, false), "slab", "dry jump-up landing reads slab");
+assert.equal(navCellKind({ y: 1 }, { y: 1, wet: false }, false, { y: 2, wet: false }), "cube", "dry step-up takeoff reads cube");
+assert.equal(navCellKind(null, { y: 1 }, false, { y: 2 }), "cube", "first cell taking off upward reads cube");
+assert.equal(navCellKind({ y: 1 }, { y: 1 }, false, { y: 1 + NAV_LEVEL_EPS / 2 }), "slab", "upward dust stays slab");
+assert.equal(navCellKind({ y: 1 }, { y: 1 }, false, { y: 1.5, wet: true, surface: 2 }), "slab", "takeoff into water reads slab (wet cell surfs instead)");
 assert.equal(navCellKind({ y: 1 }, { y: 1 + NAV_LEVEL_EPS / 2, wet: false }, false), "slab", "dry dust stays slab");
 assert.equal(navCellKind({ y: 1 }, { y: 1, wet: true, surface: 2 }, false), "surf", "wet hold reads surf");
 assert.equal(navCellKind({ y: 2 }, { y: 1.5, wet: true, surface: 2 }, false), "surf", "wet change reads surf too");
 assert.equal(navCellKind(null, { y: 1.5, wet: true, surface: 2 }, false), "surf", "first wet cell reads surf");
 assert.equal(navCellKind({ y: 1.6, wet: true, surface: 2 }, { y: 2, wet: false }, false), "slab", "hop out at surface level reads slab");
+assert.equal(navCellKind({ y: 1.6, wet: true, surface: 2 }, { y: 2, wet: false }, false, { y: 3, wet: false }), "cube", "shore landing taking off upward reads cube");
 assert.equal(navCellKind({ y: 1.6, wet: true, surface: 2 }, { y: 1, wet: false }, false), "cube", "fall out below the surface reads cube");
 assert.equal(navCellKind({ y: 1.6, wet: true, surface: null }, { y: 2, wet: false }, false), "cube", "legacy wet cell without surface falls back to the level rule");
 assert.equal(navCellKind({ y: 1 }, { y: 0 }, true), "cube", "3D down reads cube");
@@ -93,6 +99,20 @@ console.log("PASS pose");
 }
 console.log("PASS consume");
 
+// --- dry sequences: the cube sits on the lower cell of each level change -
+{
+  const seq = (ys) => kindsOf(ys.map((y, i) => ({ x: i, y, z: 0 }))).map(([k]) => k);
+  assert.deepEqual(seq([1, 1, 2, 2]), ["slab", "cube", "slab", "slab"],
+    "walk+step up: cube on the takeoff, slab on the landing");
+  assert.deepEqual(seq([1, 2, 3, 3]), ["cube", "cube", "slab", "slab"],
+    "stair up: cubes on takeoffs, slab on the final tread");
+  assert.deepEqual(seq([1, 2, 1]), ["cube", "slab", "cube"],
+    "muret: cubes on both lower cells, slab on top");
+  assert.deepEqual(seq([3, 2, 1, 1]), ["slab", "cube", "cube", "slab"],
+    "stair down: cubes on the landings (unchanged)");
+}
+console.log("PASS sequences");
+
 // --- sizing: growable, capped ------------------------------------------
 assert.equal(nextNavCap(NAV_OVERLAY_MIN, 10), NAV_OVERLAY_MIN, "small need keeps capacity");
 assert.ok(nextNavCap(NAV_OVERLAY_MIN, NAV_OVERLAY_MIN + 1) > NAV_OVERLAY_MIN, "long path grows");
@@ -119,7 +139,7 @@ console.log("PASS sizing");
   for (let i = 0; i < kinds.length; i++) {
     const [k, c] = kinds[i];
     const prev = i === 0 ? null : kinds[i - 1][1];
-    assert.equal(k, navCellKind(prev, c, false), `stair: cell ${i} follows the rule`);
+    assert.equal(k, navCellKind(prev, c, false, kinds[i + 1]?.[1] ?? null), `stair: cell ${i} follows the rule`);
   }
 }
 console.log("PASS dry-flight");
@@ -148,7 +168,7 @@ console.log("PASS dry-flight");
   for (let i = 0; i < kinds.length; i++) {
     const [k, c] = kinds[i];
     const prev = i === 0 ? null : kinds[i - 1][1];
-    assert.equal(k, navCellKind(prev, c, false), `pool: cell ${i} follows the rule`);
+    assert.equal(k, navCellKind(prev, c, false, kinds[i + 1]?.[1] ?? null), `pool: cell ${i} follows the rule`);
     if (c.wet === true) {
       assert.equal(k, "surf", `pool: wet cell ${i} reads surf`);
       assert.ok(c.surface != null, `pool: wet cell ${i} carries its surface`);
@@ -198,7 +218,7 @@ console.log("PASS wet-legs");
   for (let i = 0; i < kinds.length; i++) {
     const [k, c] = kinds[i];
     const prev = i === 0 ? null : kinds[i - 1][1];
-    assert.equal(k, navCellKind(prev, c, false), `cliff: cell ${i} follows the rule`);
+    assert.equal(k, navCellKind(prev, c, false, kinds[i + 1]?.[1] ?? null), `cliff: cell ${i} follows the rule`);
   }
   const fall = kinds.findIndex(([, c], i) =>
     i > 0 && c.wet !== true && kinds[i - 1][1].wet === true);

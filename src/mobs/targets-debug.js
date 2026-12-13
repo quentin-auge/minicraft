@@ -192,9 +192,10 @@ function refreshOverlay() {
   const m = new THREE.Matrix4();
   let n = 0;
   // The path: one rule behind every nav overlay (see nav-debug.js) —
-  // floor slabs while the level holds, green cubes on level changes
-  // (up or down, dry or wet) and for 3D movers. Only the unconsumed tail
-  // draws (see tickTargetDebug: state.path is already sliced).
+  // floor slabs while the level holds, one green cube per dry level
+  // change on its lower cell (takeoff going up, landing going down), wet
+  // legs as surface boxes, and cubes everywhere for 3D movers. Only the
+  // unconsumed tail draws (see tickTargetDebug: state.path is sliced).
   eachNavKind(path, !state.pathFlat, (kind, c) => {
     if (n >= capacity) return;
     const p = navCellPose(c, kind);
