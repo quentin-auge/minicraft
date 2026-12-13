@@ -29,16 +29,14 @@ import {
 import { isLiquid } from "../core/blocks.js";
 import { mobXZLimit } from "../world/level.js";
 import {
-  groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, floatLevelAt,
-  SHORE_EXIT_EPS, liquidSurface, NO_EXPIRY, commitStanceCellY, effStepUp,
-  diagonalSweepFree,
+  groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport,
+  NO_EXPIRY, commitStanceCellY, effStepUp,
 } from "./step.js";
-import { liquidDriftLevelAt, liquidLandingBelow } from "./liquidcolumn.js";
-import { dropAllowed } from "./livestock.js";
 import { dirVec, normYaw } from "./corridor.js";
-import { cornerCrossing, stairDiagonal, VIA_LEAVE_DROP } from "./stairs.js";
+import { cornerCrossing, VIA_LEAVE_DROP } from "./stairs.js";
 import { ARRIVE_D } from "./roam.js";
-import { mobType, mobCanFloat } from "./registry.js";
+import { mobType } from "./registry.js";
+import { neighborEdges, floatStartStance } from "./moves.js";
 import { contactGoalTiers, targetCells, targetKind, registerTargetKind, createTarget } from "./targets.js";
 
 // Traversal strategy registry (stable keys).
@@ -54,7 +52,7 @@ export function registerTraversalStrategy(spec) {
 }
 
 // First registered strategy whose capability set the mob has. Registry
-// order is the priority order (ground walk first).
+// order is the priority order (float-walk before ground-walk).
 export function pickStrategy(capabilities) {
   for (const s of TRAVERSAL_STRATEGIES) {
     if ((s.capabilities ?? []).every((c) => capabilities?.[c])) return s;
@@ -62,110 +60,20 @@ export function pickStrategy(capabilities) {
   return null;
 }
 
-// 8-way neighbour order: cardinals first, then diagonals — fixed, so two
-// plans over the same world always return the same path.
-const DIRS8 = [
-  [1, 0], [-1, 0], [0, 1], [0, -1],
-  [1, 1], [1, -1], [-1, 1], [-1, -1],
-];
-// A corner crossing is a detour: the mob walks wide around the core,
-// so it costs more than the straight diagonal and the planner prefers
-// the cardinal way whenever one exists.
-const STAIR_DETOUR_COST = 0.6;
+// Edge eligibility and costs live in moves.js (the free-move graph the
+// locomotion commits execute). Tier order (see contactGoalTiers) is the
+// arrival definition and always wins.
 
-// One floating step from a plan node: water, dry, or a plain lateral air
-// exit. Water nodes carry their surface so the search keeps levels
-// continuous; dry nodes behave exactly like ground-walk nodes.
-function floatStep(ctx, from, x, z) {
-  const mob = ctx.mob;
-  const cx = x + 0.5, cz = z + 0.5;
-  const fl = liquidDriftLevelAt(mob, cx, cz, from.y) ?? floatLevelAt(mob, cx, cz, from.y);
-  if (fl) {
-    if (from.wet && Math.abs(fl.surface - (from.surface ?? fl.surface)) > 1e-3) return null;
-    // Water neighbours only need a continuous level surface with headroom:
-    // the hull may graze a bank while crossing (the drive's contact slide
-    // resolves it), so no body-fit veto here.
-    if (!centerHeadroom(cx, fl.y, cz, mob.h)) return null;
-    return { y: fl.y, wet: true, surface: fl.surface };
-  }
-  if (from.wet) {
-    // Plain lateral air exit: free air at the ride level with a real
-    // landing below (ground or water) — the same rule the stepper allows.
-    // Only past the step-down bound (or onto water): small drops stay on
-    // the legacy shore path, so pool rims keep their hop. The fall itself
-    // is executed by the shared gravity, so the edge costs one step like
-    // any other. Columns that refuse the ride-level fit (a shore at or
-    // above it) fall through to the shore rule below.
-    if (liquidSurface(cx, from.y, cz, 0.05, mob.h) == null
-      && !aabbIntersectsSolid(cx, from.y, cz, mob.hw, mob.h)
-      && centerHeadroom(cx, from.y, cz, mob.h)) {
-      const landing = liquidLandingBelow(mob, cx, cz, from.y);
-      const deep = landing != null
-        && (landing.wet || landing.y < from.y - (ctx.maxDrop ?? mob.maxDrop ?? 1) - 1e-3);
-      if (deep) {
-        if (landing.wet) return { y: landing.y, wet: true, surface: landing.surface };
-        if (!ctx.walkable(x, landing.y, z)) return null;
-        return { y: landing.y, wet: false, surface: null };
-      }
-    }
-    // Shore exit: a dry landing at most at the water surface level, within
-    // the step-down bound; the executor performs the physical hop onto it.
-    // The overlay reads this landing flat (slab): the mob hops out onto
-    // the shore — a dry landing below the surface (the air-exit fall)
-    // keeps the drop cube.
-    const g = groundBelow(cx, from.y + 1, cz);
-    if (g == null || from.surface == null || g > from.surface + SHORE_EXIT_EPS) return null;
-    if (g < from.y - (mob.maxDrop ?? 1) - 1e-3) return null;
-    if (aabbIntersectsSolid(cx, g, cz, mob.hw, mob.h)) return null;
-    if (!ctx.walkable(x, g, z)) return null;
-    return { y: g, wet: false, surface: null };
-  }
-  const g = ctx.groundLevel(x, z, from.y);
-  if (g == null) return null;
-  if (!ctx.walkable(x, g, z)) return null;
-  return { y: g, wet: false, surface: null };
-}
+// Traversal edges come from moves.js neighborEdges (the free-move graph);
+// both shipped strategies share it and differ only in capability gate
+// and start stance.
 
-// Floating traversal for walk+float mobs: the dry branch is ground-walk
-// unchanged, while reachable water plans at the shared float level and
-// only surface-level shores are plannable exits.
-function floatWalkNeighbors(ctx, node) {
-  const out = [];
-  for (const [dx, dz] of DIRS8) {
-    const to = floatStep(ctx, node, node.x + dx, node.z + dz);
-    if (!to) continue;
-    if (dx && dz) {
-      const ox = floatStep(ctx, node, node.x + dx, node.z);
-      if (!ox) continue;
-      const oz = floatStep(ctx, node, node.x, node.z + dz);
-      if (!oz) continue;
-      // Dry flat diagonals read the ground-walk corner rule: free only
-      // when both corners walk dry AT the takeoff level (axis-separated
-      // passage), else the body must sweep the shared corner clear —
-      // two diagonal ground blocks are a pinch, not a doorway. Wet or
-      // level-changing diagonals keep the existence rule above (the
-      // float drive grazes banks by contact slide).
-      if (!node.wet && !to.wet && to.y === node.y &&
-        !(ox.y === node.y && oz.y === node.y && !ox.wet && !oz.wet) &&
-        !diagonalSweepFree(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz, to.y)) continue;
-    }
-    out.push({ x: node.x + dx, y: to.y, z: node.z + dz, wet: to.wet, surface: to.surface, cost: dx && dz ? Math.SQRT2 : 1 });
-  }
-  return out;
-}
-
-// Floating start cell: a submerged float-capable mob plans from its
-// expected ride level (drift level under a lid) instead of requiring dry
-// support below it.
+// Floating start cell: a submerged float-capable mob plans from the
+// true ride level of the column it floats in (moves.js floatStartStance,
+// any depth), instead of requiring dry support below it.
 function floatStartCell(mob) {
-  const wet = liquidSurface(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h) != null;
-  if (wet && mobCanFloat(mob)) {
-    const fl = liquidDriftLevelAt(mob, mob.pos.x, mob.pos.z, mob.pos.y)
-      ?? floatLevelAt(mob, mob.pos.x, mob.pos.z, mob.pos.y);
-    if (fl) {
-      return { x: Math.floor(mob.pos.x), y: fl.y, z: Math.floor(mob.pos.z), wet: true, surface: fl.surface };
-    }
-  }
+  const wet = floatStartStance(mob, true);
+  if (wet) return wet;
   const g = startCell(mob);
   if (!g) return null;
   return { ...g, wet: false, surface: null };
@@ -180,77 +88,18 @@ registerTraversalStrategy({
   // shared with ground walk (see the module header).
   moves3D: false,
   startCell: floatStartCell,
-  neighbors: floatWalkNeighbors,
+  neighbors: neighborEdges,
 });
 
-// Ground walk: flat ground plus step-down and step-up ground within the
-// mob's windows (stairs climb like they descend, through the step hop),
-// dry feet, body and headroom clear. All its
-// cells are dry, so the overlay draws slabs on the level and cubes on
-// changes — the one nav-debug.js rule. Diagonal
-// moves never cut a corner: both orthogonal neighbours must walk from
-// the same node, so corridors stay cardinal — and a corner (lone-tread,
-// vector-driven) diagonal must sweep clear: no solid in either corner
-// square inside the swept band, so a walkable-at-its-own-level corner (a
-// lower tread, a standable top) never flanks the body at body height (the
-// spiral's central column). The only sweep exemption is the genuinely
-// axis-separated case: both corner cells walkable AT the takeoff level
-// (the executor walks row then column) — a corner that only walks as a
-// standable top flank does not count, or two diagonal blocks would read
-// as a passable pinch between their touching edges.
+// Ground walk: the same free-move edges, dry only (no float capability,
+// so stanceEdge never offers a wet target). A strategy that moves in 3D
+// (jump, swim, fly) declares moves3D and keeps the volumetric path; its
+// edges register in moves.js, never here.
 registerTraversalStrategy({
   key: "ground-walk",
   capabilities: ["walk"],
-  // A flat strategy: the mob walks the ground, so its path lies on the
-  // floors. A strategy that moves in 3D (jump, swim, fly) declares
-  // moves3D and keeps the volumetric path.
   moves3D: false,
-  neighbors(ctx, node) {
-    const out = [];
-    for (const [dx, dz] of DIRS8) {
-      const g = ctx.groundLevel(node.x + dx, node.z + dz, node.y);
-      if (g == null) continue;
-      if (!ctx.walkable(node.x + dx, g, node.z + dz)) continue;
-      let stair = null;
-      if (dx && dz) {
-        // A stair diagonal in either direction: the flight turns around
-        // a solid corner (a newel post), and the mob walks the crossing
-        // point clear of it and steps onto the tread beyond — up as well
-        // as down. The corner cells do not walk, so the plain corner
-        // rule would refuse the whole staircase. A flat diagonal (the
-        // end of a wall) keeps the plain rule, its body would never fit
-        // the crossing.
-        //
-        // The same rule the step scan reads (stairs.js): the diagonal is
-        // walkable whenever the body can sweep the corner, and around a
-        // core it takes the crossing point. Both must agree, or the plan
-        // would refuse a staircase the yellow commit climbs.
-        if (g !== node.y) {
-          stair = stairDiagonal(ctx.mob, node.x, node.z, dx, dz, node.y);
-          if (!stair) continue;
-        } else {
-          const gx = ctx.groundLevel(node.x + dx, node.z, node.y);
-          const gz = ctx.groundLevel(node.x, node.z + dz, node.y);
-          if (gx == null || gz == null) continue;
-          if (!ctx.walkable(node.x + dx, gx, node.z)) continue;
-          if (!ctx.walkable(node.x, gz, node.z + dz)) continue;
-          // Axis-separated exemption only when both corners walk AT the
-          // takeoff level (gx/gz are their own standable levels, already
-          // walkable-checked above). A corner that walks merely as a
-          // standable top (+1) flanks the oblique body — the pinch
-          // between two diagonal blocks — so the sweep decides.
-          if (!(gx === node.y && gz === node.y) &&
-            !diagonalSweepFree(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz, g)) continue;
-        }
-      }
-      // A corner crossing is a detour: the mob walks wide around the core
-      // and drops, so it costs more than the straight diagonal and the
-      // planner prefers the cardinal way whenever one exists.
-      out.push({ x: node.x + dx, y: g, z: node.z + dz,
-        cost: dx && dz ? Math.SQRT2 + (stair ? STAIR_DETOUR_COST : 0) : 1 });
-    }
-    return out;
-  },
+  neighbors: neighborEdges,
 });
 
 // Planner budget: the search gives up rather than crawling a huge world.
@@ -351,20 +200,15 @@ function startCell(mob) {
   return { x: best.x, y: best.g, z: best.z };
 }
 
-function makeCtx(mob, maxDrop, obstacles = null) {
-  const stepUp = mob.stepUp ?? 0;
+function makeCtx(mob, maxDrop, obstacles = null, capabilities = null) {
   return {
     mob,
     maxDrop,
     obstacles,
-    // Ground top under a cell, when the step from `fromY` is legal
-    // (at most stepUp up, at most maxDrop down — symmetric windows).
-    groundLevel: (x, z, fromY) => {
-      const g = groundBelow(x + 0.5, fromY + 1, z + 0.5);
-      if (g == null) return null;
-      if (!dropAllowed(fromY, g, maxDrop, stepUp)) return null;
-      return g;
-    },
+    // Resolved capabilities rule the wet edges (moves.js): an option-passed
+    // float capability must open water even when the mob type itself was
+    // never registered in this process (headless rigs).
+    canFloat: capabilities ? !!capabilities.float : undefined,
     // A whole feet cell walks: the body fits, the head has room, the
     // feet are dry. Live mobs block the plan like blocks: their bodies
     // are obstacles the route must go around. Plus the level walls: the
@@ -570,7 +414,7 @@ function primeTierSearch(search) {
       search.capped = false;
       return true;
     }
-    const ctx = makeCtx(search.mob, search.mob.maxDrop ?? 1, search.opts.obstacles ?? null);
+    const ctx = makeCtx(search.mob, search.mob.maxDrop ?? 1, search.opts.obstacles ?? null, capabilities);
     // Search radius: the target distance plus a margin, uncapped by
     // default (the node budget below is the time bound); an explicit
     // maxRadius still clamps it for callers that want a tighter search.
@@ -861,7 +705,7 @@ function firstInvalidCell(mob, cells, from, capabilities) {
   if (!cells?.length) return Math.max(0, from ?? 0);
   const strategy = pickStrategy(capabilities ?? resolveCapabilities(mob, {}));
   if (!strategy) return Math.max(0, from ?? 0);
-  const ctx = makeCtx(mob, mob.maxDrop ?? 1, null);
+  const ctx = makeCtx(mob, mob.maxDrop ?? 1, null, capabilities);
   const start = Math.max(0, from ?? 0);
   const first = cells[start];
   if (first && !first.wet && !ctx.walkable(first.x, first.y, first.z)) return start;
@@ -1023,7 +867,7 @@ function serviceDynamicNav(mob) {
       nav._dynImminent = routeLenTo(nav, bad) < NAV_HOLD_DIST;
       const lastValid = bad - 1;
       if (lastValid >= (nav.index ?? 0) && nav._dynSkipLocalFor !== bad) {
-        const ctx = makeCtx(mob, mob.maxDrop ?? 1, null);
+        const ctx = makeCtx(mob, mob.maxDrop ?? 1, null, nav.capabilities);
         const cand = [];
         const hi = Math.min(nav.path.length - 1, bad - 1 + NAV_LOCAL_WINDOW);
         for (let j = bad; j <= hi; j++) {
