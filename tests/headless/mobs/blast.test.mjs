@@ -516,4 +516,34 @@ function flyUntilLanded(m, maxTicks = 480) {
   console.log(`end wall-bounce: x ${m.pos.x.toFixed(2)}`);
 }
 
+// Launch teardown routes through the one relocation reset (carry.js):
+// episode memories stamped at the launch spot never ride the arc.
+{
+  buildFloor(-6, 6, -6, 6);
+  const m = makeCow(0.5, 0.5);
+  m.stepTrail = [{ x: 0.5, z: 0.5, t: 0 }];
+  m._ledgeSeen = new Map([['k', { fails: 3 }]]);
+  m._ledgeDraws = new Map([['k', { t: 0 }]]);
+  m.roam = { mode: 'commit', step: true };
+  m.lane = { axis: 0, entry: Math.PI, lockX: -1, lockZ: -1 };
+  m.followLine = { touch: true };
+  m.nav = { plan: [] };
+  m._turnAway = 2;
+  m._detour = true;
+  m.entryCoolT = 3; m.entryCoolKey = '|1:k';
+  launchMobBlast(m, 2, 6, 0);
+  assert.ok(m._blast, 'blast-reset: the arc owns the mob');
+  assert.equal(m.stepTrail, null, 'blast-reset: step trail forgotten at launch');
+  assert.equal(m._ledgeSeen.size, 0, 'blast-reset: ledge memory forgotten at launch');
+  assert.equal(m._ledgeDraws.size, 0, 'blast-reset: coin refusals forgotten at launch');
+  assert.equal(m.roam, null, 'blast-reset: no commit rides the arc');
+  assert.equal(m.lane, null, 'blast-reset: no lane rides the arc');
+  assert.equal(m.followLine, null, 'blast-reset: no stale touch line rides the arc');
+  assert.equal(m.nav, null, 'blast-reset: no plan rides the arc');
+  assert.equal(m._turnAway, 0, 'blast-reset: no maneuver rides the arc');
+  assert.equal(m._detour, false, 'blast-reset: no detour rides the arc');
+  assert.equal(m.entryCoolT, 0, 'blast-reset: mouth cooldown forgotten at launch');
+  console.log('blast-reset: launch forgets the episode ok');
+}
+
 console.log('blast.test.mjs: ALL PASS');

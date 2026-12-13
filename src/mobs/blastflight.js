@@ -9,8 +9,8 @@ import { dimBound, dimInfinite } from "../core/store.js";
 import { mobXZLimit, mobLevelHalf } from "../world/level.js";
 import { MOON_MIN_Y, moonDimHas } from "../world/moon.js";
 import { anyBodyAlive } from "../world/planets.js";
-import { dropLane, aabbIntersectsSolid, groundBelow, hasSupport, liquidSurface } from "./step.js";
-import { clearNav } from "./nav.js";
+import { aabbIntersectsSolid, groundBelow, hasSupport, liquidSurface } from "./step.js";
+import { resetMobMotion } from "./carry.js";
 import { roamSpan } from "./roam.js";
 
 const noBodyAlive = () => !anyBodyAlive();
@@ -25,15 +25,10 @@ const noBodyAlive = () => !anyBodyAlive();
 export const BLAST_FLIGHT_TIMEOUT = 6;
 export const BLAST_SUBSTEP = 0.5;
 export function launchMobBlast(mob, vx, vy, vz) {
-  dropLane(mob);
-  clearNav(mob);
-  mob.roam = null;
-  mob.followLine = null;
-  mob.passage = null;
-  mob.inPassage = null;
-  mob._plan = null;
-  mob._detour = false;
-  mob._rebase = false;
+  // One relocation teardown (carry.js): lane/nav/roam/passage plus every
+  // episode memory (step trail, ledge, maneuvers, ledgers) — the landing
+  // spot must never inherit the launch spot's frozen episode.
+  resetMobMotion(mob);
   if (mob.vel) mob.vel.y = 0;
   const dimName = mob.dim ?? "over";
   // Walls captured at launch (level edge under the mob, overworld only

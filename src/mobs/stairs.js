@@ -689,6 +689,15 @@ export function clearLedgeMemory(mob) {
   mob._ledgeDraws?.clear();
 }
 
+// Full step-episode forget for relocations (grab/release, blast flight,
+// teleport): the ledge failure memory above plus the trail. One list —
+// clearLedgeMemory owns the ledge fields, this adds the trail, so the
+// relocation reset in carry.js never re-derives the inventory.
+export function clearStepMemory(mob) {
+  clearLedgeMemory(mob);
+  mob.stepTrail = null;
+}
+
 // The generic escape step: install the preferred level change now,
 // for callers that have already decided the mob must get out (the
 // unstick ledger's last resort — its datum headings found nothing).

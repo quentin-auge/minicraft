@@ -27,6 +27,8 @@ import { wallQuitCommit } from "../../../src/mobs/roam.js";
 import { assignNav, planPath } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { clearEntryClaims } from "../../../src/mobs/entry.js";
+import { makeFarmMob, farmTick } from "./audit/harness.mjs";
+import { latchMob, settleReleased } from "../../../src/mobs/carry.js";
 
 const DT = 1 / 60;
 const TOP = 4; // the platform level of the rigs (feet y=4)
@@ -1252,3 +1254,39 @@ console.log("PASS trough-descent");
   assert.ok(tMaxStill <= 120, `pen-top: no long stall descending (max ${tMaxStill} ticks)`);
 }
 console.log("PASS pen-lip");
+// --- grab-putback: a mob grabbed mid-flight and put back at the foot of
+// (or onto) the same staircase forgets the episode memory stamped by the
+// climb — the yellow commit re-takes the flight promptly, twice in a
+// row (the trail/ledge clock must not freeze with the hold).
+{
+  const h = { "0,0": 2, "1,0": 3, "2,0": 4, "3,0": 5, "4,0": 6 };
+  buildRig(h, { floor: 1 });
+  const mob = makeFarmMob("pig", -2.5, 1, 0.5, Math.PI / 2, 7);
+  mob.stepRng = () => 0;
+  mob.target = null; mob.wanderT = 1e9;
+  const runUntil = (n, pred) => {
+    for (let t = 0; t < n; t++) { farmTick([mob], DT); if (pred()) return t; }
+    return -1;
+  };
+  assert.ok(runUntil(900, () => mob.pos.y >= 3.5) >= 0, "putback: the mob climbs mid-flight first");
+  assert.ok((mob.stepTrail?.length ?? 0) > 0, "putback: the climb stamped a trail");
+  const grab = (x, y, z) => {
+    mob.vel.x = 0; mob.vel.y = 0; mob.vel.z = 0;
+    latchMob(mob);
+    assert.equal(mob.stepTrail, null, "putback: the latch forgets the trail");
+    assert.equal(mob._ledgeSeen?.size ?? 0, 0, "putback: the latch forgets remembered lips");
+    assert.equal(mob.roam, null, "putback: the latch drops the commit");
+    mob.pos.x = x; mob.pos.y = y; mob.pos.z = z;
+    settleReleased(mob, Math.PI / 2);
+  };
+  grab(-2.5, 1, 0.5);
+  const firstAtFoot = runUntil(360, () => mob.roam?.step === true);
+  assert.ok(firstAtFoot >= 0 && firstAtFoot < 180,
+    `putback: yellow re-takes at the foot promptly (first step @${firstAtFoot})`);
+  assert.ok(runUntil(1200, () => mob.pos.y >= 6 - 1e-3) >= 0, "putback: the re-climb reaches the top");
+  grab(1.5, 3, 0.5);
+  const firstOnTread = runUntil(360, () => mob.roam?.step === true);
+  assert.ok(firstOnTread >= 0 && firstOnTread < 180,
+    `putback: yellow re-takes on a tread promptly (first step @${firstOnTread})`);
+}
+console.log("PASS grab-putback");

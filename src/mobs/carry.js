@@ -1,6 +1,11 @@
-// Carried-mob state (grab → hold → release), three-free: no THREE, no store,
-// no mob-system imports except the dependency-free type registry.
+// Carried-mob state (grab → hold → release), three-free: no THREE, no store.
+// resetMobMotion is the ONE relocation teardown every grab/release/blast/
+// teleport path routes through: it delegates the nav plan to clearNav and
+// the step/ledge memory to stairs.clearStepMemory, then clears the shared
+// displacement fields directly (plain data, no imports needed for those).
 import { mobType } from "./registry.js";
+import { clearNav } from "./nav.js";
+import { clearStepMemory } from "./stairs.js";
 // The holder (hook/main) positions bodies through
 // duck-typed {pos.set, vel.set, root.rotation} and passes an isSolidAt
 // predicate for placement, so this module stays headless-testable. Per-mob
@@ -78,19 +83,40 @@ export function tickHeld(eye, dir, yaw) {
   if (held.vel?.set) held.vel.set(0, 0, 0);
 }
 
-// Generic motion reset shared by every release path: velocity, steering, and
-// stale servo/lane state, so a freed mob never resumes a frozen commit.
+// Generic motion reset shared by every relocation path (grab latch, hold
+// release, carry sever, rocket ride handoff, blast launch, teleport): the
+// mob must never resume a frozen episode at its new spot. The inventory is
+// total — every displacement memory field any mover writes is cleared here
+// or by the two delegated owners (clearNav for the plan + dynamic-layer
+// registration, clearStepMemory for the ledge/trail episode). Deliberate
+// survivors: the seeded draw streams (jrng/stepRng — determinism), the
+// monotone ledge clock (every stamp it ordered is cleared), identity and
+// body shape. carry.test.mjs pins this inventory field by field: adding a
+// memory field anywhere means adding its clear here and its assert there.
 export function resetMobMotion(mob) {
+  if (!mob) return;
   if (mob.vel?.set) mob.vel.set(0, 0, 0);
+  clearNav(mob);
+  clearStepMemory(mob);
   mob.target = null;
   mob.path = null;
   mob.pathKey = null;
   mob.blockedT = 0;
   mob.wanderT = 2 + Math.random() * 3;
   mob.lane = null;
+  mob.followLine = null;
+  mob.followRel = 0;
+  mob.followCool = 0;
+  mob.turnHold = 0;
+  mob.noseTurn = null;
   mob._onewide = null;
   mob._passT = 0; mob._passPeer = null; mob._passPreT = 0; mob._passPrePeer = null;
-  mob._passSide = 0; mob._lineOff = 0; mob._passSettle = 0; mob.noseTurn = null;
+  mob._passSide = 0; mob._passAge = 0; mob._passPreD = 0; mob._passHug = false;
+  mob._passOver = 0; mob._passStill = 0; mob._passNull = 0;
+  mob._lineOff = 0; mob._lineOffAxis = null; mob._passSettle = 0;
+  mob._detachFor = null; mob._detachForAge = 0;
+  mob._courtesyPeer = null; mob._pushed = false;
+  mob._transPrev = null; mob._transDecision = null;
   mob.passage = null;
   mob.inPassage = false;
   mob.oneWide = false;
@@ -99,8 +125,52 @@ export function resetMobMotion(mob) {
   mob.blendFrom = null;
   mob.blendT = 0;
   mob.entryScanT = 0;
+  mob.entryCoolT = 0;
+  mob.entryCoolKey = null;
   mob.roam = null;
   mob.stepping = false;
+  // Maneuvers, hops and regimes own their slice while live; none survives.
+  mob.hop = null;
+  mob.hopCd = 0;
+  mob.liquid = null;
+  mob._detour = false;
+  mob._turnAway = 0;
+  mob._peerHold = false; mob._peerHoldAxis = null; mob._peerHoldT = 0; mob._holdTurn = false;
+  mob._plan = null; mob._planFree = 0; mob._planHold = null; mob._prevForce = null; mob._rebase = false;
+  mob._peerStall = 0; mob.servoStall = 0; mob.stuckT = 0; mob._escapeT = 0; mob._seekStall = 0;
+  mob._railFlipT = 0; mob._yieldHold = false;
+  mob._grindCool = 0; mob._grindD = 0; mob._grindEp = 0; mob._grindPeer = null;
+  mob._blast = null;
+  mob._starRide = null;
+  // Progress ledgers (unstick anchor, stall sampler): re-anchor at the new
+  // spot instead of measuring the relocation itself as progress/motion.
+  mob._prog = null;
+  mob._progTgt = null; mob._progAge = 0; mob._progD = 0; mob._progBad = 0;
+  mob._adv = 0;
+  if (typeof mob.pos?.x === "number") { mob.lastX = mob.pos.x; mob.lastZ = mob.pos.z; }
+  if (typeof mob.pos?.y === "number") mob.fallFrom = mob.pos.y;
+  // Liquid-column aux reads (the regime object above is the state; these
+  // are its cached caps/flags and must not outlive it at a new spot).
+  mob._liquidCapY = null;
+  mob._liquidConfined = false;
+  mob._liquidRearmT = 0;
+  mob._liqLastY = null;
+  mob._liquidQueued = false;
+  // Soak episode (soak.js releaseMob field-for-field, plus its maps).
+  mob._soakQueue = null;
+  mob._soakResume?.clear();
+  mob._soakRefused?.clear();
+  mob._soakLegs = null;
+  mob._soakDwell = 0;
+  mob._soakDwellExt = 0;
+  mob._soakGone = null;
+  mob._soakFace = false;
+  mob._soakFaceT = 0;
+  mob._soakPivot = false;
+  mob._soakPivotT = 0;
+  mob._soakLeave = null;
+  mob._soakSwapT = 0;
+  mob._soakSwapRev = null;
 }
 
 // Ride intent handoff (rocket riders): the freeze owns the whole trip, but

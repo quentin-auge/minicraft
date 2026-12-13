@@ -142,6 +142,85 @@ assert.equal(staysHullPinned(rider), false, "latch hands the frame to the hook")
   console.log("PASS carry-ride-handoff");
 }
 
+// --- reset inventory: a relocation forgets EVERY displacement memory ----
+{
+  const P = {};
+  const dirty = {
+    pos: { x: 1, y: 2, z: 3, set(x, y, z) { this.x = x; this.y = y; this.z = z; } },
+    vel: { set() {} },
+    jrng: () => 0.5, stepRng: () => 0.25, _ledgeClock: 42,
+    target: P, path: P, pathKey: "k", blockedT: 3,
+    lane: P, followLine: P, followRel: 1, followCool: 2, turnHold: 1, noseTurn: P,
+    _onewide: P, passage: P, inPassage: true, oneWide: true, tunnelPass: true, wallFollow: true,
+    blendFrom: 0, blendT: 1, entryScanT: 1, entryCoolT: 1, entryCoolKey: "k",
+    roam: { mode: "commit", step: true }, stepping: true,
+    hop: P, hopCd: 1, liquid: P, nav: { plan: [] },
+    _detour: true, _turnAway: 1, _peerHold: true, _peerHoldAxis: 0, _peerHoldT: 1, _holdTurn: true,
+    _plan: P, _planFree: 3, _planHold: P, _prevForce: P, _rebase: true,
+    _peerStall: 1, servoStall: 1, stuckT: 1, _escapeT: 1, _seekStall: 1,
+    _railFlipT: 1, _yieldHold: true, _grindCool: 1, _grindD: 1, _grindEp: 1, _grindPeer: P,
+    _blast: P, _starRide: P, _adv: 1, lastX: 99, lastZ: 99, fallFrom: 99,
+    _prog: P, _progTgt: P, _progAge: 1, _progD: 1, _progBad: 1,
+    _liquidCapY: 5, _liquidConfined: true, _liquidRearmT: 1, _liqLastY: 1, _liquidQueued: true,
+    stepTrail: [{ x: 0, z: 0, t: 0 }],
+    _ledgeSeen: new Map([["k", { fails: 3 }]]), _visits: [P], _visitDist: 5,
+    _stagnant: true, _tinyPocket: true, _sameLevelPocket: true,
+    _ledgeCands: [P], _ledgeCell: "k", _ledgeCellSince: 1, _ledgeDraws: new Map([["k", { t: 0 }]]),
+    _soakQueue: [P], _soakResume: new Map([["a", 1]]), _soakRefused: new Map([["a", 1]]),
+    _soakLegs: [P], _soakDwell: 1, _soakDwellExt: 1, _soakGone: "k", _soakFace: true, _soakFaceT: 1,
+    _soakPivot: true, _soakPivotT: 1, _soakLeave: P, _soakSwapT: 1, _soakSwapRev: 9,
+    _passT: 1, _passPeer: P, _passPreT: 1, _passPrePeer: P, _passSide: 1, _passAge: 1,
+    _passPreD: 1, _passHug: true, _passOver: 1, _passStill: 1, _passNull: 1,
+    _lineOff: 1, _lineOffAxis: 0, _passSettle: 1, _detachFor: P, _detachForAge: 1,
+    _courtesyPeer: P, _pushed: true, _transPrev: P, _transDecision: P,
+  };
+  const jrng = dirty.jrng, stepRng = dirty.stepRng;
+  latchMob(dirty);
+  assert.equal(dirty._carried, true, "inventory: latch freezes");
+  const cleared = {
+    target: null, path: null, pathKey: null, blockedT: 0,
+    lane: null, followLine: null, followRel: 0, followCool: 0, turnHold: 0, noseTurn: null,
+    _onewide: null, passage: null, inPassage: false, oneWide: false, tunnelPass: false, wallFollow: false,
+    blendFrom: null, blendT: 0, entryScanT: 0, entryCoolT: 0, entryCoolKey: null,
+    roam: null, stepping: false, hop: null, hopCd: 0, liquid: null, nav: null,
+    _detour: false, _turnAway: 0, _peerHold: false, _peerHoldAxis: null, _peerHoldT: 0, _holdTurn: false,
+    _plan: null, _planFree: 0, _planHold: null, _prevForce: null, _rebase: false,
+    _peerStall: 0, servoStall: 0, stuckT: 0, _escapeT: 0, _seekStall: 0,
+    _railFlipT: 0, _yieldHold: false, _grindCool: 0, _grindD: 0, _grindEp: 0, _grindPeer: null,
+    _blast: null, _starRide: null, _adv: 0, lastX: 1, lastZ: 3, fallFrom: 2,
+    _prog: null, _progTgt: null, _progAge: 0, _progD: 0, _progBad: 0,
+    _liquidCapY: null, _liquidConfined: false, _liquidRearmT: 0, _liqLastY: null, _liquidQueued: false,
+    stepTrail: null, _visitDist: 0, _stagnant: false, _tinyPocket: false, _sameLevelPocket: false,
+    _ledgeCands: null, _ledgeCell: null,
+    _soakQueue: null, _soakLegs: null, _soakDwell: 0, _soakDwellExt: 0, _soakGone: null,
+    _soakFace: false, _soakFaceT: 0, _soakPivot: false, _soakPivotT: 0, _soakLeave: null,
+    _soakSwapT: 0, _soakSwapRev: null,
+    _passT: 0, _passPeer: null, _passPreT: 0, _passPrePeer: null, _passSide: 0, _passAge: 0,
+    _passPreD: 0, _passHug: false, _passOver: 0, _passStill: 0, _passNull: 0,
+    _lineOff: 0, _lineOffAxis: null, _passSettle: 0, _detachFor: null, _detachForAge: 0,
+    _courtesyPeer: null, _pushed: false, _transPrev: null, _transDecision: null,
+  };
+  for (const [field, want] of Object.entries(cleared)) {
+    assert.equal(dirty[field], want, `inventory: ${field} cleared (got ${dirty[field]})`);
+  }
+  assert.equal(dirty._ledgeCellSince, 42, "inventory: ledge cell dwell re-based on the clock");
+  assert.equal(dirty._ledgeSeen.size, 0, "inventory: ledge seen forgotten");
+  assert.equal(dirty._ledgeDraws.size, 0, "inventory: ledge draws forgotten");
+  assert.deepEqual(dirty._visits, [], "inventory: visits forgotten");
+  assert.equal(dirty._soakResume.size, 0, "inventory: soak resume forgotten");
+  assert.equal(dirty._soakRefused.size, 0, "inventory: soak refusals forgotten");
+  assert.ok(dirty.wanderT >= 2 && dirty.wanderT <= 5, "inventory: fresh wander wait armed");
+  assert.equal(dirty.jrng, jrng, "inventory: seeded journal stream survives");
+  assert.equal(dirty.stepRng, stepRng, "inventory: seeded step stream survives");
+  assert.equal(dirty._ledgeClock, 42, "inventory: monotone ledge clock survives (stamps cleared)");
+  // Release unfreezes onto the same clean slate.
+  settleReleased(dirty, Math.PI);
+  assert.equal(dirty._carried, false, "inventory: release unfreezes");
+  assert.equal(dirty.stepTrail, null, "inventory: still clean after release");
+  assert.equal(dirty.roam, null, "inventory: no resumed commit after release");
+  console.log("PASS carry-reset-inventory");
+}
+
 // --- boxFree / findReleaseSpot on a stub voxel set ---
 const solid = new Set(["0,0,0"]);
 const isSolidAt = (x, y, z) => solid.has(`${x},${y},${z}`);

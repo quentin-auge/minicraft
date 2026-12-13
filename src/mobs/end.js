@@ -1,7 +1,7 @@
 // End-specific mob types: the flying boss and the gaze-reactive Enderman.
 import * as THREE from "three";
 import { registerMobType, registerMobSource, mobType, createMob } from "./registry.js";
-import { isCarried } from "./carry.js";
+import { isCarried, resetMobMotion } from "./carry.js";
 import { registerHomingTarget } from "./homing.js";
 import { pickBlock } from "../player/edit.js";
 import { BLOCK_INFO, isLiquid } from "../core/blocks.js";
@@ -490,6 +490,11 @@ function teleportEnderman(mob, camera, exclude = null) {
   spawnBurst({ x: from.x, y: from.y + 1.2, z: from.z, count: 24, color: [0.55, 0.12, 0.9], speedMin: 1, speedMax: 5, life: 0.45, size: 0.12, gravity: 0 });
   mob.root.position.set(spot.x, spot.y, spot.z);
   mob.pos.copy(mob.root.position);
+  // Relocation teardown (carry.js): the arrival spot never inherits the
+  // departure spot's lane/commits/episode memories.
+  resetMobMotion(mob);
+  if (mob.vel?.set) mob.vel.set(0, 0, 0);
+  else if (mob.vel) { mob.vel.x = 0; mob.vel.y = 0; mob.vel.z = 0; }
   mob.lookTime = 0; mob.angryTime = 0.5; mob.redTime = 0.5;
   spawnBurst({ x: spot.x, y: mob.pos.y + 1.2, z: spot.z, count: 24, color: [0.55, 0.12, 0.9], speedMin: 1, speedMax: 5, life: 0.45, size: 0.12, gravity: 0 });
   if (typeof console !== "undefined" && console.debug) {
