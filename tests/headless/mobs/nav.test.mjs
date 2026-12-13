@@ -364,6 +364,62 @@ floor(-6, -6, 10, 10);
   assert.deepEqual(p.goal, { x: 65, y: 34, z: -95 }, "longrange: the side goal beside the block");
   assert.equal(p.tier, 1, "longrange: reached on the side tier");
 }
+// --- diagonal pinch: two blocks touching at an edge are not a doorway ---
+// Cubes at (1,0) and (0,1) touch at the shared corner point: the
+// diagonal (0,0)->(1,1) squeezes between their touching edges with
+// zero clearance — the body (hw 0.32) cannot pass. Both strategies
+// must refuse that diagonal (the corners only walk as standable tops,
+// which is not the axis-separated case) and route around; in open
+// field the same diagonal stays legal.
+{
+  const CAPSF = { walk: true, float: true };
+  function pinchScene(blocks) {
+    resetWorld("over");
+    setDimension("over");
+    floor(-4, -4, 6, 6);
+    for (const [x, z] of blocks) setBlock(x, 1, z, STONE);
+    const mob = makeMob(0.5, FEET, 0.5);
+    mob.stepUp = 1;
+    return { mob, target: createTarget("block", { x: 3, y: 0, z: 3 }) };
+  }
+  const throughPinch = (p) => p.cells.some((c, i) =>
+    i && c.x === 1 && c.z === 1 && p.cells[i - 1].x === 0 && p.cells[i - 1].z === 0);
+  const assertSweepsClear = (mob, p, label) => {
+    for (let i = 1; i < p.cells.length; i++) {
+      const a = p.cells[i - 1], b = p.cells[i];
+      if (Math.abs(b.x - a.x) === 1 && Math.abs(b.z - a.z) === 1) {
+        assert.ok(diagonalSweepFree(mob, a.x, a.z, a.y, b.x, b.z, b.y),
+          `${label}: diagonal ${a.x},${a.z}->${b.x},${b.z} clears the corner squares`);
+      }
+    }
+  };
+  for (const [label, caps] of [["walk", CAPS], ["walk+float", CAPSF]]) {
+    {
+      const { mob, target } = pinchScene([[1, 0], [0, 1]]);
+      assert.equal(diagonalSweepFree(mob, 0, 0, FEET, 1, 1, FEET), false,
+        `pinch ${label}: the sweep itself refuses the pinch (precondition)`);
+      const p = planPath(mob, target, { capabilities: caps });
+      assert.ok(p, `pinch ${label}: a route around exists`);
+      assert.ok(!throughPinch(p), `pinch ${label}: never squeezes between the diagonal blocks`);
+      assertSweepsClear(mob, p, `pinch ${label}`);
+    }
+    {
+      const { mob, target } = pinchScene([[1, 0]]);
+      const p = planPath(mob, target, { capabilities: caps });
+      assert.ok(p, `pinch-one ${label}: a route around exists`);
+      assert.ok(!throughPinch(p), `pinch-one ${label}: never cuts the single block's corner`);
+      assertSweepsClear(mob, p, `pinch-one ${label}`);
+    }
+    {
+      const { mob, target } = pinchScene([]);
+      const p = planPath(mob, target, { capabilities: caps });
+      assert.ok(p, `pinch-open ${label}: a route exists`);
+      assert.ok(throughPinch(p), `pinch-open ${label}: open-field diagonal stays legal`);
+    }
+  }
+}
+console.log("nav.test.mjs: PASS diagonal-pinch");
+
 console.log("nav.test.mjs: PASS stair-plan + long-range");
 
 // --- step up/down parity: the plan climbs what the step scan draws ---

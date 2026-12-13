@@ -30,7 +30,7 @@ import { mobXZLimit } from "../world/level.js";
 import {
   groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, floatLevelAt,
   SHORE_EXIT_EPS, liquidSurface, NO_EXPIRY, commitStanceCellY, effStepUp,
-  diagonalSweepFree, treadWide,
+  diagonalSweepFree,
 } from "./step.js";
 import { liquidDriftLevelAt, liquidLandingBelow } from "./liquidcolumn.js";
 import { dropAllowed } from "./livestock.js";
@@ -134,8 +134,19 @@ function floatWalkNeighbors(ctx, node) {
     const to = floatStep(ctx, node, node.x + dx, node.z + dz);
     if (!to) continue;
     if (dx && dz) {
-      if (!floatStep(ctx, node, node.x + dx, node.z)) continue;
-      if (!floatStep(ctx, node, node.x, node.z + dz)) continue;
+      const ox = floatStep(ctx, node, node.x + dx, node.z);
+      if (!ox) continue;
+      const oz = floatStep(ctx, node, node.x, node.z + dz);
+      if (!oz) continue;
+      // Dry flat diagonals read the ground-walk corner rule: free only
+      // when both corners walk dry AT the takeoff level (axis-separated
+      // passage), else the body must sweep the shared corner clear —
+      // two diagonal ground blocks are a pinch, not a doorway. Wet or
+      // level-changing diagonals keep the existence rule above (the
+      // float drive grazes banks by contact slide).
+      if (!node.wet && !to.wet && to.y === node.y &&
+        !(ox.y === node.y && oz.y === node.y && !ox.wet && !oz.wet) &&
+        !diagonalSweepFree(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz, to.y)) continue;
     }
     out.push({ x: node.x + dx, y: to.y, z: node.z + dz, wet: to.wet, surface: to.surface, cost: dx && dz ? Math.SQRT2 : 1 });
   }
@@ -181,8 +192,11 @@ registerTraversalStrategy({
 // vector-driven) diagonal must sweep clear: no solid in either corner
 // square inside the swept band, so a walkable-at-its-own-level corner (a
 // lower tread, a standable top) never flanks the body at body height (the
-// spiral's central column). Wide treads walk axis-separated and never
-// sweep, so they keep the old rule.
+// spiral's central column). The only sweep exemption is the genuinely
+// axis-separated case: both corner cells walkable AT the takeoff level
+// (the executor walks row then column) — a corner that only walks as a
+// standable top flank does not count, or two diagonal blocks would read
+// as a passable pinch between their touching edges.
 registerTraversalStrategy({
   key: "ground-walk",
   capabilities: ["walk"],
@@ -219,8 +233,12 @@ registerTraversalStrategy({
           if (gx == null || gz == null) continue;
           if (!ctx.walkable(node.x + dx, gx, node.z)) continue;
           if (!ctx.walkable(node.x, gz, node.z + dz)) continue;
-          const yaw = Math.atan2(dx, dz);
-          if (!treadWide(ctx.mob, node.x + dx, node.z + dz, g, yaw) &&
+          // Axis-separated exemption only when both corners walk AT the
+          // takeoff level (gx/gz are their own standable levels, already
+          // walkable-checked above). A corner that walks merely as a
+          // standable top (+1) flanks the oblique body — the pinch
+          // between two diagonal blocks — so the sweep decides.
+          if (!(gx === node.y && gz === node.y) &&
             !diagonalSweepFree(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz, g)) continue;
         }
       }
