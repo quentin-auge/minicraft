@@ -18,6 +18,8 @@ import {
   soakRankSlots, soakOwners, SOAK_DEEP_SLICE,
 } from "../../../src/mobs/soak.js";
 import { tickPineGrowths, pineGrowthsPending, resetPines } from "../../../src/world/pines.js";
+import { beginSearch, searchStatus } from "../../../src/mobs/nav.js";
+import { createTarget } from "../../../src/mobs/targets.js";
 
 const DT = 1 / 60;
 
@@ -1201,6 +1203,38 @@ for (let t = 0; t < 40; t++) {
 assert.ok(mazeTook >= 0, `maze: the detoured block assigns (took ${mazeTook} ticks)`);
 assert.ok(maze.nav, "maze: navigating the detour");
 console.log("PASS maze-range");
+
+// --- resume-only owner: a suspended deep search (no queue yet) must not
+// win the route auction for a neighbouring block — stacking pushed onto
+// the missing queue and crashed. It joins via its own resumer path. ---
+fresh();
+floor(-10, -10, 45, 10);
+// A is soaked but deliberately not noted pending: only B auctions while
+// the mob holds a suspended deep search for A (injected exactly as
+// deepResume leaves it: a begun, untouched search). Fresh mob: the queue
+// is undefined (the reported variant); _soakPX/PZ anchored like a
+// long-lived mob's teleport scan, which would otherwise clear the resume.
+setBlock(30, 1, 0, DIRT);
+assert.ok(armReaction(30, 1, 0, WATER)?.armed, "resume-only: A arms");
+assert.ok(tickReactions(0.5).settled.length, "resume-only: A settles");
+wet(32, 1, 0);
+const ro = makeMob(0.5, 1, 0.5, 808);
+const roSearch = beginSearch(ro, createTarget("soak-side", { x: 30, y: 1, z: 0 }),
+  { capabilities: ro.capabilities, maxRadius: Infinity, maxNodes: 60000 });
+assert.equal(searchStatus(roSearch), "suspended", "resume-only: search suspended");
+ro._soakResume = new Map([["30,1,0", { search: roSearch, rev: worldRevision }]]);
+ro._soakPX = ro.pos.x; ro._soakPZ = ro.pos.z;
+stepAll([ro]); // crashed here before the fix: undefined.push
+assert.ok(!ro._soakQueue?.length, "resume-only: B not stacked onto a queueless mob");
+assert.equal(soakPending("over").length, 1, "resume-only: B stays pending");
+assert.ok(ro._soakResume.has("30,1,0"), "resume-only: suspended search survives");
+// A enters pending: the resumer path assigns it, B stacks, both dry.
+noteSoakSettled("over", 30, 1, 0);
+for (let t = 0; t < 3000 && (variantAt(30, 1, 0) != null || variantAt(32, 1, 0) != null); t++) stepAll([ro]);
+assert.ok(variantAt(30, 1, 0) == null && variantAt(32, 1, 0) == null, "resume-only: both blocks dry");
+for (let t = 0; t < 400 && ro._soakQueue; t++) stepAll([ro]);
+assert.ok(!ro._soakQueue, "resume-only: released at the end");
+console.log("PASS resume-only-owner");
 
 // --- grab + re-drop (same mob count): the teleport scan reopens the block ---
 fresh();

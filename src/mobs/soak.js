@@ -1418,7 +1418,13 @@ function tryAssignCell(st, dimName, mobs, pre, c, k) {
   const target = createTarget("soak-side", { x: c.x, y: c.y, z: c.z });
   const owners = ownerMobs(mobs, dimName);
   const free = freeMobs(mobs, dimName);
-  const triOwners = owners.filter(mobTriable);
+  // Auction owners must hold a real queue: a resume-only mob (deep search
+  // suspended, no queue yet — null after a release, undefined when fresh)
+  // bids for distance only. Stacking onto it would push onto a missing
+  // queue and strand the block without a nav; it joins through the
+  // resumers deep fallback once its own plan lands (then it owns a queue
+  // and stacks normally).
+  const triOwners = owners.filter((m) => mobTriable(m) && m._soakQueue?.length);
   const triFree = free.filter(mobTriable);
   const ran0 = st.rankRan ?? 0;
   // Rank auction, every round: owners bid their nearest route block
