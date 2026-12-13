@@ -496,4 +496,51 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
   assert.ok(sawOpenLane, "muret-lone: the servo lane engages for a lone mob on the faîte");
   console.log("PASS onewide-muret-lone-lane");
 }
+// --- dead-end staircase top: a 1-wide flight of 1x1 columns (+1 per
+// tread) rising from open floor to a lone top cell, no flat onward. The
+// yellow chain climbs it; at the top the 1-wide membership engages the
+// servo lane directly (never a wall-follow latch), and the clear descent
+// ahead of the intended heading exits in yellow immediately — no
+// lane-less stand, no stall proof, no reversing at the lip.
+{
+  resetWorld("over"); setDimension("over");
+  fill(-30, 0, -30, 32, 0, 30, STONE); // floor tops y=1
+  for (const [x, top] of [[0, 2], [1, 3], [2, 4], [3, 5], [4, 6]]) fill(x, 0, 0, x, top - 1, 0, STONE);
+  for (const kind of ["pig", "cow"]) {
+    const m = makeFarmMob(kind, -2.5, 1, 0.5, Math.PI / 2, kind === "pig" ? 91 : 92);
+    m.target = null; m.wanderT = 1e9; m.stepRng = () => 0;
+    let topped = -1, descended = -1, sawClimb = false, sawDescent = false;
+    let firstEngage = -1, descentStepAt = -1, sawRideAsMember = false;
+    let still = 0, maxStill = 0;
+    tickN._cell = null;
+    tickN([m], 3600, (t) => {
+      if (m.roam?.step === true && topped < 0) sawClimb = true;
+      if (topped < 0 && m.pos.y >= 6 - 1e-3) topped = t;
+      if (topped >= 0) {
+        if (firstEngage < 0 && (m.lane != null || m.roam?.step === true)) firstEngage = t;
+        if (m._onewide && m.wallFollow === true) sawRideAsMember = true;
+        if (m.roam?.step === true && m.pos.y < 6 - 1e-3) {
+          sawDescent = true;
+          if (descentStepAt < 0) descentStepAt = t;
+        }
+        const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)},${Math.round(m.pos.y * 10)}`;
+        if (cell === tickN._cell) { still++; maxStill = Math.max(maxStill, still); }
+        else { tickN._cell = cell; still = 0; }
+        if (descended < 0 && m.pos.y <= 1 + 1e-3 && m.pos.x < 1) descended = t;
+      }
+    });
+    assert.ok(sawClimb, `${kind}-deadend-stair: the yellow chain climbs the flight`);
+    assert.ok(topped >= 0, `${kind}-deadend-stair: the mob reaches the lone top cell`);
+    assert.ok(firstEngage >= 0 && firstEngage - topped <= 60,
+      `${kind}-deadend-stair: lane or yellow engages within 60 ticks of the top (engaged@${firstEngage} topped@${topped})`);
+    assert.ok(!sawRideAsMember, `${kind}-deadend-stair: a 1-wide member never wall-follows at the top`);
+    assert.ok(descentStepAt >= 0 && descentStepAt - topped <= 180,
+      `${kind}-deadend-stair: the descent step installs promptly (step@${descentStepAt} topped@${topped})`);
+    assert.ok(descended >= 0 && descended - topped <= 600,
+      `${kind}-deadend-stair: prompt descent after the top (topped@${topped} descended@${descended})`);
+    assert.ok(sawDescent, `${kind}-deadend-stair: the descent rides a yellow step commit`);
+    assert.ok(maxStill <= 150, `${kind}-deadend-stair: no long freeze at the lip (max still ${maxStill} ticks)`);
+  }
+  console.log("PASS onewide-deadend-stair");
+}
 console.log("onewide.test.mjs: ALL PASS");

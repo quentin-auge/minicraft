@@ -23,10 +23,11 @@ import {
   cellFitsLevel, floatLevelAt, commitStanceCellY, mobFloatDrive, effStepUp, stepWindowDepth,
 } from "./step.js";
 import { isLiquid } from "../core/blocks.js";
-import { getBlock } from "../core/store.js";
+import { getBlock, worldRevision } from "../core/store.js";
 import { mobCanFloat } from "./registry.js";
 import { dropAllowed } from "./livestock.js";
 import { canStepDraw } from "./arbiter.js";
+import { onewideMeetingLive } from "./onewide.js";
 import { mobStream } from "./rng.js";
 import { normYaw } from "./corridor.js";
 
@@ -330,7 +331,12 @@ function installStepCommit(mob, found, heading) {
 // sticking up above the takeoff — unless the corner is a core the mob can
 // walk around (the crossing point), which the candidate then carries as
 // its `via`. Intermediate cells walk flat at L.
-function scanRaw(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false) {
+function scanRaw(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false, opts = {}) {
+  // The step trail is an anti-orbit rule for fresh draws (witness, chain),
+  // never for the scan itself: the counted-failure doors (exposure, escape
+  // step) pass ignoreTrail so a sole exit stamped by the flight that
+  // arrived here stays visible to the very doors built to take it.
+  const ignoreTrail = opts?.ignoreTrail === true;
   const cx0 = Math.floor(mob.pos.x), cz0 = Math.floor(mob.pos.z);
   // Stance level from the commit datum, not the raw feet: a floating mob
   // scans from the middle of its float cell like a walker scans from its
@@ -381,7 +387,7 @@ function scanRaw(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, al
       // expire (STEP_TRAIL_T on the ledge clock): recency, not a ban.
       const trailNow = mob._ledgeClock ?? 0;
       const stepped = mob.stepTrail ?? [];
-      if (stepped.some((t) => t.t != null && trailNow - t.t < STEP_TRAIL_T &&
+      if (!ignoreTrail && stepped.some((t) => t.t != null && trailNow - t.t < STEP_TRAIL_T &&
         Math.hypot(cx + 0.5 - t.x, cz + 0.5 - t.z) < 0.6)) break;
       // A diagonal around a core: the body cannot sweep the corner, so the
       // mob takes it wide (the crossing point clear of the core) and drops
@@ -451,7 +457,7 @@ function onwardRun(mob, cx, cz, g, exX, exZ, fwdX = 1, fwdZ = 0) {
 // 'flight' (escalier: >= 2 marches same sign), 'basin'/'mound' (the
 // next level change in scan is opposite-sign, takeoff excluded),
 // 'ledge' (walks on briefly, no onward change), 'trap' (no onward).
-function classifyStep(mob, found) {
+function classifyStep(mob, found, opts = {}) {
   if (!found) return null;
   const { count: onward } = onwardRun(mob, found.cx, found.cz, found.y, found.fromX, found.fromZ,
     Math.round(Math.sin(found.yaw)), Math.round(Math.cos(found.yaw)));
@@ -459,7 +465,7 @@ function classifyStep(mob, found) {
     ...mob, pos: { x: found.x, y: found.y, z: found.z },
     yaw: found.yaw, yawTarget: found.yaw,
   };
-  const second = scanRaw(ghost, STEP_SCAN, STEP_TURN_MAX, found.yaw, true);
+  const second = scanRaw(ghost, STEP_SCAN, STEP_TURN_MAX, found.yaw, true, opts);
   const marches = 1 + (second.some((s) => s.sign === found.sign) ? 1 : 0);
   const reversal = second.some((s) => s.sign !== found.sign &&
     !(s.cx === found.fromX && s.cz === found.fromZ));
@@ -471,8 +477,8 @@ function classifyStep(mob, found) {
 
 // Every eligible candidate, classified (the exposure tracker reads
 // these; the best-only scan below serves the draws).
-export function scanStepAll(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false) {
-  return scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd).map((f) => classifyStep(mob, f));
+export function scanStepAll(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false, opts = {}) {
+  return scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd, opts).map((f) => classifyStep(mob, f, opts));
 }
 
 // Nearest-first order (tie-break smallest turn) behind every scan: the
@@ -484,21 +490,55 @@ function rankCandidates(list) {
 
 // The best eligible drop/jump from (cx0, cz0, level L): nearest first,
 // tie-break smallest turn from refYaw, classified (see classifyStep).
-export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false) {
-  const list = rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd));
+export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false, opts = {}) {
+  const list = rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd, opts));
   if (!list.length) return null;
-  return classifyStep(mob, list[0]);
+  return classifyStep(mob, list[0], opts);
 }
 
 // The best classified FLIGHT (escalier) in the same ranking: candidates
 // classify nearest-first and the first flight wins, so a nearer ledge or
 // mound never masks a flight behind it (the witness door's question is
 // "is any flight on offer", never "is the nearest edge a flight").
-export function scanFlight(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false) {
-  for (const f of rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd))) {
-    const c = classifyStep(mob, f);
+export function scanFlight(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false, opts = {}) {
+  for (const f of rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd, opts))) {
+    const c = classifyStep(mob, f, opts);
     if (c.quality === "flight") return c;
   }
+  return null;
+}
+
+// The lip flight from here: a classified flight that is CLEAR (within
+// the clear cone of the reference heading — or, with anyDir, in any
+// direction) at dock distance whose continuation is the level change
+// itself (no same-level cell ahead in the flight's direction). ONE
+// geometry read behind every lip exit: the witness clear case
+// (offerLevelChange clearOnly below — all flights ranked, so a nearer
+// diagonal never masks the cardinal flight along the intended heading),
+// the lane dead-end seek (anyDir: the lane axis may point along a pocket
+// while the only way out is the flight sideways), and the 2-wide
+// passage yield (entry.js). Scans trail-free; the trail rule itself
+// lives at the install in offerLevelChange.
+export function lipFlight(mob, heading = null, anyDir = false) {
+  const cx0 = Math.floor(mob.pos.x), cz0 = Math.floor(mob.pos.z);
+  const L = commitStanceCellY(mob);
+  // Misses memoize per cell+datum+heading+world revision: the classified
+  // scan is the expensive part and the geometry cannot change inside one
+  // cell without an edit bumping the revision. Hits are never memoized —
+  // callers re-derive them through offerLevelChange's own install rules.
+  const missKey = `${cx0},${cz0}@${L}|${heading ?? ""}|${anyDir ? 1 : 0}|${worldRevision}`;
+  if (mob._lipMissKey === missKey) return null;
+  const refs = heading == null ? [null] : [heading, mob.yaw];
+  for (const ref of refs) {
+    const list = scanStepAll(mob, STEP_SCAN, anyDir ? Infinity : STEP_TURN_MAX, ref, false, { ignoreTrail: true })
+      .filter((f) => f.quality === "flight");
+    const hit = list.find((f) => f.d <= STEP_CLEAR_DIST &&
+      (anyDir || f.turn <= STEP_CLEAR_TURN || f.via != null) &&
+      flightAxisBlocked(mob, cx0, cz0, f.yaw, L));
+    if (hit) return hit;
+    if (anyDir) break;
+  }
+  mob._lipMissKey = missKey;
   return null;
 }
 
@@ -546,7 +586,10 @@ export const TRAJECTORY_TURN = Math.PI / 4;
 // (per directed edge, LEDGE_DRAW_COOL window): a refusal is cached so
 // repeated offers in the same approach never re-roll. `clearOnly`
 // restricts the offer to the clear case (frontal contact). Installing
-// drops any held lane/line: a step commit owns a lane-less mob.
+// drops any held lane/line: a step commit owns a lane-less mob. The step
+// trail filters takes below (geometry scanned trail-free), except a
+// clear flight at the lip with no same-level cell ahead — the only
+// onward way, taken immediately (see the trail rule at the install).
 export function offerLevelChange(mob, rand = Math.random, ctx = {}) {
   const heading = ctx.heading ?? mob.yaw;
   const turnMax = ctx.turnMax ?? STEP_TURN_MAX;
@@ -569,11 +612,23 @@ export function offerLevelChange(mob, rand = Math.random, ctx = {}) {
   // is taken even when the ground heading had to turn away around it
   // (a raycast heading reads a multi-tread flight as blocked at the
   // second tread, so the chosen heading alone would never see it).
-  let found = scanFlight(mob, STEP_SCAN, turnMax, heading);
-  if ((!found || found.turn > TRAJECTORY_TURN + 1e-9) &&
-    Math.abs(normYaw(mob.yaw - heading)) > 1e-9) {
-    const alt = scanFlight(mob, STEP_SCAN, turnMax, mob.yaw);
-    if (alt && alt.turn <= TRAJECTORY_TURN + 1e-9) found = alt;
+  // Geometry first, trail policy after: the scan sees every flight, and
+  // the fresh-trail ban is applied below as a taking rule — with one
+  // geometric exception (the lip exit) that needs no stall proof.
+  const scanOpts = { ignoreTrail: true };
+  let found;
+  if (clearOnly) {
+    // Clear case = the lip flight (lipFlight above): every flight
+    // ranked, so a nearer diagonal landing never masks the cardinal
+    // flight along the intended heading.
+    found = lipFlight(mob, heading);
+  } else {
+    found = scanFlight(mob, STEP_SCAN, turnMax, heading, false, scanOpts);
+    if ((!found || found.turn > TRAJECTORY_TURN + 1e-9) &&
+      Math.abs(normYaw(mob.yaw - heading)) > 1e-9) {
+      const alt = scanFlight(mob, STEP_SCAN, turnMax, mob.yaw, false, scanOpts);
+      if (alt && alt.turn <= TRAJECTORY_TURN + 1e-9) found = alt;
+    }
   }
   if (!found) return false;
   if (found.turn > TRAJECTORY_TURN + 1e-9) return false;
@@ -584,6 +639,18 @@ export function offerLevelChange(mob, rand = Math.random, ctx = {}) {
   const clear = found.turn <= STEP_CLEAR_TURN && found.d <= STEP_CLEAR_DIST;
   const head = found.via != null && found.d <= STEP_CLEAR_DIST;
   if (clearOnly && !clear && !head) return false;
+  // Anti-orbit trail, as a taking rule: a landing stamped by a flight
+  // taken this episode refuses a fresh draw — EXCEPT at the lip, where
+  // the way ahead is the level change itself (no same-level cell ahead
+  // in the flight's direction): there the flight is the only onward
+  // way, so the take is immediate, stall or no stall. A flat run-up to
+  // the same flight (the cell ahead still walks on at this level) keeps
+  // the ban, so approaching a just-climbed flight never reverses onto it.
+  const trailNow = mob._ledgeClock ?? 0;
+  const onTrail = (mob.stepTrail ?? []).some((t) => t.t != null && trailNow - t.t < STEP_TRAIL_T &&
+    Math.hypot(found.x - t.x, found.z - t.z) < 0.6);
+  if (onTrail && !((clear || head) &&
+    flightAxisBlocked(mob, Math.floor(mob.pos.x), Math.floor(mob.pos.z), found.yaw, commitStanceCellY(mob)))) return false;
   if (!clear && !head) {
     const draws = mob._ledgeDraws ??= new Map();
     const key = ledgeKey(found);
@@ -626,22 +693,10 @@ function sameLevelPocket(mob, cap = 256) {
   return true;
 }
 
-// Meeting state behind the exposure install gate: live = a running
-// yield or any active meeting; stuckLong = a meeting open past
-// MEETING_STUCK_T without clearing. Tracking runs through meetings
-// regardless; only the install is gated (see tickLedgeExposure).
-function onewideMeetingState(mob) {
-  const ctx = mob._onewide;
-  if (!ctx) return { live: false, stuckLong: false };
-  let live = (ctx.yieldT ?? 0) > 0, stuckLong = false;
-  for (const [peer, m] of ctx.meetings ?? []) {
-    if (m?.active && peer?.alive) {
-      live = true;
-      if ((m.openT ?? 0) > MEETING_STUCK_T) stuckLong = true;
-    }
-  }
-  return { live, stuckLong };
-}
+// Meeting state behind the exposure install gate lives in onewide.js
+// (onewideMeetingLive): live = a running yield or any active meeting;
+// stuckLong = a meeting open past MEETING_STUCK_T without clearing.
+// Tracking runs through meetings regardless; only the install is gated.
 
 // Escape-step preference tiers (the generic step-up/step-down door):
 // straight ahead in the prolongation of travel first (a dead-end
@@ -689,6 +744,16 @@ export function clearLedgeMemory(mob) {
   mob._ledgeDraws?.clear();
 }
 
+// Episode boundary for the anti-orbit trail: a dead-end U-turn (the servo
+// proved no flat onward exists) and any relocation end the episode the
+// trail was stamped in, so stepping back onto its treads is an exit, not
+// an orbit. The ledge failure memory above survives both — only the
+// trail ban and the per-edge coin refusals lapse.
+export function clearStepTrail(mob) {
+  mob.stepTrail = null;
+  mob._ledgeDraws?.clear();
+}
+
 // Full step-episode forget for relocations (grab/release, blast flight,
 // teleport): the ledge failure memory above plus the trail. One list —
 // clearLedgeMemory owns the ledge fields, this adds the trail, so the
@@ -709,9 +774,9 @@ export function clearStepMemory(mob) {
 export function tryEscapeStep(mob) {
   if (!canStepDraw(mob) || isStepCommit(mob) || mob.hop || mob.liquid) return false;
   if (!hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw) && !mobFloatDrive(mob)) return false;
-  const cands = scanStepAll(mob).filter((f) => f.quality !== "trap");
+  const cands = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true }).filter((f) => f.quality !== "trap");
   if (!cands.length) return false;
-  const meet = onewideMeetingState(mob);
+  const meet = onewideMeetingLive(mob, MEETING_STUCK_T);
   if (meet.live && sameLevelPocket(mob, 32) !== true && !meet.stuckLong) return false;
   const eligible = cands.filter((f) => f.quality !== "basin" ||
     (cands.every((g) => g.quality === "basin") && sameLevelPocket(mob)));
@@ -753,7 +818,7 @@ export function tickLedgeExposure(mob, dt = 0, stuck = false, fairGame = true) {
   const scanNow = mob._ledgeCell !== cellKey;
   let cands = mob._ledgeCands;
   if (scanNow) {
-    cands = scanStepAll(mob);
+    cands = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true });
     mob._ledgeCands = cands;
     mob._ledgeCell = cellKey;
     // Visit log: cell entries with timestamps, window-pruned.
@@ -820,7 +885,7 @@ export function tickLedgeExposure(mob, dt = 0, stuck = false, fairGame = true) {
   // can never clear: bodies cannot pass) and once a meeting has
   // stuck open past MEETING_STUCK_T. Geometry and meeting age decide,
   // never the mob count: one mob and twenty take steps alike.
-  const meet = onewideMeetingState(mob);
+  const meet = onewideMeetingLive(mob, MEETING_STUCK_T);
   const meetingWaived = mob._tinyPocket === true || meet.stuckLong;
   for (const f of cands) {
     const key = ledgeKey(f);
@@ -831,7 +896,11 @@ export function tickLedgeExposure(mob, dt = 0, stuck = false, fairGame = true) {
     }
     rec.present = true;
     rec.lastT = now;
-    if ((stuck || dwellStuck) && f.turn <= Math.PI / 2 && now - rec.lastIncT >= LEDGE_CONTACT_COOL) {
+    // Turn against the LIVE yaw, not the scan-time one cached on the
+    // candidate: a mob that turned in place since its cell scan (a
+    // dead-end U-turn at a stair head) faces the edge now — failures
+    // counted against the stale facing would never accumulate.
+    if ((stuck || dwellStuck) && Math.abs(normYaw(f.yaw - mob.yaw)) <= Math.PI / 2 && now - rec.lastIncT >= LEDGE_CONTACT_COOL) {
       rec.fails++;
       rec.stuckFails = (rec.stuckFails ?? 0) + 1;
       rec.lastIncT = now;
@@ -861,7 +930,7 @@ export function tickLedgeExposure(mob, dt = 0, stuck = false, fairGame = true) {
   // candidate (world edits since the cell scan).
   let cand = best.f;
   if (!scanNow) {
-    cand = scanStepAll(mob).find((s) => ledgeKey(s) === ledgeKey(best.f));
+    cand = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true }).find((s) => ledgeKey(s) === ledgeKey(best.f));
     if (!cand || cand.quality === "trap") return false;
   }
   installStepCommit(mob, cand, cand.yaw);
@@ -876,7 +945,7 @@ export function tickLedgeExposure(mob, dt = 0, stuck = false, fairGame = true) {
 // to the exposure take in a counted number of encounters instead of
 // waiting out cooldowns. One call per abort (the commit drops with it).
 export function noteLedgeFailure(mob) {
-  const cands = scanStepAll(mob);
+  const cands = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true });
   mob._ledgeCands = cands;
   mob._ledgeCell = `${Math.floor(mob.pos.x)},${Math.floor(mob.pos.z)}`;
   let best = null;

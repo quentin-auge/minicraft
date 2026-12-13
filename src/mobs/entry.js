@@ -45,7 +45,7 @@ import { ENTRY_P, ENTRY_SCAN_T, ENTRY_TIMEOUT, ENTRY_COOL_T, ENTRY_STALL_T, CARD
 import { makeCellFree, makeCellSolid, makeCellSolidTall, dropLane, NO_EXPIRY, segmentWalkable, mobFloatDrive, commitStanceCellY, datumCellAt, levelFreeAt, levelBankAt, levelSolidAt, effStepUp, makeStepOk, aabbIntersectsSolid, SOFT_NOSE_GRACE } from "./step.js";
 import { roamSpan, ARRIVE_D, SPAN_MAX, exitMouth, ALIGN_T } from "./roam.js";
 import { navOnPath } from "./nav.js";
-import { isStepCommit } from "./stairs.js";
+import { isStepCommit, lipFlight } from "./stairs.js";
 
 // Deciding mob per passage (mouth cell, or cell pair for 2-wide),
 // dimension-scoped: block keys collide across dimensions. Claims and
@@ -648,6 +648,21 @@ export function passageTick(mob, dt, supported, floating, rand = Math.random, pi
   if (p.t > ENTRY_TIMEOUT) {
     closePassage(mob, p);
     return;
+  }
+  // Lip yield: a clear flight along the crossing axis at the datum edge
+  // is the flight owner's business (stairs.js lipFlight — the same rule
+  // that takes a lane out at a stair head). Close the crossing here so
+  // the pre-servo flight check in the mover installs yellow this same
+  // tick instead of the passage holding the mob at the edge. Datum
+  // pre-check first: flat crossings never pay the flight scan.
+  if (p.held) {
+    const lipAxis = snapCardinal(p.axis);
+    const [lax, laz] = dirVec(lipAxis);
+    if (datumCellAt(mob, mob.pos.x + lax, mob.pos.z + laz) !== commitStanceCellY(mob) &&
+      lipFlight(mob, lipAxis)) {
+      closePassage(mob, p);
+      return;
+    }
   }
   const axis = snapCardinal(p.axis);
   // Unified liquid-blind hold: float-capable mobs read water rows as free,

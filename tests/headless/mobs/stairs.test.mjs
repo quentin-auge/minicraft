@@ -22,7 +22,7 @@ import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
 import { NO_EXPIRY, aabbIntersectsSolid, segmentWalkable, datumFlatAt } from "../../../src/mobs/step.js";
-import { scanStep, scanStepAll, offerLevelChange, tickLedgeExposure, tryEscapeStep, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
+import { scanStep, scanStepAll, offerLevelChange, tickLedgeExposure, tryEscapeStep, clearStepTrail, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
 import { wallQuitCommit } from "../../../src/mobs/roam.js";
 import { assignNav, planPath } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
@@ -1254,6 +1254,99 @@ console.log("PASS trough-descent");
   assert.ok(tMaxStill <= 120, `pen-top: no long stall descending (max ${tMaxStill} ticks)`);
 }
 console.log("PASS pen-lip");
+
+// --- trail policy: the anti-orbit trail filters fresh draws — except a
+// clear flight at the lip (no same-level cell ahead in the flight's
+// direction), which is taken immediately despite a fresh stamp. The
+// counted-failure doors scan trail-free regardless, and an episode
+// boundary (clearStepTrail) makes the landing visible to everyone again.
+{
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(2.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  mob.stepRng = () => 0;
+  mob._ledgeClock = 10;
+  mob.stepTrail = [{ x: 3.5, z: 0.5, t: 10 }];
+  assert.equal(scanStep(mob), null, "trail-policy: a fresh trail landing filters a fresh scan");
+  assert.equal(offerLevelChange(mob, () => 0), true,
+    "trail-policy: a clear flight at the lip takes despite the fresh trail (the level change is the only onward way)");
+  assert.equal(mob.roam?.step, true, "trail-policy: the lip exit installs the step commit");
+  const far = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  far.stepRng = () => 0;
+  far._ledgeClock = 10;
+  far.stepTrail = [{ x: 3.5, z: 0.5, t: 10 }];
+  assert.equal(offerLevelChange(far, () => 0), false,
+    "trail-policy: the same stamped landing refuses a non-clear draw (flat run-up ahead)");
+  assert.equal(far.roam, null, "trail-policy: the refusal installs nothing");
+  const any = scanStepAll(far, 3, Infinity, null, false, { ignoreTrail: true });
+  assert.ok(any.some((f) => f.quality === "flight" && f.cx === 3),
+    "trail-policy: the counted-failure doors still see the stamped flight");
+  clearStepTrail(far);
+  assert.equal(far.stepTrail, null, "trail-policy: the episode boundary drops the trail");
+  assert.ok(scanStep(far)?.quality === "flight", "trail-policy: after the boundary the flight draws again");
+}
+console.log("PASS trail-policy");
+
+// --- healthy lane, clear flight ahead: a laned mob cruising a 1-wide
+// toward a clear descent takes the yellow exit immediately — no stall
+// proof, no reversing at the lip — even with the descent landing freshly
+// stamped in its trail.
+{
+  const h = { "0,0": 2, "1,0": 3, "2,0": 4, "3,0": 5, "4,0": 6 };
+  buildRig(h, { floor: 1 });
+  const mob = makeFarmMob("pig", 4.5, 6, 0.5, -Math.PI / 2, 21);
+  mob.stepRng = () => 0;
+  mob.target = null; mob.wanderT = 1e9;
+  mob.lane = { axis: -Math.PI / 2, entry: Math.PI / 2, lockX: -1, lockZ: -1 };
+  mob._ledgeClock = 3;
+  mob.stepTrail = [{ x: 3.5, z: 0.5, t: 3 }];
+  let firstStep = -1;
+  for (let t = 0; t < 120; t++) {
+    farmTick([mob], DT);
+    if (mob.roam?.step === true) { firstStep = t; break; }
+  }
+  assert.ok(firstStep >= 0 && firstStep < 30,
+    `lane-lip: a healthy lane exits into yellow at a clear flight (first step @${firstStep})`);
+  assert.equal(mob.lane, null, "lane-lip: the step commit owns lane-less");
+}
+console.log("PASS lane-lip-exit");
+
+// --- 2-wide thread, stepped descent, dead-end pocket: a flat walled
+// 2-wide corridor (violet draw → orange passage) ends in a 2-wide flight
+// down into a walled pocket. The descent rides yellow at the lip, and
+// the pocket exit re-installs yellow immediately — the lane must never
+// oscillate row-to-row in the pocket (its axis points along the pocket,
+// never along the flight: the dead-end seek's any-direction lip check
+// owns the exit, no stall proof).
+{
+  const h = {
+    ...platform(-14, 0, -6, 6, 3),
+    ...platform(-6, 2, -1, -1, 5), ...platform(-6, 2, 2, 2, 5),
+    ...platform(3, 3, -1, 2, 5),
+    "1,0": 2, "1,1": 2,
+  };
+  buildRig(h, { floor: 1 });
+  const mob = makeFarmMob("pig", -9.5, 3, 1.0, Math.PI / 2, 31);
+  mob.stepRng = () => 0;
+  mob.target = null; mob.wanderT = 1e9;
+  let bottom = -1, releasedAt = -1, reStepAt = -1, exitedAt = -1, sawDescentStep = false;
+  for (let t = 0; t < 1800; t++) {
+    farmTick([mob], DT);
+    if (bottom < 0 && mob.pos.y <= 1.01 && mob.pos.x > 0) bottom = t;
+    if (bottom >= 0 && mob.roam?.step === true) sawDescentStep = true;
+    if (bottom >= 0 && releasedAt < 0 && mob.roam?.step !== true) releasedAt = t;
+    if (releasedAt >= 0 && reStepAt < 0 && mob.roam?.step === true) reStepAt = t;
+    if (bottom >= 0 && mob.pos.y >= 2.99 && mob.pos.x < -2) { exitedAt = t; break; }
+  }
+  assert.ok(bottom >= 0, "2wide-pocket: the descent reaches the pocket floor");
+  assert.ok(sawDescentStep, "2wide-pocket: the descent rides a yellow step commit");
+  assert.ok(releasedAt >= 0 && reStepAt >= 0 && reStepAt - releasedAt <= 60,
+    `2wide-pocket: yellow re-installs at the pocket lip immediately (released@${releasedAt} re-step@${reStepAt})`);
+  assert.ok(exitedAt >= 0 && exitedAt - bottom <= 240,
+    `2wide-pocket: prompt pocket exit (bottom@${bottom} exited@${exitedAt})`);
+}
+console.log("PASS 2wide-pocket-exit");
+
 // --- grab-putback: a mob grabbed mid-flight and put back at the foot of
 // (or onto) the same staircase forgets the episode memory stamped by the
 // climb — the yellow commit re-takes the flight promptly, twice in a
@@ -1290,3 +1383,4 @@ console.log("PASS pen-lip");
     `putback: yellow re-takes on a tread promptly (first step @${firstOnTread})`);
 }
 console.log("PASS grab-putback");
+

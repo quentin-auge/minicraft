@@ -667,6 +667,23 @@ export function onewideHolds(mob) {
   return onewideYield(mob) != null;
 }
 
+// Live meeting state behind the step doors (stairs.js exposure/escape and
+// the mover's rail-stall witness — one owner, never re-derived): live =
+// a running yield or any active meeting; stuckLong = a meeting open past
+// the caller's threshold without clearing.
+export function onewideMeetingLive(mob, stuckLongT = Infinity) {
+  const ctx = mob._onewide;
+  if (!ctx) return { live: false, stuckLong: false };
+  let live = (ctx.yieldT ?? 0) > 0, stuckLong = false;
+  for (const [peer, m] of ctx.meetings ?? []) {
+    if (m?.active && peer?.alive) {
+      live = true;
+      if ((m.openT ?? 0) > stuckLongT) stuckLong = true;
+    }
+  }
+  return { live, stuckLong };
+}
+
 // R10: the rail a stuck member takes back — the open cardinal from its own
 // cell nearest its facing (a body in a 1-wide always has one, unless walled
 // in on four sides). Null for a non-member.

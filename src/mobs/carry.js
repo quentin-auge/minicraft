@@ -98,6 +98,7 @@ export function resetMobMotion(mob) {
   if (mob.vel?.set) mob.vel.set(0, 0, 0);
   clearNav(mob);
   clearStepMemory(mob);
+  mob._lipMissKey = null;
   mob.target = null;
   mob.path = null;
   mob.pathKey = null;

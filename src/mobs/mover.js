@@ -10,7 +10,7 @@ import { mobXZLimit } from "../world/level.js";
 import { progressTick, holdProgress, unstick } from "./unstick.js";
 import {
   onewidePoseOk, onewideSide, onewideSense, onewidePeers, isOnewidePeer, onewideMeeting,
-  onewideCrossingPeer, onewideOwns, onewideGhost, onewideRailAxis,
+  onewideCrossingPeer, onewideOwns, onewideGhost, onewideRailAxis, onewideMeetingLive,
 } from "./onewide.js";
 import { FARM_WALK_DIVISOR } from "./livestock.js";
 import {
@@ -31,7 +31,7 @@ import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
 import { navTick, navShadow, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, nextNavRiseCell, plannedFallLanding, navAheadCell, navGoalPoint, navCurrentCell } from "./nav.js";
-import { offerLevelChange, isStepCommit, tickLedgeExposure, tryEscapeStep, STEP_ENCOUNTER_TURN } from "./stairs.js";
+import { offerLevelChange, isStepCommit, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, STEP_ENCOUNTER_TURN } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
 import {
   aabbIntersectsSolid, noseHitsSolid, noseOverDrop, hasSupport,
@@ -1370,7 +1370,11 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // commit, no pivot toward the mouth.
   if (mob.lane && mob.roam?.entry) tryGuidedErect(mob, dt, supported, floating, rand);
   let sense = senseLane(mob, supported, floating);
-  const pre = mob._onewide?.closed ? undefined : tryPreLane(mob, dt, supported, floating, sense, rand);
+  // 1-wide membership outranks the wall-follow lottery at engagement: a
+  // member (any count, closed or open) is lane-engaged below from its own
+  // sense, never erected as a touch ride. Non-members keep tryPreLane
+  // (shore hops, frontal/flank latches, guided handoffs there).
+  const pre = mob._onewide ? undefined : tryPreLane(mob, dt, supported, floating, sense, rand);
   if (pre === "touch") {
     // Contact latch erected the lane: sense again along it, virtual wall up.
     sense = senseLane(mob, supported, floating);
@@ -1397,7 +1401,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   const jrng = mobStream(mob, "jrng", rand);
   const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
   const prevAxis = mob.lane ? mob.lane.axis : null;
-  if (mob._onewide?.closed && !mob.lane && sense.opens.length > 0) {
+  if (mob._onewide && !mob.lane && sense.opens.length > 0) {
     const axis = sense.opens.reduce((a,b) => yawDiff(a,mob.yaw) < yawDiff(b,mob.yaw) ? a : b);
     mob.lane = {axis, entry: oppositeYaw(axis), lockX: null, lockZ: null};
   }
@@ -1588,7 +1592,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
     // liquid-faced ride never turns: drop and re-decide instead.
     if (touchRide && mob.followLine?.liquidFace === true) return releaseLiquidRide(mob);
     const inner = touchRide ? innerTurn(mob, prevAxis, supported, floating) : null;
-    if (inner == null) return seekDeadEnd(mob, dt, supported, floating, peers);
+    if (inner == null) return seekDeadEnd(mob, dt, supported, floating, peers, rand);
     mob.lane = { axis: inner.axis, entry: oppositeYaw(inner.axis), lockX: cx, lockZ: cz };
     mob.followLine = inner.followLine;
     mob.stuckT = 0;
@@ -2492,12 +2496,9 @@ function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
           return true;
         }
       }
-      // Stair head, not a wall: a clear classified flight straight
-      // ahead owns the contact (stairs.js witness door, clear case —
-      // deterministic) instead of latching a touch ride that would
-      // parade past the flight. Oblique risers keep the latch (wall
-      // variety); floaters keep the lottery above, never this draw.
-      if (!floating && offerLevelChange(mob, rand, { clearOnly: true })) return false;
+      // A clear flight straight ahead never reaches this latch: the
+      // pre-servo flight check in tickFarmMob (stairs.js clear-at-the-lip
+      // rule) has already taken it this tick.
       const th = mob.target ? Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z) : null;
       const latchAxis = floatingLatchAxis(mob, supported, floating, sense.axisProbe);
       // Floating blocked exits latch deterministically: a coin-flip
@@ -2852,8 +2853,20 @@ function hasTurnAhead(mob, forward) {
 // remain. A forward-facing nose guard stops at the actual wall and begins
 // the U-turn before the head can clip through it; body-only probes still own
 // turns and any angle away from a true dead end.
-function seekDeadEnd(mob, dt, supported, floating, peers = null) {
+function seekDeadEnd(mob, dt, supported, floating, peers = null, rand = Math.random) {
   const forward = mob.lane.entry; // pre-flip axis: updateLane already swapped
+  // Episode boundary: reaching a dead end and turning back ends the
+  // approach episode the step trail was stamped in (stairs.js) — the way
+  // back down a flight just climbed is an exit, never an orbit. Idempotent
+  // per seek tick: the trail only repopulates on a step install, which
+  // drops the lane and so never coincides with a seek.
+  clearStepTrail(mob);
+  // Dead-end lip exit, any direction: a lane dead end whose only onward
+  // way is a level change (a pocket row, a stair head) takes the flight
+  // now instead of seeking back and forth — offerLevelChange re-checks
+  // every guard (nav/entry/passage ownership, trail rule) before installing.
+  const lip = lipFlight(mob, null, true);
+  if (lip && offerLevelChange(mob, rand, { clearOnly: true, heading: lip.yaw })) return false;
   // Recentre first (no corridor gate: a corner wedge is never a true
   // 1-wide cell, and that is exactly when the seek needs centring —
   // the axisOk probe below refuses any slide into a wall, and a stale
@@ -3933,11 +3946,13 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // flight reads as a 1-wide passage — the drop edges are walls — and a
   // rail latched there would keep the drive and starve the commit (the
   // mob then alternates wall-follow / 1-wide and never walks the stairs).
-  // Never steals a rail or a healthy wall-follow touch ride (a lane owns
-  // its mob — the rail keeps 1-wide members, a ride owns its wall): only a
-  // lane-less mob draws here, except a touch ride that is not making
-  // progress (the mob stuck at a stair head is fair game, or the rail
-  // would keep it there forever).
+  // One exception owns every lane state: a CLEAR flight ahead of the
+  // intended heading whose continuation is the level change itself (no
+  // same-level cell ahead — stairs.js lip rule) is taken the same tick,
+  // healthy rail or touch ride or not — the lane would only reverse at
+  // that lip forever. Everything else here never steals a rail or a
+  // healthy ride: only a lane-less mob draws, except a touch ride that
+  // is not making progress.
   // Never a latched plan, an entry commit or a 2-wide crossing. Only an
   // ordinary open-roam stride draws mid-stride (purpose-driven commits —
   // exits, quits, escapes, detours, holds, crossings, soak pins — finish
@@ -3967,27 +3982,44 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // still servo-laned): its encounters must still accumulate. The
   // exposure door itself refuses while a live meeting/yield owns the
   // pair (stairs.js), so cruise ticks between meetings track and may
-  // take the step out — the witness offer below stays closed to any
-  // 1-wide member (explicit guard there).
+  // take the step out — the ordinary witness offer below stays closed to
+  // members, while the clear-flight check owns the lip exit for everyone.
   const railCase = mob._onewide != null && mob.lane != null;
   const ordinaryStride = mob.roam?.mode === "commit" && mob.roam?.smooth !== true &&
     mob.roam?.noRide !== true && mob.roam?.escape !== true && !mob.roam?.ghost &&
     !mob.roam?.hold && !mob.roam?.detour && !mob.roam?.soak && !mob.roam?.cross &&
     !mob.roam?.diag;
-  const stepFairGame = supported && !floating && !frozen && !escaping &&
-    !mob.liquid && (laneFreeCase || rideStalled || railCase) &&
+  // The shared free-to-choose guards, computed once: stepFairGame adds
+  // the lane cases the exposure/ordinary doors need; the clear-flight
+  // check below needs only the base guards (a lip exit is never a stall
+  // proof — geometry decides, stairs.js).
+  const baseStepGuards = supported && !floating && !frozen && !escaping &&
+    !mob.liquid && !mob.hop &&
     mob.roam?.entry !== true && !passageCommit(mob) && !mob._detour &&
     (mob._turnAway ?? 0) <= 0 && mob.roam?.escape !== true && mob.roam?.hold !== true &&
     mob.roam?.soak !== true && mob.roam?.smooth !== true && mob.roam?.ghost !== true;
+  const stepFairGame = baseStepGuards && (laneFreeCase || rideStalled || railCase);
   if (supported && !floating && !frozen && !escaping) {
     tickLedgeExposure(mob, dt, (mob.stuckT ?? 0) >= STUCK_T, stepFairGame && !isStepCommit(mob));
   }
-  // The witness offer additionally needs a live ordinary stride (or a
-  // stalled ride): purpose commits and commit-less boxed ticks never
-  // draw — the exposure door above owns the boxed case.
-  if (stepFairGame && (rideStalled || ordinaryStride) && !mob.nav && !isStepCommit(mob) &&
-    mob._onewide == null) {
-    offerLevelChange(mob, rand, { turnMax: STEP_ENCOUNTER_TURN, heading: mob.roam?.heading ?? mob.yaw });
+  // Clear flight ahead of the intended heading (lane axis first — the
+  // direction the body is being driven along, exact even mid-turn): taken
+  // this tick in every lane state, no stall proof, provided no live
+  // 1-wide meeting/yield or passing window owns the body. The ordinary
+  // witness offer behind it keeps its lane-less stride rule.
+  if (baseStepGuards && !mob.nav && !isStepCommit(mob) && !onewideMeetingLive(mob).live &&
+    !passSlideActive(mob) && !(mob._passSide ?? 0)) {
+    const flightHeading = mob.lane?.axis ?? mob.roam?.heading ?? mob.yaw;
+    // Datum pre-check: a lip flight starts with a level change in the
+    // cell ahead along the heading — flat ground never pays the scan.
+    const [fhx, fhz] = dirVec(snapCardinal(flightHeading));
+    const lipAhead = datumCellAt(mob, mob.pos.x + fhx, mob.pos.z + fhz) !== commitStanceCellY(mob);
+    const tookLip = lipAhead && offerLevelChange(mob, rand, { clearOnly: true, heading: flightHeading });
+    if (!tookLip && stepFairGame && (rideStalled || ordinaryStride) && mob._onewide == null) {
+      offerLevelChange(mob, rand, {
+        turnMax: STEP_ENCOUNTER_TURN, heading: mob.roam?.heading ?? mob.yaw,
+      });
+    }
   }
   // The column regime drives itself (enter + cruise + exit, see
   // liquidTickDrive): the servo, roam, and wander planes below stay off
