@@ -692,10 +692,13 @@ function capGoals(goalCells, start) {
 // and an inconclusive (capped) search keeps the old route for the stall
 // safety net below. Two wake reasons: "blocked" (a write lands in the
 // footprint of a remaining path cell — support, body, headroom, or a
-// diagonal's orthogonal corner) and "better" (a write could shortcut:
-// the admissible bound mob→cell→goal beats the remaining route by more
-// than NAV_SAME_ROUTE, so opening a wall replans at once while random
-// edits near the route stay free). Soak heads ride the same motion: a
+// diagonal's orthogonal corner) and "better" (a write could beat the
+// remaining route: the admissible bound mob→cell→goal beats the
+// remaining route PRICED with its step surcharges still ahead by more
+// than NAV_SAME_ROUTE — so opening a wall replans at once, and so does
+// mining a flat hole beside a route that steps: geometrically longer
+// can still be penalized cheaper, the symmetric of "step only when not
+// too costly"; random edits near the route stay free). Soak heads ride the same motion: a
 // proven give-up drops the nav and soak.js requeues the block to pending
 // (its own retry), so this layer never touches soak state. A route
 // spliced by the local reconnect is valid but not necessarily optimal:
@@ -780,37 +783,50 @@ export function flushDynamicNavs() {
     }
     if ((mob.dim ?? currentDim) !== currentDim) continue;
     if (!nav._dynCells) dynIndexNav(nav);
+    // The remaining geometric length: a candidate plan's cost is at
+    // least its geometric bound, so this stays a necessary-condition
+    // filter for the better-wake test below.
     const rem = remainingLength(nav);
     const start = nav.path[Math.min(nav.index ?? 0, nav.path.length - 1)]
       ?? { x: Math.floor(mob.pos.x), z: Math.floor(mob.pos.z) };
     const goal = nav._dynGoal;
-    let want = null;
+    // Both flags are collected over the whole batch (no early break on
+    // a blocked hit): a write can land in the route's footprint AND
+    // open a better way beside it — e.g. a flat hole mined beside a
+    // stepping route. Blocked keeps service priority, but the better
+    // possibility rides along (nav._dynBetter) so a false-positive
+    // blocked wake (route revalidates intact) falls through to the
+    // better search instead of dropping the hole.
+    let blocked = false, better = false;
     for (const d of cells) {
       // Blocked: a remaining path cell depends on this write. Inverse of
       // the footprint rule — path cell p reads voxels at p.y−1 (support)
       // through p.y+2 (headroom), x/z within one (diagonal corners), and
       // the ground scan under p reaches 8 deep, so a write up to 8 below
       // p (or 2 above) can change p's walkability: p.y ∈ [d.y−2, d.y+8].
-      let hit = false;
-      for (let px = d.x - 1; px <= d.x + 1 && !hit; px++) {
-        for (let pz = d.z - 1; pz <= d.z + 1 && !hit; pz++) {
-          for (let py = d.y - 2; py <= d.y + 8; py++) {
-            if (nav._dynCells.has(storeKey(px, py, pz))) { hit = true; break; }
+      if (!blocked) {
+        for (let px = d.x - 1; px <= d.x + 1 && !blocked; px++) {
+          for (let pz = d.z - 1; pz <= d.z + 1 && !blocked; pz++) {
+            for (let py = d.y - 2; py <= d.y + 8; py++) {
+              if (nav._dynCells.has(storeKey(px, py, pz))) { blocked = true; break; }
+            }
           }
         }
       }
-      if (hit) { want = "blocked"; break; }
-      // Better: only a write that could beat the remaining route wakes a
-      // replan (the bound is admissible: Euclidean ≤ any walk).
-      if (goal && rem > NAV_SAME_ROUTE) {
+      // Better: only a write that could beat the remaining (penalized)
+      // route wakes a replan (the bound is admissible: octile ≤ any walk).
+      if (!better && goal && rem > NAV_SAME_ROUTE) {
         const yLo = Math.min(start.y ?? 0, goal.y ?? 0) - 3;
         const yHi = Math.max(start.y ?? 0, goal.y ?? 0) + 3;
         if (d.y >= yLo && d.y <= yHi
           && heuristic(start, d) + heuristic(d, goal) < rem - NAV_SAME_ROUTE) {
-          want = want ?? "better";
+          better = true;
         }
       }
+      if (blocked && better) break;
     }
+    if (better) nav._dynBetter = true;
+    const want = blocked ? "blocked" : better ? "better" : null;
     if (want) nav._dynWant = (want === "blocked" || nav._dynWant === "blocked") ? "blocked" : want;
   }
   if (!dynMobs.size) setDirtyTracking(false);
@@ -887,6 +903,7 @@ function adoptDynamicPlan(mob, nav, plan) {
   nav.replans = (nav.replans ?? 0) + 1;
   nav._dynSearch = null;
   nav._dynReason = null;
+  nav._dynBetter = false;
   dynIndexNav(nav);
 }
 
@@ -927,6 +944,9 @@ function finishDynAdoption(mob, nav, plan, queueOptimize = false) {
   if (want && want !== "better") nav._dynWant = want;
   if (queueOptimize && !nav._dynWant && nav._dynGoal) {
     const lb = heuristic({ x: Math.floor(mob.pos.x), z: Math.floor(mob.pos.z) }, nav._dynGoal);
+    // Remaining length vs the geometric bound: a splice whose
+    // geometric excess over the bound beats the margin is worth a
+    // background optimization pass.
     if (remainingLength(nav) - lb > NAV_SAME_ROUTE) nav._dynWant = "optimize";
   }
 }
@@ -939,7 +959,9 @@ function finishDynAdoption(mob, nav, plan, queueOptimize = false) {
 // either way the current route carries this tick).
 //
 // A "blocked" wake first revalidates exactly: a footprint false positive
-// costs no search, and a real break yields its index. The first attempt
+// costs no search (unless the flush also flagged a better way beside
+// the route — then the full "better" search below runs), and a real
+// break yields its index. The first attempt
 // is then a LOCAL reconnect — from the last standing cell before the
 // break to the still-standing route cells just past it, spliced into
 // the old route — whose cost is independent of the mob→goal distance
@@ -951,7 +973,7 @@ function serviceDynamicNav(mob) {
   const nav = mob.nav;
   if (!nav) return null;
   if (!nav._dynSearch) {
-    const want = nav._dynWant;
+    let want = nav._dynWant;
     if (!want) return null;
     if (want === "optimize" && dynOptNav && dynOptNav !== nav) {
       // Single-flight: queue behind the running optimization (the wake
@@ -964,9 +986,20 @@ function serviceDynamicNav(mob) {
     }
     nav._dynWant = null;
     nav._dynImminent = false;
+    if (want !== "blocked") nav._dynBetter = false;
     if (want === "blocked") {
       const bad = firstInvalidCell(mob, nav.path, nav.index ?? 0, nav.capabilities);
-      if (bad < 0) { nav._dynBlockedAt = null; return null; } // false positive: the route still stands
+      if (bad < 0) {
+        // False positive: the route still stands. But the same write may
+        // have opened a better way beside it (a flat hole next to a
+        // stepping route sits in the footprint too) — the flush rode
+        // that possibility along (nav._dynBetter); serve it as a full
+        // "better" search instead of dropping the wake.
+        nav._dynBlockedAt = null;
+        if (!nav._dynBetter) return null;
+        nav._dynBetter = false;
+        want = "better";
+      } else {
       nav._dynBlockedAt = bad;
       nav._dynImminent = routeLenTo(nav, bad) < NAV_HOLD_DIST;
       const lastValid = bad - 1;
@@ -988,6 +1021,7 @@ function serviceDynamicNav(mob) {
           });
           nav._dynReason = "local";
         }
+      }
       }
     }
     if (!nav._dynSearch && !beginDynFullSearch(mob, nav, want)) return null;
@@ -1098,6 +1132,7 @@ export function assignNav(mob, target, opts = {}, preplanned = null) {
     lastZ: mob.pos.z,
     replans: 0,
     _dynWant: null,
+    _dynBetter: false,
     _dynSearch: null,
     _dynReason: null,
     _dynCells: null,
@@ -1708,6 +1743,7 @@ export function navTick(mob, dt, supported, floating, peers = null) {
       nav.dev = 0;
       nav.lastRem = null;
       nav._dynWant = null;
+      nav._dynBetter = false;
       nav._dynReason = null;
       nav._dynBlockedAt = null;
       nav._dynImminent = false;
