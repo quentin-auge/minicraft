@@ -460,9 +460,14 @@ function before(a, b) {
 }
 
 function heuristic(a, b) {
-  // Hot path (per neighbour per goal): manual sqrt, Math.hypot is slower.
-  const dx = a.x - b.x, dz = a.z - b.z;
-  return Math.sqrt(dx * dx + dz * dz);
+  // Octile distance on XZ: the exact open-field metric for the shipped
+  // 1/√2 step costs, so it stays admissible (stair surcharges only
+  // add cost) while guiding the expansion down the
+  // optimal corridor — the old Euclidean read flooded equal-f cells
+  // across open ground and spent the node budget on ties. Y ignored,
+  // as before (levels ride the edge costs, never the estimate).
+  const dx = Math.abs(a.x - b.x), dz = Math.abs(a.z - b.z);
+  return Math.max(dx, dz) + (Math.SQRT2 - 1) * Math.min(dx, dz);
 }
 
 // Plan a path from the mob to any goal cell of the target. Returns
@@ -578,7 +583,23 @@ function primeTierSearch(search) {
 function stepTierSearch(search, sliceEnd) {
   const ts = search.tierState;
   const { open, gScore, came, goals, goalsXZ, goalCells, strategy, ctx, start, maxR2 } = ts;
+  // Slice/deadline check at the loop top, before any pop: returning
+  // suspended after a pop would drop that node (its neighbours would
+  // never generate on resume, silently costing optimality). The count
+  // is per call, so a resumed search always makes progress.
+  let sinceCheck = 0;
   while (open.size) {
+    if (++sinceCheck >= 256) {
+      sinceCheck = 0;
+      const now = performance.now();
+      if (now > search.deadlineAt) {
+        search.timedOut = true;
+        search.tierState = null;
+        search.finished = true;
+        return "timedout";
+      }
+      if (now > sliceEnd) return "suspended";
+    }
     const cur = open.pop();
     const curKey = cellKey(cur.node);
     if (cur.g > (gScore.get(curKey) ?? Infinity)) continue;
@@ -606,18 +627,6 @@ function stepTierSearch(search, sliceEnd) {
     if (++ts.expanded > ts.budget) {
       search.capped = true;
       return "tier-capped";
-    }
-    // Optional absolute deadline plus the slice end: checked every 256
-    // expansions so the fast path (success in ms) never notices it.
-    if ((ts.expanded & 255) === 0) {
-      const now = performance.now();
-      if (now > search.deadlineAt) {
-        search.timedOut = true;
-        search.tierState = null;
-        search.finished = true;
-        return "timedout";
-      }
-      if (now > sliceEnd) return "suspended";
     }
     for (const nb of strategy.neighbors(ctx, cur.node)) {
       const rdx = nb.x - start.x, rdz = nb.z - start.z;
