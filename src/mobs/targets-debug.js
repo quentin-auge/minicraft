@@ -33,7 +33,7 @@ import {
 } from "./targets-debug-state.js";
 import {
   NAV_OVERLAY_MIN, NAV_OVERLAY_MAX, nextNavCap,
-  eachNavKind, navCellPose, remainingNavCells,
+  eachNavKind, navCellPose, remainingNavCells, countNavVisits,
 } from "./nav-debug.js";
 
 // The overlay: the green cells (the path) and the box (the selection,
@@ -183,10 +183,16 @@ function drawBox(box) {
 function refreshOverlay() {
   if (!overlay) return;
   const { box, path } = overlayContent();
-  ensureCapacity(path.length);
+  // Instance need counts visits, not cells: a tall wet rise draws its
+  // column volume plus its surface box (two instances, one cell).
+  const need = countNavVisits(path, !state.pathFlat, { startY: state.mob?.pos.y ?? null });
+  ensureCapacity(need);
+  // The mob's feet level joins the signature: a deep-submerged start
+  // draws its remaining rise, which shrinks as the mob climbs in place
+  // (same cells, same checksum — only the level moves).
   const sig = `${state.phase}|${path.length}|${state.pathFlat ? "flat" : "cube"}`
     + `|${box ? `${box.lo.x},${box.lo.y},${box.lo.z},${box.hi.x},${box.hi.y},${box.hi.z}` : "none"}`
-    + `|${cellChecksum(path)}`;
+    + `|${cellChecksum(path)}|${state.mob ? Math.floor(state.mob.pos.y) : ""}`;
   if (sig === signature) return;
   signature = sig;
   const m = new THREE.Matrix4();
@@ -196,13 +202,13 @@ function refreshOverlay() {
   // change on its lower cell (takeoff going up, landing going down), wet
   // legs as surface boxes, and cubes everywhere for 3D movers. Only the
   // unconsumed tail draws (see tickTargetDebug: state.path is sliced).
-  eachNavKind(path, !state.pathFlat, (kind, c) => {
+  eachNavKind(path, !state.pathFlat, (kind, c, span) => {
     if (n >= capacity) return;
-    const p = navCellPose(c, kind);
+    const p = navCellPose(c, kind, span);
     if (p.cube) m.makeTranslation(p.px, p.py, p.pz);
     else { m.makeScale(p.sx, p.sy, p.sz); m.setPosition(p.px, p.py, p.pz); }
     overlay.setMatrixAt(n++, m);
-  });
+  }, { startY: state.mob?.pos.y ?? null });
   overlay.count = n;
   overlay.instanceMatrix.needsUpdate = true;
   overlay.visible = n > 0;

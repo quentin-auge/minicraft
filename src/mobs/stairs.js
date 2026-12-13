@@ -19,8 +19,8 @@
 //
 // Three-free: plain cell math over the voxel store.
 import {
-  groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, NO_EXPIRY,
-  cellFitsLevel, floatLevelAt, commitStanceCellY, mobFloatDrive,
+  groundBelow, groundWindowAt, centerHeadroom, aabbIntersectsSolid, hasSupport, NO_EXPIRY,
+  cellFitsLevel, floatLevelAt, commitStanceCellY, mobFloatDrive, effStepUp, stepWindowDepth,
 } from "./step.js";
 import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
@@ -226,11 +226,12 @@ function flightContinues(mob, cx, cz, g, climbs, exX = null, exZ = null, dlArriv
       if (!landingWet && landingHolds(mob, nx, ng, nz)) return true;
       continue;
     }
-    if (ng < g - 1e-3 && Math.abs(g - ng - 1) <= 1e-3) {
+    if (ng < g - 1e-3 && g - ng <= (mob.maxDrop ?? 1) + 1e-3) {
       if (landingHolds(mob, nx, ng, nz)) return true;
       continue;
     }
-    if (climbs && dlArrival > -1e-3 && ng > g + 1e-3 && Math.abs(ng - g - 1) <= 1e-3) {
+    if (climbs && dlArrival > -1e-3 && ng > g + 1e-3
+      && ng - g <= effStepUp(mob) + 1e-3) {
       if (landingHolds(mob, nx, ng, nz)) return true;
     }
   }
@@ -351,22 +352,27 @@ function scanRaw(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, al
     for (let k = 1; k <= maxDist; k++) {
       const cx = cx0 + dx * k, cz = cz0 + dz * k;
       if (k > 1 && !walkFlatTo(mob, cx0, cz0, dx, dz, k, L)) break;
-      const g = surfaceAt(cx, cz, L);
+      // Windowed level read: a riser up to stepUp reads its true top and
+      // a drop to maxDrop stays visible at any height (the plain read
+      // caps both at what fits under L + 1).
+      const g = groundWindowAt(cx + 0.5, cz + 0.5, L, mob.stepUp ?? 0,
+        stepWindowDepth(mob.stepUp ?? 0, mob.maxDrop ?? 1));
       if (g == null) break;
       if (Math.abs(g - L) <= 1e-3) continue;
       const dl = g - L;
+      const inWindow = dropAllowed(L, g, mob.maxDrop ?? 1, mob.stepUp ?? 0);
       // A drop must land below the feet, never just below the datum: a rim
       // graze lifts the float datum a cell over ground the mob already
       // stands on, and the flat field around it would read as -1 drops —
       // no-op commits that own the mob and steer it off its line (e.g. past
       // a liquid mouth instead of grazing into it). Real descents land
       // below the feet wet or dry.
-      const isDrop = dl < -1e-3 && Math.abs(dl + 1) <= 1e-3 && g < mob.pos.y - 1e-3;
+      const isDrop = dl < -1e-3 && inWindow && g < mob.pos.y - 1e-3;
       // A floating step up without registry climb only rises onto wet
       // (dry banks stay violet + hop business for such a mob).
       const wetTarget = isLiquid(getBlock(cx, Math.floor(g), cz));
       const solidClimbs = (mob.stepUp ?? 0) >= 1;
-      const isJump = dl > 1e-3 && Math.abs(dl - 1) <= 1e-3
+      const isJump = dl > 1e-3 && inWindow
         && (solidClimbs || (afloat && wetTarget));
       if (!isDrop && !isJump) break;
       // Step trail: never step back onto ground stood on lately — chains
@@ -424,8 +430,9 @@ function onwardRun(mob, cx, cz, g, exX, exZ, fwdX = 1, fwdZ = 0) {
         seen.add(key);
         stack.push([nx, nz]);
         if (++count >= 3) return { count, exit };
-      } else if (Math.abs(Math.abs(ng - g) - 1) <= 1e-3 &&
-        (nx - cx) * fwdX + (nz - cz) * fwdZ >= 0) {
+      } else if (Math.abs(ng - g) > 1e-3
+        && dropAllowed(g, ng, mob.maxDrop ?? 1, mob.stepUp ?? 0)
+        && (nx - cx) * fwdX + (nz - cz) * fwdZ >= 0) {
         // An issue leads onward (never back toward the takeoff side):
         // a step back onto the takeoff's own platform is the way back,
         // not an onward exit.

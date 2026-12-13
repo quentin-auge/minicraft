@@ -17,7 +17,7 @@ import { clearEntryClaims } from "../../../src/mobs/entry.js";
 import {
   NAV_PATH_SLAB, NAV_SHEET_LIFT, NAV_SURF_H, NAV_LEVEL_EPS,
   NAV_OVERLAY_MIN, NAV_OVERLAY_MAX, nextNavCap,
-  navCellKind, navCellPose, remainingNavCells, eachNavKind,
+  navCellKind, navCellSpan, navCellPose, remainingNavCells, eachNavKind,
 } from "../../../src/mobs/nav-debug.js";
 
 function makeMob(x, y, z) {
@@ -37,9 +37,9 @@ function makeMob(x, y, z) {
   };
 }
 
-function kindsOf(cells, moves3D = false) {
+function kindsOf(cells, moves3D = false, startY = null) {
   const out = [];
-  eachNavKind(cells, moves3D, (kind, c) => out.push([kind, c]));
+  eachNavKind(cells, moves3D, (kind, c, span) => out.push([kind, c, span]), { startY });
   return out;
 }
 
@@ -61,6 +61,22 @@ assert.equal(navCellKind({ y: 1.6, wet: true, surface: 2 }, { y: 2, wet: false }
 assert.equal(navCellKind({ y: 1.6, wet: true, surface: 2 }, { y: 2, wet: false }, false, { y: 3, wet: false }), "cube", "shore landing taking off upward reads cube");
 assert.equal(navCellKind({ y: 1.6, wet: true, surface: 2 }, { y: 1, wet: false }, false), "cube", "fall out below the surface reads cube");
 assert.equal(navCellKind({ y: 1.6, wet: true, surface: null }, { y: 2, wet: false }, false), "cube", "legacy wet cell without surface falls back to the level rule");
+// Tall legs (> 1 block) read 'vol' with the full span on the same cells.
+assert.equal(navCellKind({ y: 1 }, { y: 1 }, false, { y: 4 }), "vol", "tall jump-up takeoff reads vol");
+assert.deepEqual(navCellSpan({ y: 1 }, { y: 1 }, { y: 4 }), { lo: 1, hi: 4 }, "jump-up span is the whole height");
+assert.equal(navCellKind({ y: 4 }, { y: 1 }, false), "vol", "tall drop landing reads vol");
+assert.deepEqual(navCellSpan({ y: 4 }, { y: 1 }), { lo: 1, hi: 4 }, "drop span is the whole height");
+assert.equal(navCellKind({ y: 5.3, wet: true, surface: 6 }, { y: 2, wet: false }, false), "vol", "fall out below the surface reads vol");
+assert.deepEqual(navCellSpan({ y: 5.3, wet: true, surface: 6 }, { y: 2, wet: false }), { lo: 2, hi: 6 }, "fall-out span runs to the surface");
+assert.equal(navCellKind({ y: 2, wet: false }, { y: 6.3, wet: true, surface: 7 }, false), "vol", "tall column entry reads vol");
+assert.deepEqual(navCellSpan({ y: 2, wet: false }, { y: 6.3, wet: true, surface: 7 }), { lo: 2, hi: 7 }, "column-rise span runs bank to surface");
+assert.equal(navCellKind({ y: 5.3, wet: true, surface: 6 }, { y: 5.3, wet: true, surface: 6 }, false), "surf", "cruise at one surface stays surf");
+assert.equal(navCellSpan({ y: 5.3, wet: true, surface: 6 }, { y: 5.3, wet: true, surface: 6 }), null, "cruise spans nothing");
+assert.equal(navCellKind({ y: 1.3, wet: true, surface: 2 }, { y: 2.3, wet: true, surface: 3 }, false), "surf", "one-surface transfer stays surf");
+assert.equal(navCellKind({ y: 1.3, wet: true, surface: 2 }, { y: 5.3, wet: true, surface: 6 }, false), "vol", "tall surface transfer reads vol");
+assert.equal(navCellKind(null, { y: 2.3, wet: true, surface: 9 }, false, null, 2), "vol", "deep start reads vol from the real feet level");
+assert.deepEqual(navCellSpan(null, { y: 2.3, wet: true, surface: 9 }, null, 2), { lo: 2, hi: 9 }, "deep-start span is the remaining rise");
+assert.equal(navCellKind(null, { y: 2.3, wet: true, surface: 9 }, false), "surf", "deep start without a start level stays surf");
 assert.equal(navCellKind({ y: 1 }, { y: 0 }, true), "cube", "3D down reads cube");
 assert.equal(navCellKind({ y: 1 }, { y: 1 }, true), "cube", "3D flat reads cube too");
 assert.equal(navCellKind({ y: 1 }, { y: 1, wet: true, surface: 2 }, true), "cube", "3D wet reads cube, never surf");
@@ -86,6 +102,10 @@ console.log("PASS rule");
   // Legacy wet cell with no surface: falls back to the feet level.
   const g = navCellPose({ x: 3, y: 1.4, z: 5, wet: true, surface: null }, "surf");
   assert.ok(Math.abs(g.py - 1.4) < 1e-12, "surf without surface falls back to feet");
+  const v = navCellPose({ x: 3, y: 2, z: 5 }, "vol", { lo: 2, hi: 6 });
+  assert.equal(v.cube, false, "vol scales like a slab");
+  assert.ok(Math.abs(v.sy - 4) < 1e-12 && Math.abs(v.py - 4) < 1e-12, "vol stretches over the whole span");
+  assert.ok(Math.abs(v.px - 3.5) < 1e-12 && Math.abs(v.pz - 5.5) < 1e-12);
 }
 console.log("PASS pose");
 
@@ -110,6 +130,10 @@ console.log("PASS consume");
     "muret: cubes on both lower cells, slab on top");
   assert.deepEqual(seq([3, 2, 1, 1]), ["slab", "cube", "cube", "slab"],
     "stair down: cubes on the landings (unchanged)");
+  assert.deepEqual(seq([1, 4, 4]), ["vol", "slab", "slab"],
+    "tall jump up: one vol on the takeoff spanning the height");
+  assert.deepEqual(seq([4, 1, 1]), ["slab", "vol", "slab"],
+    "tall drop: one vol on the landing spanning the height");
 }
 console.log("PASS sequences");
 
@@ -224,8 +248,70 @@ console.log("PASS wet-legs");
     i > 0 && c.wet !== true && kinds[i - 1][1].wet === true);
   assert.ok(fall > 0, "cliff: a water exit exists");
   assert.ok(kinds[fall][1].y < kinds[fall - 1][1].surface - 1e-3, "cliff: the exit lands below the surface");
-  assert.equal(kinds[fall][0], "cube", "cliff: the fall out reads cube");
+  assert.equal(kinds[fall][0], "vol", "cliff: the fall out reads vol (taller than one block)");
+  const fspan = navCellSpan(kinds[fall - 1][1], kinds[fall][1]);
+  assert.ok(fspan && fspan.lo === kinds[fall][1].y && fspan.hi === kinds[fall - 1][1].surface,
+    `cliff: the fall spans landing to surface (${JSON.stringify(fspan)})`);
 }
 console.log("PASS fall-out");
+
+// --- tall dry jump/drop through the real planner (synthetic jumper) -----
+{
+  resetWorld("over");
+  setDimension("over");
+  clearEntryClaims();
+  for (let x = -4; x <= 12; x++) for (let z = -2; z <= 4; z++) setBlock(x, 0, z, STONE);
+  for (let x = 3; x <= 12; x++) for (let z = -2; z <= 4; z++) {
+    setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); setBlock(x, 3, z, STONE);
+  } // platform top 4 east of x3; west ground top 1: a +3 riser
+  const mob = makeMob(0.5, 1, 1.5);
+  mob.stepUp = 3; mob.maxDrop = 4;
+  const p = planPath(mob, createTarget("block", { x: 8, y: 3, z: 1 }), { capabilities: { walk: true } });
+  assert.ok(p, "tall-jump: the +3 riser plans for a stepUp-3 mob");
+  const kinds = kindsOf(p.cells, p.moves3D);
+  const take = kinds.findIndex(([k], i) => k === "vol");
+  assert.ok(take >= 0, "tall-jump: the takeoff reads vol");
+  assert.deepEqual([kinds[take][2].lo, kinds[take][2].hi], [1, 4], "tall-jump: span is the whole riser");
+  const mob2 = makeMob(8.5, 4, 1.5);
+  mob2.stepUp = 3; mob2.maxDrop = 4;
+  const p2 = planPath(mob2, createTarget("block", { x: 0, y: 0, z: 1 }), { capabilities: { walk: true } });
+  assert.ok(p2, "tall-drop: the −3 fall plans within maxDrop 4");
+  const kinds2 = kindsOf(p2.cells, p2.moves3D);
+  const land = kinds2.findIndex(([k]) => k === "vol");
+  assert.ok(land >= 0, "tall-drop: the landing reads vol");
+  assert.deepEqual([kinds2[land][2].lo, kinds2[land][2].hi], [1, 4], "tall-drop: span is the whole fall");
+}
+console.log("PASS tall-dry");
+
+// --- liquid column: entry vol + surf, cruise surf, shore slab -----------
+{
+  resetWorld("over");
+  setDimension("over");
+  clearEntryClaims();
+  for (let x = 0; x <= 12; x++) for (let z = 0; z <= 6; z++) {
+    setBlock(x, 0, z, STONE);
+    if (x <= 4) setBlock(x, 1, z, STONE); // west bank, top 2
+    if (x === 5) for (let y = 1; y <= 5; y++) setBlock(x, y, z, WATER); // column, surface 6
+    if (x >= 6) for (let y = 1; y <= 5; y++) setBlock(x, y, z, STONE); // east bank, top 6
+  }
+  const mob = makeMob(2.5, 2, 3.5);
+  const p = planPath(mob, createTarget("block", { x: 9, y: 5, z: 3 }), { capabilities: { walk: true, float: true } });
+  assert.ok(p, "column: a route over the column exists");
+  const kinds = kindsOf(p.cells, p.moves3D);
+  const vi = kinds.findIndex(([k]) => k === "vol");
+  assert.ok(vi >= 0 && kinds[vi][1].wet === true, "column: the entry cell reads vol");
+  assert.deepEqual([kinds[vi][2].lo, kinds[vi][2].hi], [2, 6], "column: span runs bank feet to surface");
+  assert.equal(kinds[vi + 1][0], "surf", "column: the surface box still draws under the vol");
+  const exit = kinds.findIndex(([, c], i) => i > 0 && c.wet !== true && kinds.slice(0, i).some(([, pc]) => pc.wet === true) && c.x === 6);
+  assert.ok(exit > 0 && kinds[exit][0] === "slab", "column: the shore hop out reads slab");
+  // Deep-submerged start: the rise draws from the mob's real feet level.
+  const deep = makeMob(5.5, 2, 3.5);
+  const p2 = planPath(deep, createTarget("block", { x: 9, y: 5, z: 3 }), { capabilities: { walk: true, float: true } });
+  assert.ok(p2 && p2.cells[0].wet, "column: the deep start plans from the ride stance");
+  const kinds2 = kindsOf(p2.cells, p2.moves3D, deep.pos.y);
+  assert.equal(kinds2[0][0], "vol", "column: the deep start's first cell reads vol");
+  assert.deepEqual([kinds2[0][2].lo, kinds2[0][2].hi], [2, 6], "column: the initial rise spans feet to surface");
+}
+console.log("PASS liquid-column-vol");
 
 console.log("nav-debug.test.mjs: ALL PASS");

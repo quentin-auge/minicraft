@@ -29,9 +29,11 @@ export const LIQUID_SWIM_EPS = 0.05;
 // height plus settle dust) and its search granularity.
 export const LIQUID_DRIFT_DEPTH = 1.5;
 export const LIQUID_DRIFT_STEP = 0.05;
-// Air-exit landing scan depth (blocks): any real landing resolves, a plain
-// infinite void refuses. Bounded so the refusal stays fast.
-export const LIQUID_AIR_SCAN = 96;
+// Vertical scan budget (blocks) shared by every liquid-column read —
+// surface scans up, landing scans down, span walks, stance fallbacks:
+// one bound, so no rule sees a column another rule misses. Any real
+// landing within it resolves; a plain infinite void refuses.
+export const LIQUID_VERT_SCAN = 96;
 // Lateral entry probe: how far ahead of the body the trigger reads.
 export const LIQUID_PROBE = 0.45;
 export const LIQUID_PROBE_AHEAD = 0.15;
@@ -72,7 +74,7 @@ export function liquidTouchSurface(mob) {
 }
 
 // True surface above a footprint: scans up through the continuous column.
-export function liquidSurfaceTopAt(px, pz, hw, py, maxScan = 96) {
+export function liquidSurfaceTopAt(px, pz, hw, py, maxScan = LIQUID_VERT_SCAN) {
   const x0 = Math.floor(px - hw), x1 = Math.floor(px + hw);
   const z0 = Math.floor(pz - hw), z1 = Math.floor(pz + hw);
   const layerWet = (by) => {
@@ -200,7 +202,7 @@ export function liquidLidTargetAt(mob, yaw) {
 // First landing under a liquid: the highest dry ground top, else the float
 // level of the liquid body reached first, scanning down from fromY. The one
 // read behind lateral air exits: a plain void column refuses.
-export function liquidLandingBelow(mob, x, z, fromY, depth = LIQUID_AIR_SCAN) {
+export function liquidLandingBelow(mob, x, z, fromY, depth = LIQUID_VERT_SCAN) {
   const bx = Math.floor(x), bz = Math.floor(z);
   const start = Math.floor(fromY);
   const stop = dimInfinite() ? start - depth : 0;
@@ -510,7 +512,7 @@ export function liquidSpanAt(px, pz, py, h) {
     ?? liquidSurfaceTopBelow(px, pz, 0.05, py + h + 1);
   if (top == null) return null;
   let bottom = top;
-  for (let by = Math.floor(top) - 1; by > Math.floor(top) - 96; by--) {
+  for (let by = Math.floor(top) - 1; by > Math.floor(top) - LIQUID_VERT_SCAN; by--) {
     if (!isLiquid(getBlock(Math.floor(px), by, Math.floor(pz)))) break;
     bottom = by;
   }

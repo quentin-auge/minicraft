@@ -560,6 +560,12 @@ export function commitStanceCellY(mob) {
 export function effStepUp(mob) {
   return Math.max(mob.stepUp ?? 0, mobFloatDrive(mob) ? 1 : 0);
 }
+// Scan depth for a windowed ground read spanning `up` above and
+// `maxDrop` below the stance cell (one rule, floor of 8): the window
+// ceiling-to-floor distance plus the historical fallback headroom.
+export function stepWindowDepth(up, maxDrop) {
+  return Math.max(8, up + maxDrop + 2);
+}
 // Stance support at (x, z) measured from an explicit stance cell: dry
 // ground within [-maxDrop, +up] with fit + headroom, or a float surface in
 // the same mid-to-mid window ridden at the float level. One rule wet or dry:
@@ -571,7 +577,7 @@ export function effStepUp(mob) {
 // for commits.
 export function supportCellAt(mob, x, z, fromCell, upMax = null) {
   const maxDrop = mob.maxDrop ?? 1, up = upMax ?? effStepUp(mob);
-  const g = groundBelow(x, fromCell + 1 + 1e-3, z);
+  const g = groundWindowAt(x, z, fromCell, up, stepWindowDepth(up, maxDrop));
   if (g != null) {
     const dy = g - fromCell;
     if (dy >= -maxDrop - 1e-3 && dy <= up + 1e-3
@@ -744,9 +750,13 @@ export function shoreExitTarget(mob, dx, dz) {
   if (afloat && surface == null) return null;
   const feetY = mob.pos.y;
   const maxDrop = mob.maxDrop ?? 1, up = mob.stepUp ?? 0;
-  // Window ceiling: the surface for a swimmer (a rim above it is a wall),
-  // feet + stepUp for a walker.
-  const hi = afloat ? surface + SHORE_EXIT_EPS : feetY + up;
+  // Window ceiling, datum mid-to-mid: a floater decides from its float
+  // cell (surface − 1) with the floating virtual step-up, so the rim may
+  // stand up to `surface − 1 + effStepUp` — the surface itself for a
+  // plain swimmer, higher for a jumper (float on top + jump). A rim
+  // above that ceiling is a wall; a walker reads feet + stepUp.
+  const effUp = effStepUp(mob);
+  const hi = afloat ? surface - 1 + effUp + SHORE_EXIT_EPS : feetY + up;
   const lo = feetY - maxDrop;
   for (let t = mob.hw + 0.05; t <= mob.hw + 1.5; t += 0.15) {
     const px = mob.pos.x + nx * t, pz = mob.pos.z + nz * t;
@@ -949,17 +959,30 @@ export function stepShoreHop(mob, dt) {
   return false;
 }
 
-export function groundBelow(px, py, pz) {
+export function groundBelow(px, py, pz, depth = 8) {
   const bx = Math.floor(px), bz = Math.floor(pz);
   const top = Math.floor(py);
   // Vertical datum (see ARCHITECTURE.md): bounded dims stop at the y = 0
-  // floor; infinite dims scan below it — the 8-deep cap already bounds the
-  // cost either way.
-  const stop = dimInfinite() ? top - 8 : 0;
-  for (let by = top; by > top - 8 && by >= stop; by--) {
+  // floor; infinite dims scan below it — the depth cap bounds the cost
+  // either way (8 by default; windowed reads pass their own window).
+  const stop = dimInfinite() ? top - depth : 0;
+  for (let by = top; by > top - depth && by >= stop; by--) {
     if (isSolidCell(bx, by, bz)) return by + 1;
   }
   return null;
+}
+
+// Ground top inside a step window measured from `fromCell`: the tall
+// read starts at the window ceiling (`fromCell + 1 + up`) so a riser of
+// up to `up` blocks reads its true top (the historical read starting at
+// `fromCell + 1` would sit inside the riser face and misreport it);
+// anything taller than the window falls back to the historical read,
+// which decides the refusal exactly as before (a wall still reads too
+// tall, a lintel above the window still reads through to the ground).
+export function groundWindowAt(x, z, fromCell, up, depth = 8) {
+  const hi = groundBelow(x, fromCell + 1 + up + 1e-3, z, depth);
+  if (hi != null && hi - fromCell <= up + 1e-3) return hi;
+  return groundBelow(x, fromCell + 1 + 1e-3, z, depth);
 }
 
 // Uniform void rule — the air-wall hitbox: the core + nose columns (the

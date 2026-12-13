@@ -19,7 +19,7 @@ import {
 } from "./step.js";
 import {
   liquidLandingBelow, liquidRideLevelFor, liquidSurfaceTopAt,
-  liquidSurfaceTopBelow, liquidTouchSurface, liquidSolidAt,
+  liquidSurfaceTopBelow, liquidTouchSurface, liquidSolidAt, LIQUID_VERT_SCAN,
 } from "./liquidcolumn.js";
 import { mobCanFloat } from "./registry.js";
 import { stairDiagonal } from "./stairs.js";
@@ -64,7 +64,7 @@ function wetTopStance(mob, x, z, refY) {
   const cx = x + 0.5, cz = z + 0.5;
   let surface = liquidSurfaceTopAt(cx, cz, mob.hw, refY);
   if (surface == null) {
-    surface = liquidSurfaceTopBelow(cx, cz, mob.hw, refY + mob.h + 1, 8);
+    surface = liquidSurfaceTopBelow(cx, cz, mob.hw, refY + mob.h + 1, LIQUID_VERT_SCAN);
   }
   if (surface == null) return null;
   const ride = liquidRideLevelFor(mob, cx, cz, surface);

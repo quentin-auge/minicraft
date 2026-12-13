@@ -10,6 +10,8 @@ import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles, floatTargetY } from "../../../src/mobs/livestock.js";
 import { planPath } from "../../../src/mobs/nav.js";
 import { stanceEdge, neighborEdges } from "../../../src/mobs/moves.js";
+import { shoreExitTarget } from "../../../src/mobs/step.js";
+import { scanStep } from "../../../src/mobs/stairs.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 
 const FLOAT_CAPS = { walk: true, float: true };
@@ -105,6 +107,71 @@ function makeMob(x, y, z) {
   const edges = neighborEdges(ctx, { x: 3, y: 2, z: 3, wet: false, surface: null });
   assert.ok(edges.some((e) => e.x === 4 && e.y === 3), "datum: neighborEdges offers the +1 step");
   console.log("PASS datum-window");
+}
+
+// --- tall datum window: stepUp 3 / maxDrop 4, any height in-window ------
+{
+  resetWorld("over");
+  setDimension("over");
+  for (let x = 0; x <= 12; x++) for (let z = 0; z <= 6; z++) {
+    setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); // ground top 2
+  }
+  const riser = (x, top) => { for (let y = 2; y < top; y++) for (let z = 0; z <= 6; z++) setBlock(x, y, z, STONE); };
+  riser(4, 3); riser(5, 4); riser(6, 5); riser(7, 6); riser(8, 7);
+  const mob = makeMob(2.5, 2, 3.5);
+  mob.stepUp = 3; mob.maxDrop = 4;
+  const ctx = { mob, canFloat: false, maxDrop: 4 };
+  const from = (x, y) => ({ x, y, z: 3, wet: false, surface: null });
+  assert.equal(stanceEdge(ctx, from(3, 2), 4, 3)?.y, 3, "tall-window: +1 offered");
+  assert.equal(stanceEdge(ctx, from(3, 2), 5, 3)?.y, 4, "tall-window: +2 offered");
+  assert.equal(stanceEdge(ctx, from(3, 2), 6, 3)?.y, 5, "tall-window: +3 offered");
+  assert.equal(stanceEdge(ctx, from(3, 2), 7, 3), null, "tall-window: +4 refused (stepUp 3)");
+  assert.equal(stanceEdge(ctx, from(8, 7), 3, 3), null, "tall-window: −5 refused (maxDrop 4)");
+  assert.equal(stanceEdge(ctx, from(7, 6), 3, 3)?.y, 2, "tall-window: −4 offered");
+  assert.ok(neighborEdges(ctx, from(5, 4)).some((e) => e.x === 6 && e.y === 5),
+    "tall-window: neighborEdges offers the +1 on the riser run");
+  console.log("PASS tall-datum-window");
+}
+
+// --- floating top + jump: shore hop onto a bank above the surface -------
+{
+  resetWorld("over");
+  setDimension("over");
+  for (let x = 0; x <= 8; x++) for (let z = 0; z <= 6; z++) {
+    setBlock(x, 0, z, STONE);
+    if (x <= 2) for (let y = 1; y <= 5; y++) setBlock(x, y, z, WATER); // surface top 6
+    if (x >= 3) for (let y = 1; y <= 6; y++) setBlock(x, y, z, STONE); // bank top 7 = surface + 1
+  }
+  const mob = makeMob(2.5, floatTargetY(6, makeMob(0, 0, 0).h), 3.5);
+  mob.yaw = Math.PI / 2; mob.yawTarget = Math.PI / 2;
+  mob.stepUp = 1;
+  assert.equal(shoreExitTarget(mob, 1, 0), null, "float-jump: a +1 rim refuses at stepUp 1");
+  mob.stepUp = 2;
+  const hop = shoreExitTarget(mob, 1, 0);
+  assert.ok(hop && Math.abs(hop.toY - 7.01) < 1e-6 && Math.floor(hop.toX) === 3,
+    `float-jump: stepUp 2 hops onto the bank above the surface, got ${JSON.stringify(hop)}`);
+  console.log("PASS float-top-jump");
+}
+
+// --- free step scan at ±2 (no longer exactly ±1) -------------------------
+{
+  resetWorld("over");
+  setDimension("over");
+  for (let x = 0; x <= 12; x++) for (let z = 0; z <= 6; z++) {
+    setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); // ground top 2
+    if (x >= 5) { setBlock(x, 2, z, STONE); setBlock(x, 3, z, STONE); } // platform top 4
+  }
+  const mob = makeMob(2.5, 2, 3.5);
+  mob.stepUp = 2; mob.maxDrop = 3;
+  mob.yaw = Math.PI / 2; mob.yawTarget = Math.PI / 2;
+  const up = scanStep(mob);
+  assert.ok(up && up.y === 4 && up.sign > 0, `scan: +2 jump offered to a stepUp-2 mob, got ${JSON.stringify(up?.y)}`);
+  const mob2 = makeMob(5.5, 4, 3.5);
+  mob2.stepUp = 2; mob2.maxDrop = 3;
+  mob2.yaw = -Math.PI / 2; mob2.yawTarget = -Math.PI / 2;
+  const down = scanStep(mob2);
+  assert.ok(down && down.y === 2 && down.sign < 0, `scan: −2 drop offered within maxDrop 3, got ${JSON.stringify(down?.y)}`);
+  console.log("PASS tall-step-scan");
 }
 
 console.log("move-parity.test.mjs: ALL PASS");

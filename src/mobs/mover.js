@@ -30,7 +30,7 @@ import { mobCanFloat } from "./registry.js";
 import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
-import { navTick, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, nextNavRiseCell } from "./nav.js";
+import { navTick, navShadow, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, nextNavRiseCell, plannedFallLanding, navAheadCell, navGoalPoint, navCurrentCell } from "./nav.js";
 import { offerLevelChange, isStepCommit, tickLedgeExposure, tryEscapeStep, STEP_ENCOUNTER_TURN } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
 import {
@@ -2056,7 +2056,7 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // the ultimate backstop.
   const capped = liquidCapBinds(mob);
   const ceiling = !capped && liquidCapsAnyone(mob, peers);
-  if (capped || (mob.target == null && !ceiling)) {
+  if (capped || (mob.target == null && !mob.nav && !ceiling)) {
     liq.prog = null;
   } else {
     liq.prog ??= { x: mob.pos.x, y: mob.pos.y, z: mob.pos.z, t: 0 };
@@ -2109,7 +2109,13 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
     // Face the water cell center, walk in, let buoyancy lift the body. The
     // ride is reached once floating near the (possibly lidded or
     // peer-capped) target level.
-    const aim = liquidAimCell(mob, mob.yaw)
+    // Under a latched plan the entry aims at the planned water cell (the
+    // shadow steer / ahead wet cell), not the first liquid along the
+    // current heading — an oblique approach must rise in the column the
+    // green route entered, not a neighbour the cone happened to touch.
+    const aheadCellIn = navAheadCell(mob);
+    const planAim = aheadCellIn?.wet === true ? navGoalPoint(mob) : null;
+    const aim = planAim ?? liquidAimCell(mob, mob.yaw)
       ?? (liq.qx != null ? { x: liq.qx, z: liq.qz } : null);
     const tx = aim?.x
       ?? (mob.target ? mob.target.x : mob.pos.x + Math.sin(mob.yaw));
@@ -2148,13 +2154,35 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // detour and rebase all allocate a fresh target) and never re-aims
   // after that: re-aiming every tick swung the nose at every sidestep and
   // read as dithering. Homing is unnecessary — the slot never moves.
-  if (mob.target) {
+  // Under a latched plan the bearing is pure pursuit of the shadow
+  // steer point, recomputed every tick: it advances monotonically along
+  // the polyline (no dither), and the mob follows the green route
+  // through bends inside the liquid instead of cutting to a frozen
+  // target — the lock below remains for non-nav goals only.
+  const aheadCell = navAheadCell(mob);
+  const goalPt = navGoalPoint(mob);
+  if (mob.nav && goalPt) {
+    liq.exitYaw = Math.atan2(goalPt.x - mob.pos.x, goalPt.z - mob.pos.z);
+    liq.exitTgt = aheadCell;
+  } else if (mob.target) {
     if (liq.exitYaw == null || mob.target !== liq.exitTgt) {
       liq.exitYaw = Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z);
       liq.exitTgt = mob.target;
     }
   }
   if (liq.exitYaw == null) return;
+  // Planned fall leg (nav): the route's next wet-to-landing transition —
+  // a dry landing below the surface or a lower wet surface. One owner
+  // (nav.js plannedFallLanding, latched on the nav): the shadow index
+  // flips to the landing cell mid-straddle (before the tail clears),
+  // so detection from the live index alone would lose the leg exactly
+  // while the fall needs centring. Active only from the transition's
+  // own wet cell (or once latched), never during the cruise toward it.
+  const fallLand = mob.nav ? plannedFallLanding(mob, supported) : null;
+  const fallTarget = fallLand ? { x: fallLand.x + 0.5, z: fallLand.z + 0.5 } : null;
+  // After two failed exits the stall planner may override the fall line
+  // (a truly blocked centre is an escape problem, not a centring one).
+  const fallSuppressed = !!fallTarget && (liq.fails ?? 0) < 2;
   // Confined bodies turn under the squeeze too (a rotation never moves
   // the core, so only the parts read): the snout swings toward the exit
   // over a pinned neighbour instead of freezing mid-turn.
@@ -2172,13 +2200,32 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // the vertical straddle holds the level while the horizontal walks the
   // body clear, then the fall starts — cutting here stranded bodies
   // sideways on the column rim with no drive and no fall.
-  if (liquidExitClear(mob) && !liquidOverlapAt(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h)) return;
+  if (liquidExitClear(mob) && !liquidOverlapAt(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h)) {
+    // Planned fall, still airborne and off-centre: keep steering to the
+    // landing centre in the air (gravity owns the vertical; the fall
+    // column is the green one, so borrow it centred, at any height).
+    if (fallTarget && !supported) {
+      const fdx = fallTarget.x - mob.pos.x, fdz = fallTarget.z - mob.pos.z;
+      if (Math.hypot(fdx, fdz) > 0.25) {
+        driveToward(mob, dt, Math.atan2(fdx, fdz), makeLiquidStep, moveVector, { turnOk: turnGateLiq });
+      }
+    }
+    return;
+  }
   const yawGoal = liq.exitYaw;
   const hx = Math.sin(mob.yaw), hz = Math.cos(mob.yaw);
   const noseBlocked = !makeStepOk(mob, true, true, mob.nose.along, mob.yaw)(
     mob.pos.x + hx * (mob.hw + 0.15), mob.pos.z + hz * (mob.hw + 0.15));
+  // Under a plan the hop scans toward the planned exit (the goal
+  // bearing), so the landing is the planned bank cell, not whatever rim
+  // the current heading happens to face.
+  const hopDx = mob.nav ? Math.sin(yawGoal) : hx;
+  const hopDz = mob.nav ? Math.cos(yawGoal) : hz;
+  // A planned fall walks out and drops — a shore hop toward the steer
+  // bearing could land it on a rim beside the fall column instead.
   if (noseBlocked && Math.abs(normYaw(mob.yawTarget - mob.yaw)) <= INTENT_ALIGN_TOL
-    && installShoreHop(mob, hx, hz)) {
+    && !fallSuppressed
+    && installShoreHop(mob, hopDx, hopDz)) {
     mob._transPrev = null;
     mob._transDecision = null;
     return;
@@ -2203,7 +2250,11 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   const rideNow = coreWet ? liquidRideTargetY(mob, liq.plan?.yaw ?? yawGoal, mob._liquidCapY) : null;
   const gate = Math.min(rideNow ?? Infinity, hereRide?.y ?? Infinity);
   if (gate !== Infinity && mob.pos.y < gate - 0.3) {
-    const ccx = Math.floor(mob.pos.x) + 0.5, ccz = Math.floor(mob.pos.z) + 0.5;
+    // Centre on the planned column cell under a latched plan (the cell
+    // the shadow projects onto, when wet), else the mob's own cell.
+    const planCell = navCurrentCell(mob);
+    const ccx = planCell?.wet === true ? planCell.x + 0.5 : Math.floor(mob.pos.x) + 0.5;
+    const ccz = planCell?.wet === true ? planCell.z + 0.5 : Math.floor(mob.pos.z) + 0.5;
     driveToward(mob, dt, Math.atan2(ccx - mob.pos.x, ccz - mob.pos.z),
       makeLiquidStep, moveVector, { turnOk: turnGateLiq });
     liq.still = null;
@@ -2222,8 +2273,8 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   const stalled = (liq.fails ?? 0) > 0 || (mob.stuckT ?? 0) > 0.5 || liq.yield === true;
   const violetLiq = mob.roam?.entry === true;
   let plan = null;
-  if (stalled && !violetLiq) {
-    plan = liquidExitHeading(mob, yawGoal, liq.yield && mob.target == null ? 0.3 : undefined);
+  if (stalled && !violetLiq && !fallSuppressed) {
+    plan = liquidExitHeading(mob, yawGoal, liq.yield && mob.target == null && !mob.nav ? 0.3 : undefined);
     if (plan) {
       liq.exitYaw = plan.yaw;
       liq.exitTgt = mob.target;
@@ -2240,7 +2291,7 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // its bearing (never deflects, never cuts); lanes keep their own line.
   let cornerCut = false;
   let cutPeerOk = null;
-  if (stalled && !violetLiq && mob.lane == null && mob.roam?.entry !== true && mob.roam?.smooth !== true) {
+  if (stalled && !violetLiq && !fallSuppressed && mob.lane == null && mob.roam?.entry !== true && mob.roam?.smooth !== true) {
     const stride = Math.max(1e-4, (mob.speed ?? 1) * dt);
     // Peer-only gate for the validation (the nose reads come from the
     // soft stride check below): refuse past the brush budget.
@@ -2250,7 +2301,12 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
     };
     cornerCut = outerCornerPass(mob, yawGoal, supported, floating, stride, cutPeerOk, 0);
   }
+  // While still touching the liquid (the straddle holds the level), a
+  // planned fall steers at the landing centre itself: the tail clears
+  // the water with the body already centred on the fall column.
+  const fallYaw = fallTarget ? Math.atan2(fallTarget.x - mob.pos.x, fallTarget.z - mob.pos.z) : null;
   const driveYaw = plan ? plan.yaw
+    : fallYaw != null ? fallYaw
     : stalled && !violetLiq && liquidSolidAhead(mob) && !cornerCut ? slideDeflect(mob, dt, yawGoal, supported, floating)
     : yawGoal;
   // Blocked by another mob (never by a wall here — walls refuse through
@@ -3573,7 +3629,16 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // random re-picks paused — the planned commit drives the mob instead.
   // The column regime preempts it (the plan survives underneath and
   // resumes at release).
-  const navHold = mob.liquid ? false : (mob.nav ? navTick(mob, dt, supported, floating, peers) : false);
+  // While the column regime owns the drive, navTick stays parked
+  // (stalls, replans, commits) but its shadow projection keeps running:
+  // index/steer follow the mob through the liquid so the regime steers
+  // along the green route instead of a frozen target.
+  let navHold = false;
+  if (mob.liquid) {
+    if (mob.nav) navShadow(mob);
+  } else if (mob.nav) {
+    navHold = navTick(mob, dt, supported, floating, peers);
+  }
   // Soak freeze (face + dwell + about-face pivot): the mob stands beside
   // its handled block (soak.js owns the yaw). The hold pauses entry,
   // re-picks and refresh exactly like a latched plan so nothing steals
@@ -4055,8 +4120,12 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     } else {
       chaseGoal = slideDeflect(mob, dt, goal, supported, floating);
     }
+    // Airborne on a planned fall leg: gate the chase stride (cos fade,
+    // zero past the spin threshold) so the body settles over the landing
+    // centre instead of sailing through it at full stride while falling.
+    const fallAir = !!mob.nav && plannedFallLanding(mob, supported) != null && !supported && !floating;
     const chaseRes = driveToward(mob, dt, chaseGoal,
-      chaseStep, chaseMove, { gated: false, turnOk: turnGiveGate });
+      chaseStep, chaseMove, { gated: fallAir, turnOk: turnGiveGate });
     if (chaseGroundHit?.refused && chaseRes.dist <= 1e-9) mob.target = null;
   }
   // Floating shore exit: a float-capable mob facing straight into a

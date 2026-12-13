@@ -29,7 +29,7 @@ import {
 import { isLiquid } from "../core/blocks.js";
 import { mobXZLimit } from "../world/level.js";
 import {
-  groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport,
+  groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, liquidSurface,
   NO_EXPIRY, commitStanceCellY, effStepUp,
 } from "./step.js";
 import { dirVec, normYaw } from "./corridor.js";
@@ -1406,6 +1406,92 @@ function publishNavCommit(mob, tx, tz, extra = {}) {
   return true;
 }
 
+// The planned index clamped onto the route (the one clamp behind
+// every remaining-tail read: shadow projection, fall detection,
+// liquid-drive steering).
+export function navIndex(nav) {
+  if (!nav?.path?.length) return 0;
+  return Math.max(0, Math.min(nav.path.length - 1, nav.index ?? 0));
+}
+
+// The planned cell the shadow projection currently reads (null with
+// no latched plan).
+export function navCurrentCell(mob) {
+  const nav = mob.nav;
+  return nav?.path?.length ? nav.path[navIndex(nav)] : null;
+}
+
+// The first remaining planned cell outside the mob's own cell (the
+// last cell when the plan ends under the mob): the liquid drive's
+// goal cell when a nav is latched. The shadow projection keeps index
+// and steer live while the column regime preempts navTick, so this
+// reads fresh there too.
+export function navAheadCell(mob) {
+  const path = mob.nav?.path;
+  if (!path?.length) return null;
+  for (let i = navIndex(mob.nav); i < path.length; i++) {
+    const c = path[i];
+    if (c.x !== Math.floor(mob.pos.x) || c.z !== Math.floor(mob.pos.z)) return c;
+  }
+  return path[path.length - 1];
+}
+
+// World point a plan-guided drive steers at: the shadow pursuit point
+// ahead on the polyline, else the ahead cell centre.
+export function navGoalPoint(mob) {
+  const nav = mob.nav;
+  if (!nav?.path?.length) return null;
+  if (nav.steer) return { x: nav.steer.x, z: nav.steer.z };
+  const c = navAheadCell(mob);
+  return c ? { x: c.x + 0.5, z: c.z + 0.5 } : null;
+}
+
+// One planned fall edge: a wet cell onto a different column whose
+// stance sits below the exited surface — a dry landing below it, or
+// a strictly lower wet surface. The single predicate behind every
+// planned-fall read (commit targeting, stall exemption, liquid
+// centring).
+function isFallEdge(a, b) {
+  return a?.wet === true && b && (b.x !== a.x || b.z !== a.z)
+    && ((b.wet !== true && b.y < (a.surface ?? a.y) - 1e-3)
+      || (b.wet === true && b.surface != null && a.surface != null && b.surface < a.surface - 1e-3));
+}
+
+// The planned fall landing under the mob, or null: the route's next
+// wet-to-landing transition (dry cell below the exited surface, or a
+// lower wet surface) once the mob stands in the transition's wet
+// cell. Latched on the nav (the shadow index flips to the landing
+// cell mid-straddle, before the tail clears), cleared on touchdown
+// — in the landing cell at/below its stance, or supported there —
+// or when the route has moved two cells past the transition. The
+// one owner behind the nav commit target, the navTick stall
+// exemption and the liquid-column centring; callers pass their
+// `supported` read when they have one.
+export function plannedFallLanding(mob, supported = false) {
+  const nav = mob.nav;
+  const path = nav?.path;
+  if (!path?.length) return null;
+  const idx = navIndex(nav);
+  const inCell = (c) => Math.floor(mob.pos.x) === c.x && Math.floor(mob.pos.z) === c.z;
+  const atLanding = (land) => inCell(land)
+    && (supported || (land.wet ? mob.pos.y < (land.surface ?? land.y) : mob.pos.y <= land.y + 0.05));
+  let land = nav._fallLand ?? null;
+  if (land) {
+    const src = path[land.fromIdx], dst = path[land.fromIdx + 1];
+    if (atLanding(land) || idx > land.fromIdx + 2 || !isFallEdge(src, dst) || dst.x !== land.x || dst.z !== land.z) land = null;
+  }
+  if (!land) {
+    for (let i = Math.max(0, idx - 1); i + 1 < path.length; i++) {
+      if (!isFallEdge(path[i], path[i + 1])) continue;
+      const src = path[i];
+      if (inCell(src) || idx === i) land = { ...path[i + 1], fromIdx: i };
+      break; // the first fall transition ahead owns the leg
+    }
+  }
+  nav._fallLand = land;
+  return land;
+}
+
 export function navCommit(mob) {
   const nav = mob.nav;
   if (!nav || !nav.steer) return false;
@@ -1430,7 +1516,13 @@ export function navCommit(mob) {
     !landed && mob.pos.y > cur.viaY - VIA_LEAVE_DROP
     ? { via: cur.via, land: cur.land, level: cur.viaY, landY: cur.landY }
     : null;
-  const tx = nav.steer.x, tz = nav.steer.z;
+  // On a planned fall leg the commit targets the landing centre, not
+  // the pursuit point beyond it: the green fall column is borrowed
+  // centred, at any height (the liquid regime does the same under its
+  // own drive; this is the legacy-float/dry-drive twin).
+  const fallLand = plannedFallLanding(mob);
+  const tx = fallLand ? fallLand.x + 0.5 : nav.steer.x;
+  const tz = fallLand ? fallLand.z + 0.5 : nav.steer.z;
   if (crossing) {
     // The crossing point first, the tread beyond after: the mob steps off
     // the tread and onto it (down through gravity, up through the dock hop).
@@ -1442,8 +1534,14 @@ export function navCommit(mob) {
   // corner: a mob still falling (or hovering over the void corner)
   // would drift off the tread while it turns, and wedge in the gap. It
   // holds its place until it is supported on the takeoff level.
+  // A wet takeoff stands on buoyancy, not ground: a float-capable body
+  // at ride level over its column is on the takeoff tread (hasSupport
+  // reads rock only and would hold a diagonal wet fall forever, creeping
+  // it along the rim instead of crossing).
   const onTakeoff = Math.abs(mob.pos.y - stair.from.y) <= 0.5 &&
-    hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw);
+    (hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw)
+      || (stair.from.wet === true
+        && liquidSurface(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h) != null));
   if (!onTakeoff) {
     return publishNavCommit(mob, mob.pos.x, mob.pos.z, { heading: mob.yaw, hold: true });
   }
@@ -1459,10 +1557,15 @@ export function navCommit(mob) {
     { diag: true, land: stair.land, viaY: stair.from.y });
 }
 
-// One nav tick: project the mob onto the planned line, aim at the point
-// ahead on it, watch for stalls (replan, then give up), and publish the
-// commit. Returns true while the mob is still navigating.
-export function navTick(mob, dt, supported, floating, peers = null) {
+// Shadow projection: arrival + projection onto the planned line + the
+// pursuit point ahead, with no commit published and no stall/dynamic
+// servicing. The liquid-column regime preempts navTick while armed, but
+// its drive must still follow the green route above/inside the liquid —
+// so the farm tick runs this shadow instead: index/steer stay live (the
+// overlay consumes cells during a climb too) while the stall clocks and
+// replans stay parked until the regime releases. Returns false when the
+// plan ended (arrived, or no projection left).
+export function navShadow(mob) {
   const nav = mob.nav;
   if (!nav) return false;
   if (arrivedAtGoal(mob, nav)) {
@@ -1479,6 +1582,15 @@ export function navTick(mob, dt, supported, floating, peers = null) {
   nav.dev = proj.cellD;
   nav.plan = planDirection(nav, proj.arc);
   nav.steer = pointAhead(nav, proj.arc, NAV_PURSUIT);
+  return true;
+}
+
+// One nav tick: project the mob onto the planned line, aim at the point
+// ahead on it, watch for stalls (replan, then give up), and publish the
+// commit. Returns true while the mob is still navigating.
+export function navTick(mob, dt, supported, floating, peers = null) {
+  if (!navShadow(mob)) return false;
+  const nav = mob.nav;
   // Progress along the route: the remaining length must shrink. A mob
   // that slides along a wall moves plenty but advances on its path not
   // at all — that is the wedged case, and the clock measures the route
@@ -1504,6 +1616,17 @@ export function navTick(mob, dt, supported, floating, peers = null) {
   const stride = (mob.speed ?? 1) * dt;
   if (moved < stride * 0.2) nav.stillT += dt;
   else nav.stillT = 0;
+  // A planned fall in progress is progress by construction: the 3D
+  // projection sticks to the wet segment while the straddle holds the
+  // ride level (the tail is still in the water), so the remaining
+  // length freezes for exactly the crossing — judging that freeze as a
+  // stall replans mid-fall and moves the landing target. A moving or
+  // falling body on its fall leg resets the press clock (and re-bases
+  // the remaining length); a wedged body keeps the normal net.
+  if (plannedFallLanding(mob, supported) && (moved >= stride * 0.2 || (mob.vel?.y ?? 0) < -0.5)) {
+    nav.pressT = 0;
+    nav.lastRem = rem;
+  }
   // Pressed at the goal: the mob is as close as it can get (its body is
   // over the block, its nose has nowhere to go). Counted as reached
   // rather than as a stall — the plan is done, not stuck.
