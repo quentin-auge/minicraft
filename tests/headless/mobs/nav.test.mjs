@@ -503,4 +503,96 @@ for (const L of [1, 2, 3]) {
 }
 console.log("nav.test.mjs: PASS step-parity");
 
+// --- geometric cost: steps are not surcharged ---------------------------
+// The shipped cost law is purely geometric (1 / √2 plus the stair
+// detour): a level change costs its walk length only, so the planner
+// always takes the shortest route — over a 1-high muret or through a
+// 1-deep trench whenever that beats the flat way round, and through
+// the sealed cases alike. There is no step surcharge to trade against.
+{
+  const lvlChanges = (cells) => cells.reduce((n, c, i) => n + (i && c.y !== cells[i - 1].y ? 1 : 0), 0);
+  const geomLen = (cells) => {
+    let s = 0;
+    for (let i = 1; i < cells.length; i++) {
+      const dx = Math.abs(cells[i].x - cells[i - 1].x), dz = Math.abs(cells[i].z - cells[i - 1].z);
+      s += dx && dz ? Math.SQRT2 : 1;
+    }
+    return s;
+  };
+  function muretScene(E) {
+    resetWorld("over");
+    setDimension("over");
+    floor(-4, -14, 12, 14);
+    wall(3, -E, 3, E, 1, 1);
+    const mob = makeMob(0.5, FEET, 0.5);
+    mob.stepUp = 1;
+    return { mob, target: createTarget("block", { x: 6, y: 0, z: 0 }) };
+  }
+  function trenchScene(E) {
+    resetWorld("over");
+    setDimension("over");
+    floor(-4, -14, 12, 14, 0);
+    floor(-4, -14, 12, 14, 1);
+    for (let z = -E; z <= E; z++) setBlock(3, 1, z, 0);
+    const mob = makeMob(0.5, 2, 0.5);
+    mob.stepUp = 1;
+    return { mob, target: createTarget("block", { x: 6, y: 1, z: 0 }) };
+  }
+  for (const E of [3, 8, 12, 14]) {
+    const { mob, target } = muretScene(E);
+    const p = plan(mob, target);
+    assert.ok(p, `muret E=${E}: a path exists`);
+    assert.equal(lvlChanges(p.cells), 2, `muret E=${E}: over the top is the shortest way`);
+    assert.ok(p.cells.some((c) => c.x === 3 && c.y === 2), `muret E=${E}: over the muret top`);
+    assert.ok(Math.abs(p.cost - geomLen(p.cells)) < 1e-9,
+      `muret E=${E}: cost is purely geometric (${p.cost.toFixed(2)})`);
+  }
+  for (const E of [2, 8, 12, 14]) {
+    const { mob, target } = trenchScene(E);
+    const p = plan(mob, target);
+    assert.ok(p, `trench E=${E}: a path exists`);
+    assert.equal(lvlChanges(p.cells), 2, `trench E=${E}: through the trench is the shortest way`);
+    assert.equal(Math.min(...p.cells.map((c) => c.y)), 1, `trench E=${E}: through the trench`);
+    assert.ok(Math.abs(p.cost - geomLen(p.cells)) < 1e-9,
+      `trench E=${E}: cost is purely geometric (${p.cost.toFixed(2)})`);
+  }
+  {
+    // A tight node budget on a long sealed crossing still finds the
+    // route (the capped tier retries once with the deep-entry penalty
+    // stripped; with purely geometric costs the guided search finds
+    // the crossing directly).
+    resetWorld("over");
+    setDimension("over");
+    floor(-30, -40, 30, 40);
+    wall(0, -40, 0, 40, 1, 1);
+    const mob = makeMob(-5.5, FEET, 0.5);
+    mob.stepUp = 1;
+    const st = {};
+    const p = planPath(mob, createTarget("block", { x: 15, y: 0, z: 0 }),
+      { capabilities: CAPS, maxNodes: 300, stats: st });
+    assert.ok(p, "cap: the crossing is found past a tight budget");
+    assert.equal(lvlChanges(p.cells), 2, "cap: over the muret, up+down");
+    assert.ok(Math.abs(p.cost - geomLen(p.cells)) < 1e-9,
+      `cap: cost is purely geometric (${p.cost.toFixed(1)})`);
+    assert.equal(st.capped, false, "cap: no capped verdict survives a found crossing");
+  }
+  {
+    // Tier exception pinned: goal tiers are sequential (on top of the
+    // target first), so cost never compares across tiers — a climber
+    // still mounts a 1-high target block (tier 0) even though a flat
+    // lateral contact (tier 1) exists. The tier defines the arrival.
+    resetWorld("over");
+    setDimension("over");
+    floor(-6, -6, 10, 10);
+    setBlock(5, 1, 0, STONE);
+    const mob = makeMob(0.5, FEET, 0.5);
+    mob.stepUp = 1;
+    const p = plan(mob, createTarget("block", { x: 5, y: 1, z: 0 }));
+    assert.ok(p, "tier: a path exists");
+    assert.equal(p.tier, 0, "tier: on-top contact wins over the flat lateral tier");
+    assert.deepEqual(p.goal, { x: 5, y: 2, z: 0 }, "tier: the mob stands on the block");
+  }
+}
+console.log("nav.test.mjs: PASS geometric-cost");
+
 console.log("nav.test.mjs: ALL PASS");

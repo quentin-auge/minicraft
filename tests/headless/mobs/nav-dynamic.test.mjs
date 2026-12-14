@@ -169,7 +169,8 @@ function routeLen(mob) {
 {
   resetWorld("over");
   setDimension("over");
-  // A long pool (z −8..20): the planned route crosses water.
+  // A long pool (z −8..20): the dry detour around either end is
+  // geometrically far longer than crossing, so the route crosses.
   for (let x = 0; x <= 12; x++) for (let z = -12; z <= 24; z++) setBlock(x, 0, z, STONE);
   for (let x = 0; x <= 12; x++) for (let z = -12; z <= 24; z++) {
     if (x >= 4 && x <= 8 && z >= -8 && z <= 20) setBlock(x, 1, z, WATER);
@@ -256,6 +257,113 @@ function routeLen(mob) {
     `opt: background refinement adopted (${splicedLen.toFixed(1)} -> ${routeLen(mob).toFixed(1)} in ${optTicks} ticks)`);
   assert.equal(mob.nav.path[mob.nav.path.length - 1].x, 25, "opt: still bound for the goal");
   clearNav(mob);
+}
+
+// --- adoption is geometric: a longer flat shortcut is not taken ------
+// The latched route crosses two sealed 1-high murets east (up+down × 2).
+// A new 2-high wall west (far ends, sill on the straight line at z=0)
+// forces a local splice over the sill — geometrically the shortest
+// splice, keeping the muret tail verbatim. Mining flat gaps through
+// both murets then opens a route that bends out to z=4: flat, but
+// geometrically LONGER than the spliced route. With purely geometric
+// costs nothing beats the standing route, so the mined gaps never
+// replace it (adoption compares plan.cost against the remaining
+// geometric length on the same terms).
+{
+  resetWorld("over");
+  setDimension("over");
+  floor(-6, -24, 95, 24);
+  for (let z = -24; z <= 24; z++) { setBlock(20, 1, z, STONE); setBlock(40, 1, z, STONE); }
+  const mob = makeMob(0.5, 1, 0.5);
+  mob.stepUp = 1;
+  const target = createTarget("block", { x: 88, y: 0, z: 0 });
+  const lvlChanges = (cells) => cells.reduce((n, c, i) => n + (i && c.y !== cells[i - 1].y ? 1 : 0), 0);
+  assert.ok(assignNav(mob, target, { capabilities: CAPS, maxNodes: 60000 }), "optflat: a path exists");
+  assert.ok(lvlChanges(mob.nav.path) >= 4,
+    `optflat: the latched route pays the muret steps (${lvlChanges(mob.nav.path)})`);
+  for (let z = -20; z <= 20; z++) { setBlock(5, 1, z, STONE); setBlock(5, 2, z, STONE); }
+  setBlock(5, 2, 0, AIR); // the sill: one-high, on the straight line
+  let ticks = 0;
+  while (mob.nav && mob.nav.replans === 0 && ticks < 30) { tick(mob); ticks++; }
+  assert.ok(mob.nav && mob.nav.replans >= 1, "optflat: the splice/replan landed");
+  assert.ok(mob.nav.path.some((c) => c.x === 5 && c.y === 2 && c.z === 0),
+    "optflat: the spliced route crosses the sill straight");
+  assert.ok(lvlChanges(mob.nav.path) >= 6,
+    `optflat: the spliced route still pays sill + muret steps (${lvlChanges(mob.nav.path)})`);
+  const splicedLen = routeLen(mob);
+  const splicedSteps = lvlChanges(mob.nav.path);
+  // Mine flat gaps (feet level 1, no step) through both murets, out at z=4.
+  setBlock(20, 1, 4, AIR);
+  setBlock(40, 1, 4, AIR);
+  tick(mob, 600);
+  assert.ok(mob.nav, "optflat: the nav stands");
+  assert.equal(lvlChanges(mob.nav.path), splicedSteps,
+    "optflat: the geometrically longer flat detour never replaces the standing route");
+  assert.ok(mob.nav.path.some((c) => c.x === 5 && c.y === 2 && c.z === 0), "optflat: still over the sill");
+  assert.ok(mob.nav.path.some((c) => (c.x === 20 || c.x === 40) && c.y === 2),
+    "optflat: still over the murets (the gaps bend longer)");
+  assert.ok(Math.abs(routeLen(mob) - splicedLen) < 1e-9,
+    `optflat: route length unchanged (${splicedLen.toFixed(1)} -> ${routeLen(mob).toFixed(1)})`);
+  assert.equal(mob.nav.path[mob.nav.path.length - 1].x, 88, "optflat: still bound for the goal");
+  clearNav(mob);
+}
+
+// --- a mined flat hole replaces a stepping route only when shorter -----
+// Costs are purely geometric, so adoption is symmetric with the free
+// walk: the latched route steps over a sealed 1-high muret (up+down).
+// Mining a flat hole through it at z=4 opens a detour that is
+// geometrically LONGER (13.3 vs 10.8) — never taken. The adjacent hole
+// (z=1, inside the route footprint — a blocked false positive) is
+// geometrically about even with the step-over, still not shorter by
+// the adoption margin, so it is not taken either; a hole too far
+// (z=14) likewise leaves the stepping route untouched.
+{
+  const lvlChanges = (cells) => cells.reduce((n, c, i) => n + (i && c.y !== cells[i - 1].y ? 1 : 0), 0);
+  function holeScene() {
+    resetWorld("over");
+    setDimension("over");
+    floor(-6, -14, 14, 14);
+    for (let z = -14; z <= 14; z++) setBlock(5, 1, z, STONE);
+    const mob = makeMob(0.5, 1, 0.5);
+    mob.stepUp = 1;
+    assert.ok(assignNav(mob, createTarget("block", { x: 10, y: 0, z: 0 }), { capabilities: CAPS }),
+      "hole: a path exists");
+    assert.ok(mob.nav.path.some((c) => c.x === 5 && c.y === 2 && c.z === 0),
+      "hole: the latched route steps over the muret");
+    return mob;
+  }
+  {
+    const mob = holeScene();
+    const beforeLen = routeLen(mob);
+    setBlock(5, 1, 4, AIR);
+    tick(mob, 3);
+    assert.ok(mob.nav, "hole: the nav stands");
+    assert.equal(mob.nav.replans, 0, "hole: a geometrically longer detour triggers no replan");
+    assert.equal(lvlChanges(mob.nav.path), 2, "hole: the stepping route is kept");
+    assert.ok(mob.nav.path.some((c) => c.x === 5 && c.y === 2 && c.z === 0), "hole: still over the muret");
+    assert.ok(Math.abs(routeLen(mob) - beforeLen) < 1e-9,
+      `hole: route length unchanged (${beforeLen.toFixed(1)} -> ${routeLen(mob).toFixed(1)})`);
+    clearNav(mob);
+  }
+  {
+    const mob = holeScene();
+    setBlock(5, 1, 1, AIR); // adjacent: inside the stepping cell's footprint
+    tick(mob, 3);
+    assert.ok(mob.nav, "hole-adjacent: the nav stands");
+    assert.equal(lvlChanges(mob.nav.path), 2, "hole-adjacent: the stepping route is kept (hole not shorter by the margin)");
+    assert.ok(mob.nav.path.some((c) => c.x === 5 && c.y === 2 && c.z === 0), "hole-adjacent: still over the muret");
+    clearNav(mob);
+  }
+  {
+    const mob = holeScene();
+    setBlock(5, 1, 14, AIR); // detour past the 20 surcharge: not worth it
+    tick(mob, 3);
+    assert.ok(mob.nav, "hole-far: the nav stands");
+    assert.equal(mob.nav.replans, 0, "hole-far: no replan for a far detour");
+    assert.ok(mob.nav.path.some((c) => c.x === 5 && c.y === 2 && c.z === 0),
+      "hole-far: the stepping route is kept");
+    clearNav(mob);
+  }
 }
 
 console.log("nav-dynamic.test.mjs: ALL PASS");

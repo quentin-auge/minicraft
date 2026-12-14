@@ -42,7 +42,11 @@ import { navEntryRefY, NAV_LEVEL_EPS } from "./nav-debug.js";
 
 import { contactGoalTiers, targetCells, targetKind, registerTargetKind, createTarget } from "./targets.js";
 
-// Traversal strategy registry (stable keys).
+// Traversal strategy registry (stable keys). Cost law for every spec: an
+// edge's cost is its geometric step (1 cardinal, √2 diagonal, plus any
+// strategy surcharge such as STAIR_DETOUR_COST). The one non-geometric
+// term is the deep-entry penalty in the search core (nav.js), stripped
+// on its one capped-tier retry (see stepSearch).
 const TRAVERSAL_STRATEGIES = [];
 const stratByKey = new Map();
 
@@ -64,8 +68,9 @@ export function pickStrategy(capabilities) {
 }
 
 // Edge eligibility and costs live in moves.js (the free-move graph the
-// locomotion commits execute). Tier order (see contactGoalTiers) is the
-// arrival definition and always wins.
+// locomotion commits execute). The deep-entry penalty applies WITHIN a
+// goal tier only: tier order (see contactGoalTiers) is the arrival
+// definition and always wins.
 
 // Traversal edges come from moves.js neighborEdges (the free-move graph);
 // both shipped strategies share it and differ only in capability gate
@@ -322,8 +327,8 @@ function before(a, b) {
 
 function heuristic(a, b) {
   // Octile distance on XZ: the exact open-field metric for the shipped
-  // 1/√2 step costs, so it stays admissible (stair surcharges only
-  // add cost) while guiding the expansion down the
+  // 1/√2 step costs, so it stays admissible (stair surcharges and the
+  // deep-entry penalty only add cost) while guiding the expansion down the
   // optimal corridor — the old Euclidean read flooded equal-f cells
   // across open ground and spent the node budget on ties. Y ignored,
   // as before (levels ride the edge costs, never the estimate).
@@ -737,11 +742,9 @@ function capGoals(goalCells, start) {
 // footprint of a remaining path cell — support, body, headroom, or a
 // diagonal's orthogonal corner) and "better" (a write could beat the
 // remaining route: the admissible bound mob→cell→goal beats the
-// remaining route PRICED with its step surcharges still ahead by more
-// than NAV_SAME_ROUTE — so opening a wall replans at once, and so does
-// mining a flat hole beside a route that steps: geometrically longer
-// can still be penalized cheaper, the symmetric of "step only when not
-// too costly"; random edits near the route stay free). Soak heads ride the same motion: a
+// remaining route length by more than NAV_SAME_ROUTE — so opening a
+// wall replans at once; random edits near the route stay free). Soak
+// heads ride the same motion: a
 // proven give-up drops the nav and soak.js requeues the block to pending
 // (its own retry), so this layer never touches soak state. A route
 // spliced by the local reconnect is valid but not necessarily optimal:
@@ -856,8 +859,8 @@ export function flushDynamicNavs() {
           }
         }
       }
-      // Better: only a write that could beat the remaining (penalized)
-      // route wakes a replan (the bound is admissible: octile ≤ any walk).
+      // Better: only a write that could beat the remaining route
+      // wakes a replan (the bound is admissible: octile ≤ any walk).
       if (!better && goal && rem > NAV_SAME_ROUTE) {
         const yLo = Math.min(start.y ?? 0, goal.y ?? 0) - 3;
         const yHi = Math.max(start.y ?? 0, goal.y ?? 0) + 3;
@@ -991,9 +994,8 @@ function finishDynAdoption(mob, nav, plan, queueOptimize = false) {
   if (want && want !== "better") nav._dynWant = want;
   if (queueOptimize && !nav._dynWant && nav._dynGoal) {
     const lb = heuristic({ x: Math.floor(mob.pos.x), z: Math.floor(mob.pos.z) }, nav._dynGoal);
-    // Remaining length vs the geometric bound: a splice whose
-    // geometric excess over the bound beats the margin is worth a
-    // background optimization pass.
+    // Remaining length vs the geometric bound: a splice whose excess
+    // over the bound beats the margin is worth optimizing in background.
     if (remainingLength(nav) - lb > NAV_SAME_ROUTE) nav._dynWant = "optimize";
   }
 }

@@ -684,8 +684,12 @@ export function datumFlatAt(mob, x, z, lvl = null) {
   // Wet poses are exempt as a whole (the legacy lock's rule): a flush
   // pool reads one float cell below the dry datum mid-to-mid, and the
   // base gate's float validation owns every wet step — the datum gate
-  // only ever polices dry level changes.
-  if (liquidSurface(x, mob.pos.y - 1, z, mob.hw, mob.h) != null) return true;
+  // only ever polices dry level changes. The wet read is the datum wet
+  // window itself (supportCellAt: a surface at most one below the datum
+  // rides datum −1 mid-to-mid): a pool one below the bank exempts the
+  // same as a flush one, a surface two below stays a dry level change.
+  const wetSurf = waterSurfaceTopAt(x, z, mob.hw, datum + 1);
+  if (wetSurf != null && wetSurf >= datum - 1 - SWIM_LEVEL_EPS) return true;
   const x0 = Math.floor(x - mob.hw), x1 = Math.floor(x + mob.hw);
   const z0 = Math.floor(z - mob.hw), z1 = Math.floor(z + mob.hw);
   for (let bx = x0; bx <= x1; bx++) {
@@ -1113,20 +1117,22 @@ export function diagonalSweepFree(mob, ax, az, levelA, bx, bz, levelB) {
 
 // Whole-step water entry for a float-capable mover still on dry land: each
 // of the core and nose columns validates either dry (ground within drop,
-// headroom clear) or floating (surface at the feet level or at most a block
-// above — never below — with headroom fit at the float level). Deep water
-// needs no floor: buoyancy is the support, and a dry pit beside water keeps
-// reading as a pit since each column keeps its own rule. The hull itself
-// stays checked at the current dry level by the caller, so walking onto
-// the edge never clips: the descent below the bank top happens through the
-// vertical plane once the body overlaps water.
+// headroom clear) or floating (surface at most a block above the feet and
+// at most one below — the datum wet window of supportCellAt, whose float
+// cell sits a full cell below the dry tread mid-to-mid — with headroom fit
+// at the float level). Deep water needs no floor: buoyancy is the support,
+// and a dry pit beside water keeps reading as a pit since each column
+// keeps its own rule. The hull itself stays checked at the current dry
+// level by the caller, so walking onto the edge never clips: the descent
+// below the bank top happens through the vertical plane once the body
+// overlaps water.
 export function floatEntryOkAt(mob, x, z, refY, yaw, noseAlong = null) {
   const nose = noseAlong ?? mob.nose.along;
   for (let i = 0; i < 2; i++) {
     const along = i === 0 ? 0 : nose;
     const cx = x + Math.sin(yaw) * along, cz = z + Math.cos(yaw) * along;
     const surface = waterSurfaceTopAt(cx, cz, 0.05, refY + mob.h + 1);
-    if (surface != null && surface >= refY - SWIM_LEVEL_EPS && surface <= refY + 1 + SWIM_LEVEL_EPS) {
+    if (surface != null && surface >= refY - 1 - SWIM_LEVEL_EPS && surface <= refY + 1 + SWIM_LEVEL_EPS) {
       if (!centerHeadroom(cx, floatTargetY(surface, mob.h), cz, mob.h)) return false;
       continue;
     }

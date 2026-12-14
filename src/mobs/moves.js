@@ -35,6 +35,9 @@ export const DIRS8 = [
 // so it costs more than the straight diagonal and the planner prefers
 // the cardinal way whenever one exists.
 export const STAIR_DETOUR_COST = 0.6;
+// Edge costs are purely geometric (see neighborEdges): the one
+// non-geometric cost in the system is the deep-entry penalty in nav.js,
+// a planner preference — never an eligibility rule.
 
 // The datum stance cell a stance decides from (step.js commit datum):
 // dry = its support top, wet = the float cell under the surface.

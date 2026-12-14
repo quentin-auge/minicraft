@@ -86,6 +86,19 @@ function buildLavaPool() {
     setBlock(x, 1, z, LAVA); setBlock(x, 2, z, LAVA);
   }
 }
+// Long pool: dry bank top at 2, water surface top at 2, water spanning
+// x4..8 and z−16..16 — the dry detour around either end is geometrically
+// far longer than crossing, so a float route crosses.
+function buildLongPool() {
+  resetWorld("over");
+  setDimension("over");
+  clearEntryClaims();
+  for (let x = -6; x <= 16; x++) for (let z = -22; z <= 22; z++) setBlock(x, 0, z, STONE);
+  for (let x = -6; x <= 16; x++) for (let z = -22; z <= 22; z++) {
+    if (x >= 4 && x <= 8 && Math.abs(z) <= 16) setBlock(x, 1, z, WATER);
+    else setBlock(x, 1, z, STONE);
+  }
+}
 function buildHighPool() {
   buildPool();
   for (let x = 3; x <= 9; x++) { setBlock(x, 2, 3, STONE); setBlock(x, 2, 9, STONE); }
@@ -292,18 +305,58 @@ console.log("PASS float-strategy-pick");
 console.log("PASS float-dry-parity");
 
 {
-  // Through water: a dry float-capable mob plans across the pool.
-  buildPool();
-  const mob = makeMob("pig", 2.5, 2, 6.5, Math.PI / 2);
-  const target = createTarget("block", { x: 10, y: 1, z: 6 });
-  const p = planPath(mob, target, { capabilities: { walk: true, float: true } });
-  assert.ok(p, "nav: a route across the pool exists");
-  const wet = (c) => c.x >= 4 && c.x <= 8 && c.z >= 4 && c.z <= 8;
-  assert.ok(p.cells.some(wet), "nav: the float route crosses water");
-  const dryOnly = planPath(mob, target, { capabilities: { walk: true } });
-  assert.ok(dryOnly, "nav: ground-walk routes around the pool");
-  assert.ok(!dryOnly.cells.some(wet), "nav: ground-walk stays dry");
-  assert.ok(p.cost < dryOnly.cost, "nav: the water route is shorter");
+  // Costs are purely geometric: entering and leaving liquid cost their
+  // walk length only (no step surcharge), so the float plan crosses
+  // whenever crossing is the shortest way — the small pool included —
+  // while ground-walk always detours dry.
+  const stepEdges = (cells) => cells.reduce((n, c, i) =>
+    n + (i && (c.y !== cells[i - 1].y || !!c.wet !== !!cells[i - 1].wet) ? 1 : 0), 0);
+  const geomLen = (cells) => {
+    let s = 0;
+    for (let i = 1; i < cells.length; i++) {
+      const dx = Math.abs(cells[i].x - cells[i - 1].x), dz = Math.abs(cells[i].z - cells[i - 1].z);
+      s += dx && dz ? Math.SQRT2 : 1;
+    }
+    return s;
+  };
+  {
+    buildPool();
+    const mob = makeMob("pig", 2.5, 2, 6.5, Math.PI / 2);
+    const target = createTarget("block", { x: 10, y: 1, z: 6 });
+    const p = planPath(mob, target, { capabilities: { walk: true, float: true } });
+    assert.ok(p, "nav-step small pool: a route exists");
+    assert.ok(p.cells.some((c) => c.wet), "nav-step small pool: crossing is geometrically shortest, the float route crosses");
+    assert.equal(stepEdges(p.cells), 2, "nav-step small pool: entry + exit transitions");
+    assert.ok(Math.abs(p.cost - geomLen(p.cells)) < 1e-9,
+      `nav-step small pool: cost is purely geometric (${p.cost.toFixed(2)})`);
+  }
+  {
+    buildLongPool();
+    const mob = makeMob("pig", 2.5, 2, 0.5, Math.PI / 2);
+    const target = createTarget("block", { x: 10, y: 1, z: 0 });
+    const p = planPath(mob, target, { capabilities: { walk: true, float: true } });
+    assert.ok(p, "nav-step long pool: a route across the pool exists");
+    assert.ok(p.cells.some((c) => c.wet), "nav-step long pool: the float route crosses water");
+    assert.equal(stepEdges(p.cells), 2, "nav-step long pool: entry + exit steps");
+    assert.ok(Math.abs(p.cost - geomLen(p.cells)) < 1e-9,
+      `nav-step long pool: cost is purely geometric (${p.cost.toFixed(2)})`);
+    const dryOnly = planPath(mob, target, { capabilities: { walk: true } });
+    assert.ok(dryOnly, "nav-step long pool: ground-walk routes around the pool");
+    assert.ok(!dryOnly.cells.some((c) => c.wet), "nav-step long pool: ground-walk stays dry");
+    assert.ok(p.cost < dryOnly.cost, "nav-step long pool: crossing still beats the long dry detour");
+  }
+  {
+    // Starting in the water: the single shore exit pays one step.
+    buildPool();
+    const feet = floatTargetY(SURFACE, PIG_H);
+    const mob = makeMob("pig", 6.5, feet, 6.5, Math.PI / 2);
+    const p = planPath(mob, createTarget("block", { x: 10, y: 1, z: 6 }),
+      { capabilities: { walk: true, float: true } });
+    assert.ok(p, "nav-step start wet: a route out exists");
+    assert.equal(stepEdges(p.cells), 1, "nav-step start wet: exactly the exit step");
+    assert.ok(Math.abs(p.cost - geomLen(p.cells)) < 1e-9,
+      `nav-step start wet: cost is purely geometric (${p.cost.toFixed(2)})`);
+  }
 }
 console.log("PASS float-nav-through-water");
 
@@ -315,8 +368,12 @@ console.log("PASS float-nav-through-water");
   const target = createTarget("block", { x: 10, y: 1, z: 6 });
   const started = planPath(mob, target, { capabilities: { walk: true, float: true } });
   assert.ok(started, "nav: a floating mob plans from the water");
-  const mob2 = makeMob("pig", 2.5, 2, 6.5, Math.PI / 2, { rand: mulberry32(7) });
-  assert.ok(assignNav(mob2, target, { capabilities: { walk: true, float: true } }),
+  // Executor leg on the long pool: crossing is geometrically far
+  // shorter than the dry detour, so the dry mob takes the water route.
+  buildLongPool();
+  const mob2 = makeMob("pig", 2.5, 2, 0.5, Math.PI / 2, { rand: mulberry32(7) });
+  assert.ok(assignNav(mob2, createTarget("block", { x: 10, y: 1, z: 0 }),
+    { capabilities: { walk: true, float: true } }),
     "nav-exec: a dry mob takes the water route");
   let sawHop = false, done = false;
   for (let t = 0; t < 2500; t++) {
