@@ -15,6 +15,7 @@
 // flat box (one axis without extent) is an area on that axis, anything
 // thicker is a volume.
 import { createTarget } from "./targets.js";
+import { isLiquid } from "../core/blocks.js";
 
 export const PHASE = {
   IDLE: "idle",
@@ -40,6 +41,12 @@ export function createDebugState() {
     phase: PHASE.IDLE,
     start: null,
     hit: null,
+    // Effective liquid anchor ("bed"|"surface") frozen at selection
+    // start from the hotbar selection; rides onto the built target.
+    anchor: null,
+    // Render aim frozen beside it: true when the first hit was liquid
+    // aimed on its top face (see selectionPose).
+    aimHalf: false,
     target: null,
     mob: null,
     path: null,
@@ -49,10 +56,14 @@ export function createDebugState() {
   };
 }
 
-// Start a selection on the aimed block: it is the first corner.
-export function startSelection(state, hit) {
+// Start a selection on the aimed block: it is the first corner. The
+// anchor is frozen here so a mid-gesture hotbar/eye change cannot
+// retroactively change what the selection means.
+export function startSelection(state, hit, anchor = null) {
   if (!hit) return false;
   state.phase = PHASE.SELECTING;
+  state.anchor = anchor;
+  state.aimHalf = isLiquid(hit.id) && (hit.face?.[1] ?? 0) > 0;
   state.start = { x: hit.x, y: hit.y, z: hit.z };
   state.hit = { x: hit.x, y: hit.y, z: hit.z };
   state.target = null;
@@ -73,6 +84,32 @@ export function selectionBounds(state) {
   if (!state.start || !state.hit) return null;
   const { lo, hi } = bounds(state);
   return { lo, hi };
+}
+
+// The selection render pose, pure: volumetric everywhere, except a
+// liquid aimed on its top face (aimHalf, frozen at the press) flat in
+// Y, which draws half-immersed on the surface plane. Draw callers add
+// their lift.
+export function selectionPose(state) {
+  const b = selectionBounds(state);
+  if (!b) return null;
+  const { lo, hi } = b;
+  const extent = { x: hi.x - lo.x + 1, y: hi.y - lo.y + 1, z: hi.z - lo.z + 1 };
+  const center = {
+    x: (lo.x + hi.x + 1) / 2, y: (lo.y + hi.y + 1) / 2, z: (lo.z + hi.z + 1) / 2,
+  };
+  if (state.aimHalf && extent.y === 1) {
+    return {
+      mode: "half",
+      sx: extent.x, sy: 0.5, sz: extent.z,
+      px: center.x, py: hi.y + 1, pz: center.z,
+    };
+  }
+  return {
+    mode: "volume",
+    sx: extent.x, sy: extent.y, sz: extent.z,
+    px: center.x, py: center.y, pz: center.z,
+  };
 }
 
 // The bounds of the box between the two corners.
@@ -135,9 +172,10 @@ export function closeSelection(state) {
   const cells = selectionCells(state);
   if (!cells.length) return null;
   const kind = selectionKind(state);
+  const anchor = state.anchor ? { anchor: state.anchor } : {};
   if (kind === "block") {
     const c = cells[0];
-    state.target = createTarget("block", { x: c.x, y: c.y, z: c.z });
+    state.target = createTarget("block", { x: c.x, y: c.y, z: c.z, ...anchor });
   } else if (kind === "area") {
     const { lo, hi } = bounds(state);
     // The flat axis: the one the box has no extent on.
@@ -146,9 +184,10 @@ export function closeSelection(state) {
       axis,
       x0: lo.x, y0: lo.y, z0: lo.z,
       x1: hi.x, y1: hi.y, z1: hi.z,
+      ...anchor,
     });
   } else {
-    state.target = createTarget("volume", { cells });
+    state.target = createTarget("volume", { cells, ...anchor });
   }
   state.phase = PHASE.ARMED;
   return state.target;
@@ -159,6 +198,8 @@ export function cancelDebugState(state) {
   state.phase = PHASE.IDLE;
   state.start = null;
   state.hit = null;
+  state.anchor = null;
+  state.aimHalf = false;
   state.target = null;
   state.mob = null;
   state.path = null;

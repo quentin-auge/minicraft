@@ -1493,7 +1493,7 @@ document.addEventListener("keydown", (e) => {
   // selection on the aimed block's face plane, C released arms it, and C
   // again on a mob sends it there. C while a mob walks cancels the target.
   if (isTargetDebugCode(e.code) && !e.repeat && started && !anyModalOpen() && isLocked() && !building && isCheat()) {
-    targetDebugKeyDown(camera);
+    targetDebugKeyDown(camera, selectedId());
     e.preventDefault();
     return;
   }
@@ -1570,7 +1570,9 @@ document.addEventListener("keyup", (e) => {
       const dt = performance.now() - bPressT;
       if (dt < 250) {
         camera.getWorldDirection(_spawnDir);
-        const hit = pickBlock(camera.position, _spawnDir, true);
+        // The shared aim (updateTarget): B spawns on the exact cell the
+        // placing/chain/C/release aims intersect — never a B-local pick.
+        const hit = updateTarget(camera, selectedId());
         let mob = null;
         if (hit) {
           const key = nextSpawnKey(spawnSelection(), spawnCatalog());

@@ -4,7 +4,7 @@
 // dt passed into tickChain, so pause freezes the chain mid-hold.
 // Three-free: directions are plain {x,y,z} vectors (duck-typed for the real
 // camera), so the headless harness drives the real sweep with node direct.
-import { AIR, isLiquid } from "../core/blocks.js";
+import { AIR, isLiquid, effectiveLiquidAnchor } from "../core/blocks.js";
 import { lineStep } from "../core/gridwalk.js";
 import { planetBodyAtPlaced, bodyReady, activeBodySeed, rayBodyHit, CELESTIAL_FADE_Y, MOON_R } from "../world/planets.js";
 import { isBodyLakeCol, bodyCellSolid, projectSurfaceTarget, MOON_THICK, MOON_SURFACE_Y } from "../world/moon.js";
@@ -757,9 +757,14 @@ function normalJumped(s, ctx, from, to, cap) {
 
 export function paintSweep(s, id, ctx) {
   const touched = [];
-  const skipLiquid = !isLiquid(id);
   ctx.camera.getWorldDirection(_dir);
   _eye.copy(ctx.camera.position);
+  // The shared liquid-aim rule (core/blocks.js): same anchor/eye reading
+  // as the discrete tap, never a chain-local fork.
+  const anchor = effectiveLiquidAnchor(id, ctx.getBlock
+    ? isLiquid(ctx.getBlock(Math.floor(_eye.x), Math.floor(_eye.y), Math.floor(_eye.z)))
+    : false);
+  const skipLiquid = anchor !== "surface";
   // One path for every tick: the sample loop walks from the frontier to the
   // live aim whether the mouse crawled one cell or flicked across the sky
   // (n = 1 is the degenerate single-sample arc). Samples sit ~2 surface

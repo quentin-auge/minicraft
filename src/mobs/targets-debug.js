@@ -20,7 +20,8 @@
 // Debug only: the whole module is inert without the C key, and the C key
 // itself is gated on ?cheat=1 in main.js.
 import * as THREE from "three";
-import { pickBlock } from "../player/edit.js";
+import { pickBlock, eyeInLiquid } from "../player/edit.js";
+import { effectiveLiquidAnchor, resolveLiquidAim } from "../core/blocks.js";
 import { pickMob } from "./pick.js";
 import { setGreenPaint } from "./paint.js";
 import { allMobs } from "./registry.js";
@@ -29,7 +30,7 @@ import { dim } from "../core/store.js";
 import { toast } from "../world/portals.js";
 import {
   PHASE, createDebugState, startSelection, updateSelection, closeSelection,
-  selectionBounds, cancelDebugState, cellChecksum, TINT,
+  selectionBounds, selectionPose, cancelDebugState, cellChecksum, TINT,
 } from "./targets-debug-state.js";
 import {
   NAV_OVERLAY_MIN, NAV_OVERLAY_MAX, nextNavCap,
@@ -69,10 +70,12 @@ function aim(camera) {
   return { eye: camera.position, dir };
 }
 
-// The aimed block (liquids never block the debug aim).
-function blockHit(camera) {
+// The aimed block through the shared liquid-aim rule: a surface anchor
+// stops at the first liquid cell the aim intersects; a bed anchor
+// traverses to the support — exactly the placing aim, never a fork.
+function blockHit(camera, anchor) {
   const { eye, dir } = aim(camera);
-  return pickBlock(eye, dir, true);
+  return resolveLiquidAim(pickBlock(eye, dir, anchor !== "surface"), anchor);
 }
 
 // The aimed mob (walls occlude it: the block distance bounds the pick).
@@ -164,19 +167,19 @@ function overlayContent() {
   return { box, path };
 }
 
-// The selection: one box in the selection's own extent, a hair bigger
-// than its cells — so no face is exactly coplanar with the terrain, and
-// none of them fights it. The edges ride the same box a second hair
-// outside it.
-function drawBox(box) {
-  const { lo, hi } = box;
-  const w = { x: hi.x - lo.x + 1, y: hi.y - lo.y + 1, z: hi.z - lo.z + 1 };
-  const c = { x: (lo.x + hi.x + 1) / 2, y: (lo.y + hi.y + 1) / 2, z: (lo.z + hi.z + 1) / 2 };
-  selBox.scale.set(w.x + SHEET_LIFT * 2, w.y + SHEET_LIFT * 2, w.z + SHEET_LIFT * 2);
-  selBox.position.set(c.x, c.y, c.z);
+// The selection: one box posed by the pure render rule
+// (selectionPose in targets-debug-state.js: volumetric, or
+// half-immersed on a liquid top face), a hair bigger than its cells — so no
+// face is exactly coplanar with the terrain, and none of them fights
+// it. The edges ride the same box a second hair outside it.
+function drawBox() {
+  const p = selectionPose(state);
+  if (!p) return;
+  selBox.scale.set(p.sx + SHEET_LIFT * 2, p.sy + SHEET_LIFT * 2, p.sz + SHEET_LIFT * 2);
+  selBox.position.set(p.px, p.py, p.pz);
   selBox.visible = true;
-  edges.scale.set(w.x + EDGE_PAD * 2, w.y + EDGE_PAD * 2, w.z + EDGE_PAD * 2);
-  edges.position.set(c.x, c.y, c.z);
+  edges.scale.set(p.sx + EDGE_PAD * 2, p.sy + EDGE_PAD * 2, p.sz + EDGE_PAD * 2);
+  edges.position.set(p.px, p.py, p.pz);
   edges.visible = true;
 }
 
@@ -192,6 +195,7 @@ function refreshOverlay() {
   // (same cells, same checksum — only the level moves).
   const sig = `${state.phase}|${path.length}|${state.pathFlat ? "flat" : "cube"}`
     + `|${box ? `${box.lo.x},${box.lo.y},${box.lo.z},${box.hi.x},${box.hi.y},${box.hi.z}` : "none"}`
+    + `|${state.aimHalf}`
     + `|${cellChecksum(path)}|${state.mob ? Math.floor(state.mob.pos.y) : ""}`;
   if (sig === signature) return;
   signature = sig;
@@ -212,8 +216,8 @@ function refreshOverlay() {
   overlay.count = n;
   overlay.instanceMatrix.needsUpdate = true;
   overlay.visible = n > 0;
-  // The selection: one box, whatever its shape.
-  if (box) drawBox(box);
+  // The selection: one posed box, whatever its shape.
+  if (box) drawBox();
   else {
     selBox.visible = false;
     edges.visible = false;
@@ -230,8 +234,9 @@ function cancelAll() {
 }
 
 // C press: cancel while a mob walks, pick a mob while a target is armed,
-// otherwise start a selection on the aimed block.
-export function targetDebugKeyDown(camera) {
+// otherwise start a selection on the aimed block. The hotbar selection
+// fixes the liquid anchor for the whole gesture (see startSelection).
+export function targetDebugKeyDown(camera, selectedId) {
   if (state.phase === PHASE.ACTIVE) {
     cancelAll();
     return;
@@ -255,9 +260,10 @@ export function targetDebugKeyDown(camera) {
       return;
     }
   }
-  const hit = blockHit(camera);
+  const anchor = effectiveLiquidAnchor(selectedId, eyeInLiquid(camera.position));
+  const hit = blockHit(camera, anchor);
   if (!hit) return;
-  startSelection(state, hit);
+  startSelection(state, hit, anchor);
   refreshOverlay();
 }
 
@@ -275,7 +281,7 @@ export function targetDebugKeyUp() {
 // active target ends when its plan does.
 export function tickTargetDebug(camera) {
   if (state.phase === PHASE.SELECTING) {
-    const hit = blockHit(camera);
+    const hit = blockHit(camera, state.anchor);
     if (hit) {
       updateSelection(state, hit);
       refreshOverlay();

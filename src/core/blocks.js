@@ -50,7 +50,7 @@ export const BLOCK_INFO = {
   [SAND]: { name: "Sand", solid: true, opaque: true, placeable: true },
   [LOG]: { name: "Log", solid: true, opaque: true, placeable: true },
   [LEAVES]: { name: "Leaves", solid: true, opaque: true, placeable: true },
-  [WATER]: { name: "Water", solid: false, opaque: false, placeable: true },
+  [WATER]: { name: "Water", solid: false, opaque: false, placeable: true, anchor: "surface" },
   [PLANKS]: { name: "Planks", solid: true, opaque: true, placeable: true },
   [GLASS]: { name: "Glass", solid: true, opaque: false, placeable: true },
   [TNT]: { name: "TNT", solid: true, opaque: true, placeable: true },
@@ -64,17 +64,17 @@ export const BLOCK_INFO = {
   [ENDSTONE]: { name: "End Stone", solid: true, opaque: true, placeable: false },
   [CLOUD]: { name: "Cloud", solid: true, opaque: true, placeable: false },
   [OBSIDIAN]: { name: "Obsidian", solid: true, opaque: true, placeable: true },
-  [LAVA]: { name: "Lava", solid: false, opaque: false, placeable: true },
+  [LAVA]: { name: "Lava", solid: false, opaque: false, placeable: true, anchor: "surface" },
   [NETHERRACK]: { name: "Netherrack", solid: true, opaque: true, placeable: true },
   [SOULSAND]: { name: "Soul Sand", solid: true, opaque: true, placeable: false },
   [MOON]: { name: "Moon", solid: true, opaque: true, placeable: false },
-  [MOON_WATER]: { name: "Moon Water", solid: false, opaque: false, placeable: true },
+  [MOON_WATER]: { name: "Moon Water", solid: false, opaque: false, placeable: true, anchor: "surface" },
   [GLOWSTONE]: { name: "Glowstone", solid: true, opaque: true, placeable: true },
   ...Object.fromEntries(PLANET_ROCKS.flatMap((id, i) => {
     const c = ["Green", "Red", "Blue", "Yellow", "Orange", "Purple", "Turquoise"][i];
     return [
       [id, { name: c + " Planet", solid: true, opaque: true, placeable: false }],
-      [PLANET_WATERS[i], { name: c + " Planet Water", solid: false, opaque: false, placeable: true }],
+      [PLANET_WATERS[i], { name: c + " Planet Water", solid: false, opaque: false, placeable: true, anchor: "surface" }],
     ];
   })),
   [HULL]: { name: "Hull", solid: true, opaque: true, placeable: false },
@@ -172,6 +172,42 @@ export function debrisIsUnlit(id) {
 
 export function isLiquid(id) {
   return id === WATER || id === LAVA || id === MOON_WATER || PLANET_WATERS.includes(id);
+}
+
+// Liquid-anchor mode of a placeable item (the one aim rule):
+// "surface" stops an outside aim on the first liquid cell it intersects;
+// "bed" (the default for every other item) traverses liquids to the
+// support below. A future floating item extends by its anchor entry
+// alone, never by an id check at a consumer.
+export function liquidAnchorOf(id) {
+  return BLOCK_INFO[id]?.anchor === "surface" ? "surface" : "bed";
+}
+
+// The one liquid-aim rule behind discrete placing, hold-chain painting,
+// the C target debug, the B mob spawn and the ENTER mob release: a
+// surface-anchored selection aimed from
+// outside liquid stops at liquids; every other aim (bed-anchored item,
+// or any item with the eye submerged) traverses them to the support.
+// Pure so every consumer shares it.
+export function effectiveLiquidAnchor(selectedId, eyeLiquid = false) {
+  return liquidAnchorOf(selectedId) === "surface" && !eyeLiquid ? "surface" : "bed";
+}
+
+export function aimSkipsLiquid(selectedId, eyeLiquid = false) {
+  return effectiveLiquidAnchor(selectedId, eyeLiquid) !== "surface";
+}
+
+// Stamp a raw DDA hit with its effective anchor: the hit keeps the exact
+// cell (and face) the aim intersected — the aim/highlight/C cell every
+// consumer reads — and `dest` is the face-adjacent cell a placement
+// writes. One shape for taps, chain, C, mob spawn (B) and mob release.
+export function resolveLiquidAim(hit, anchor) {
+  if (!hit) return null;
+  const f = hit.face ?? [0, 0, 0];
+  return {
+    ...hit, anchor: anchor ?? "bed",
+    dest: { x: hit.x + f[0], y: hit.y + f[1], z: hit.z + f[2] },
+  };
 }
 
 export function isTntLike(id) {

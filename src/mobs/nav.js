@@ -370,9 +370,23 @@ export function beginSearch(mob, target, opts = {}) {
   const avoid = targetKind(target?.key)?.avoid?.(target) ?? [];
   const held = [...(opts.obstacles ?? []), ...avoid];
   const merged = held.length ? { ...opts, obstacles: held } : opts;
+  // Liquid-anchor gate: a bed-anchored target (the C debug stamps the
+  // anchor a selection resolved through) may only be arrived at
+  // submerged by a swim-capable mob — a float-only mob rides the
+  // surface and can never honestly reach the bottom, so its submerged
+  // goals drop from every tier (all dropped ⇒ proven, "No path").
+  // Surface-anchored and legacy unanchored targets keep the plain
+  // tiers: wet arrival at the column surface is the float contract.
+  const swimOk = target?.anchor !== "bed" || !!resolveCapabilities(mob, merged).swim;
+  // A stance is submerged when liquid sits in it or right above it: the
+  // on-top tier lands in the liquid itself, the beside tier at the bed
+  // block's own level with the column overhead — both unreachable for a
+  // floater, whatever the wet XZ match would otherwise accept.
+  const submerged = (g) => isLiquid(getBlock(g.x, g.y, g.z)) || isLiquid(getBlock(g.x, g.y + 1, g.z));
   const tiers = [];
   for (const goalCells of contactGoalTiers(target, mob)) {
-    if (goalCells.length) tiers.push(goalCells);
+    const kept = swimOk ? goalCells : goalCells.filter((g) => !submerged(g));
+    if (kept.length) tiers.push(kept);
   }
   return {
     mob, target, opts: merged, tiers, tier: 0, tierState: null,

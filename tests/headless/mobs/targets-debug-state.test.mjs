@@ -1,9 +1,10 @@
 // Target debug state: the C-key flow, the corner-to-corner selection, and
 // the target it builds. Three-free, node direct.
 import assert from "node:assert/strict";
+import { STONE, WATER, FLOWER } from "../../../src/core/blocks.js";
 import {
   PHASE, TINT, createDebugState, startSelection,
-  updateSelection, selectionKind, selectionCells, cellChecksum,
+  updateSelection, selectionKind, selectionCells, selectionPose, cellChecksum,
   closeSelection, cancelDebugState,
 } from "../../../src/mobs/targets-debug-state.js";
 import { targetCells } from "../../../src/mobs/targets.js";
@@ -144,6 +145,74 @@ import { targetCells } from "../../../src/mobs/targets.js";
   assert.deepEqual(a[0], b[0], "the same first cell");
   assert.notEqual(cellChecksum(a), cellChecksum(b), "the reshape is seen");
   assert.equal(cellChecksum(a), cellChecksum([...a]), "the same cells hash the same");
+}
+
+// --- the liquid anchor freezes at the press and rides the target --------
+{
+  const s = createDebugState();
+  startSelection(s, { x: 6, y: 5, z: 3 }, "surface");
+  assert.equal(s.anchor, "surface");
+  updateSelection(s, { x: 8, y: 5, z: 3 });
+  const area = closeSelection(s);
+  assert.equal(area.anchor, "surface", "the frozen anchor rides the area target");
+  cancelDebugState(s);
+  assert.equal(s.anchor, null, "cancel clears the anchor");
+  startSelection(s, { x: 6, y: 1, z: 3 }, "bed");
+  assert.equal(closeSelection(s).anchor, "bed", "a bed selection stamps bed");
+  const legacy = createDebugState();
+  startSelection(legacy, { x: 0, y: 0, z: 0 });
+  assert.equal(closeSelection(legacy).anchor, undefined,
+    "no anchor resolved: the target stays legacy (unanchored)");
+  const vol = createDebugState();
+  startSelection(vol, { x: 0, y: 0, z: 0 }, "surface");
+  updateSelection(vol, { x: 1, y: 2, z: 1 });
+  assert.equal(closeSelection(vol).anchor, "surface", "volume targets carry the anchor too");
+}
+
+// --- the render pose: volumetric, except liquid top face half ---------
+{
+  const pose = (hit, second = null) => {
+    const s = createDebugState();
+    startSelection(s, hit, "surface");
+    if (second) updateSelection(s, second);
+    return selectionPose(s);
+  };
+  // Solid, any face: full volumetric box on the cell.
+  let p = pose({ x: 5, y: 1, z: 2, id: STONE, face: [0, 1, 0] });
+  assert.equal(p.mode, "volume");
+  assert.deepEqual([p.sx, p.sy, p.sz, p.px, p.py, p.pz], [1, 1, 1, 5.5, 1.5, 2.5]);
+  assert.equal(pose({ x: 5, y: 1, z: 2, id: STONE, face: [-1, 0, 0] }).mode, "volume");
+  assert.equal(pose({ x: 5, y: 1, z: 2, id: STONE, face: [0, -1, 0] }).mode, "volume");
+  assert.equal(pose({ x: 5, y: 1, z: 2, id: FLOWER, face: [0, 1, 0] }).mode, "volume");
+  // Liquid from above, flat in Y: half-immersed on the surface plane.
+  p = pose({ x: 5, y: 5, z: 2, id: WATER, face: [0, 1, 0] });
+  assert.equal(p.mode, "half");
+  assert.deepEqual([p.sx, p.sy, p.sz, p.px, p.py, p.pz], [1, 0.5, 1, 5.5, 6, 2.5]);
+  // A flat liquid drag keeps the half mode across the area.
+  p = pose({ x: 5, y: 5, z: 2, id: WATER, face: [0, 1, 0] }, { x: 7, y: 5, z: 4 });
+  assert.equal(p.mode, "half");
+  assert.deepEqual([p.sx, p.sy, p.sz], [3, 0.5, 3]);
+  // Liquid from the side or below, and thick liquid drags: volumetric.
+  assert.equal(pose({ x: 5, y: 3, z: 2, id: WATER, face: [-1, 0, 0] }).mode, "volume");
+  assert.equal(pose({ x: 5, y: 3, z: 2, id: WATER, face: [0, -1, 0] }).mode, "volume");
+  p = pose({ x: 5, y: 5, z: 2, id: WATER, face: [0, 1, 0] }, { x: 5, y: 3, z: 2 });
+  assert.equal(p.mode, "volume", "thick liquid selection: volumetric");
+  assert.equal(p.sy, 3);
+  // Legacy aim without face/id: volumetric.
+  assert.equal(pose({ x: 5, y: 1, z: 2 }).mode, "volume");
+  // The aim is frozen at the press: the second corner cannot flip it.
+  const s = createDebugState();
+  startSelection(s, { x: 5, y: 5, z: 2, id: WATER, face: [0, 1, 0] }, "surface");
+  assert.equal(s.aimHalf, true);
+  updateSelection(s, { x: 5, y: 5, z: 4, id: STONE, face: [-1, 0, 0] });
+  assert.equal(selectionPose(s).mode, "half", "half follows the first corner");
+  const t = createDebugState();
+  startSelection(t, { x: 5, y: 1, z: 2, id: STONE, face: [0, 1, 0] }, "bed");
+  assert.equal(t.aimHalf, false, "a solid top aim is not half");
+  cancelDebugState(s);
+  assert.equal(s.aimHalf, false);
+  assert.equal(selectionPose(s), null, "idle: no pose");
+  console.log("PASS selection pose");
 }
 
 // --- cancel resets everything -----------------------------------------

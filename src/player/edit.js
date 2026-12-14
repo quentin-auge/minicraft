@@ -3,7 +3,8 @@
 // its fuse (block kept, no remesh needed); a second break-click on lit TNT
 // detonates it immediately.
 import * as THREE from "three";
-import { AIR, BLOCK_INFO, FLOWER, GLOWSTONE, TNT, isLiquid, isTntLike } from "../core/blocks.js";
+import { AIR, BLOCK_INFO, FLOWER, GLOWSTONE, TNT, isLiquid, isTntLike, effectiveLiquidAnchor, resolveLiquidAim } from "../core/blocks.js";
+export { effectiveLiquidAnchor, aimSkipsLiquid, resolveLiquidAim } from "../core/blocks.js";
 import { dim, dimInfinite, getBlock, setBlock, outOfWorld, isCellProtected, chunkOf, worldRevision, beginBulkWrite, endBulkWrite } from "../core/store.js";
 import { pinTntCellAt } from "../world/tntstream.js";
 import { dimFloorY, dimTntTiersUnlocked, dimHasMoon } from "../world/dimensions.js";
@@ -99,12 +100,14 @@ export function eyeInLiquid(position) {
   return isLiquid(getBlock(Math.floor(position.x), Math.floor(position.y), Math.floor(position.z)));
 }
 
+// The liquid-aim rule itself lives in core/blocks.js (effectiveLiquidAnchor /
+// resolveLiquidAim, re-exported above): one rule for taps, chain and C.
+
 export function updateTarget(camera, selectedId, eyeLiquid = eyeInLiquid(camera.position)) {
   camera.getWorldDirection(_dir);
-  // Placement targeting through liquids: non-liquid selection always
-  // passes through; liquid selection passes through only while the eye
-  // sits inside liquid, otherwise the ray stops at liquid.
-  const skip = !isLiquid(selectedId) || eyeLiquid;
+  // Placement targeting through liquids (see effectiveLiquidAnchor).
+  const anchor = effectiveLiquidAnchor(selectedId, eyeLiquid);
+  const skip = anchor !== "surface";
   // Static-aim cache: a standing player re-picks the identical ray every
   // frame (local DDA + long-range geometric + seeded voxel re-pick). Reuse
   // while eye, direction, skip, and world revision are all identical — any
@@ -116,7 +119,7 @@ export function updateTarget(camera, selectedId, eyeLiquid = eyeInLiquid(camera.
     currentBlock = pickCache.hit;
     return currentBlock;
   }
-  currentBlock = pickBlock(camera.position, _dir, skip) ?? pickCelestialBody(camera.position, _dir);
+  currentBlock = resolveLiquidAim(pickBlock(camera.position, _dir, skip) ?? pickCelestialBody(camera.position, _dir), anchor);
   pickCache.valid = true;
   pickCache.hit = currentBlock;
   pickCache.skip = skip;
@@ -476,7 +479,11 @@ export function placeAtSelection(id, eyeY) {
     const opts = eyeY == null ? undefined : { eyeY };
     return tryPlace(id, p.x, p.y, p.z, opts);
   }
-  const [nx, ny, nz] = currentBlock.face;
+  const dest = currentBlock.dest ?? {
+    x: currentBlock.x + currentBlock.face[0],
+    y: currentBlock.y + currentBlock.face[1],
+    z: currentBlock.z + currentBlock.face[2],
+  };
   const opts = eyeY == null ? undefined : { eyeY };
-  return tryPlace(id, currentBlock.x + nx, currentBlock.y + ny, currentBlock.z + nz, opts);
+  return tryPlace(id, dest.x, dest.y, dest.z, opts);
 }
