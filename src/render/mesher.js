@@ -1,7 +1,7 @@
 // Chunked streaming renderer: one InstancedMesh per block id per chunk,
 // only for exposed blocks. Rebuilds stay local via refreshBlocks().
 import * as THREE from "three";
-import { AIR, BLOCK_INFO, DIRT, FLOWER, GLASS, GLOWSTONE, isLiquid } from "../core/blocks.js";
+import { AIR, BLOCK_INFO, DIRT, FLOWER, GLOWSTONE, isLiquid } from "../core/blocks.js";
 import { WORLD_RADIUS, CHUNK, renderDist, getBlock, getBlockByKey, topAt, colTopIdx, colOcc, colTransp, colTops, dim, dimInfinite, chunkOf, ensureChunkArea, rimRefreshKeys, key, keyXYZ, KEY_STRIDE_X, KEY_STRIDE_Y, KEY_STRIDE_Z, frameBudgetScale } from "../core/store.js";
 import { createPocketCache, isPocketAir } from "../core/airpocket.js";
 import { queueCelestialKeys, takeCelestialBatch, dropQueued } from "./celestialQueue.js";
@@ -58,8 +58,10 @@ function liquidFaceVisible(x, y, z, id, dx, dy, dz) {
 // (ORDERS.LIQUID_INSIDE). Each viewpoint sees exactly one sheet per quad
 // (backface culling). Both sheets write depth, so the nearest interface
 // occludes block undersides and far walls instead of composing through in
-// transparency; stacked boundaries still blend in a fixed deterministic
-// order instead of re-sorting by viewpoint. One rule picks the back color:
+// transparency — except at see-through solid boundaries, whose sheets
+// are the depthless attenuated clear pair (ROLE_STYLE in textures.js),
+// so a submerged window composites instead of being erased. One rule
+// picks the back color (pocket also covers non-solid content neighbors):
 // trapped air (airpocket.js: bubble, well, mixed liquid + solid cavity)
 // reads the inside color, open air (surface, detached cubes) the outside.
 // Chunks load within the dimension's render distance (RENDER_DIST overworld,
@@ -624,12 +626,12 @@ function walkChunk(cx, cz, deadline = Infinity, prev = null) {
   // rim pointlessly — generation already happened) — and a resumed walk is
   // always fresh by construction, since any touch drops its record first.
   let x0, x1, z0, z1;
-  let perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket;
+  let perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, liquidsClearOut, liquidsClearIn;
   let chunkTop, chunkBottom;
   let walkMsPrev = 0, startCol = 0;
   const occMap = colOcc[dim], transpMap = colTransp[dim];
   if (prev) {
-    ({ x0, x1, z0, z1, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, chunkTop, chunkBottom, walkMs: walkMsPrev } = prev);
+    ({ x0, x1, z0, z1, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, liquidsClearOut, liquidsClearIn, chunkTop, chunkBottom, walkMs: walkMsPrev } = prev);
     startCol = prev.nextCol;
     topMaxCache.delete(ck);
   } else {
@@ -659,9 +661,11 @@ function walkChunk(cx, cz, deadline = Infinity, prev = null) {
     liquids = new Map();
     liquidsIn = new Map();
     liquidsPocket = new Map();
+    liquidsClearOut = new Map();
+    liquidsClearIn = new Map();
     chunkTop = -1; chunkBottom = Infinity;
   }
-  const liquidMaps = [liquids, liquidsIn, liquidsPocket];
+  const liquidMaps = [liquids, liquidsIn, liquidsPocket, liquidsClearOut, liquidsClearIn];
   const pocketCache = createPocketCache();
   const pushQuad = (map, id, quad) => {
     let arr = map.get(id);
@@ -680,7 +684,7 @@ function walkChunk(cx, cz, deadline = Infinity, prev = null) {
     // At least one column per call: the drain loop always terminates (by
     // deadline or by completion), so a sliced walk can never spin in place.
     if (li !== startCol && (li & 3) === 0 && performance.now() > deadline) {
-      return { ck, wx: cx, wz: cz, x0, x1, z0, z1, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, chunkTop, chunkBottom, walkMs: walkMsPrev + (performance.now() - tSeg0), done: false, nextCol: li };
+      return { ck, wx: cx, wz: cz, x0, x1, z0, z1, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, liquidsClearOut, liquidsClearIn, chunkTop, chunkBottom, walkMs: walkMsPrev + (performance.now() - tSeg0), done: false, nextCol: li };
     }
     const x = x0 + ((li / nz) | 0), z = z0 + (li % nz);
       // Sparse column walk: only occupied cells are visited (ascending, as
@@ -725,12 +729,28 @@ function walkChunk(cx, cz, deadline = Infinity, prev = null) {
             // Static pair: the front reads the outside color; only the
             // back of trapped air reads the pocket look (airpocket.js —
             // inside color, except lava which reuses the surface motif).
+            // Content neighbors reroute the pair by capability, never by
+            // id (BLOCK_INFO flags, the one registry): a see-through
+            // solid neighbor (solid but non-opaque — glass today, any
+            // future transparent solid tomorrow) takes the depthless
+            // attenuated clear pair, so the window composites instead of
+            // depth-erasing; a non-solid non-liquid content neighbor
+            // (flowers today, future plants) reads as a pocket alongside
+            // trapped air. Air has no BLOCK_INFO entry (pocket flood
+            // only); liquids are excluded from the content rule.
             const quad = [x, y, z, d];
-            pushQuad(liquids, id, quad);
-            if (isPocketAir(x + dx, y + dy, z + dz, pocketCache)) {
-              pushQuad(liquidsPocket, id, quad);
+            const nb = getBlock(x + dx, y + dy, z + dz);
+            const nbInfo = BLOCK_INFO[nb];
+            if (nbInfo && nbInfo.solid && !nbInfo.opaque) {
+              pushQuad(liquidsClearOut, id, quad);
+              pushQuad(liquidsClearIn, id, quad);
             } else {
-              pushQuad(liquidsIn, id, quad);
+              pushQuad(liquids, id, quad);
+              if ((nbInfo && !nbInfo.solid && !nbInfo.opaque && !isLiquid(nb)) || isPocketAir(x + dx, y + dy, z + dz, pocketCache)) {
+                pushQuad(liquidsPocket, id, quad);
+              } else {
+                pushQuad(liquidsIn, id, quad);
+              }
             }
           }
           continue;
@@ -772,7 +792,7 @@ function walkChunk(cx, cz, deadline = Infinity, prev = null) {
   if ((perId.size || variantCells.size) && isHaloSuspended()) suspendedBuilt.add(ck);
   const fp = fingerprintChunk(x0, x1, z0, z1);
   const walkMs = walkMsPrev + (performance.now() - tSeg0);
-  return { ck, wx: cx, wz: cz, x0, x1, z0, z1, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, chunkTop, chunkBottom, tintMap, fpN: fp.n, fpT: fp.t, suspended: isHaloSuspended(), walkMs, done: true };
+  return { ck, wx: cx, wz: cz, x0, x1, z0, z1, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, liquidsClearOut, liquidsClearIn, chunkTop, chunkBottom, tintMap, fpN: fp.n, fpT: fp.t, suspended: isHaloSuspended(), walkMs, done: true };
 }
 // Build phase of a rebuild: dispose the old meshes, write instance buffers,
 // register the new meshes. Runs the frame after a long walk (time-sliced)
@@ -790,7 +810,7 @@ function finishChunkBuild(rec, fade) {
   const { ck } = r;
   disposeChunk(ck);
   bumpVersion(ck); // the fresh mesh covers every proxied cell of this chunk
-  const { wx: cx, wz: cz, x0, x1, z0, z1, chunkTop, chunkBottom, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, tintMap } = r;
+  const { wx: cx, wz: cz, x0, x1, z0, z1, chunkTop, chunkBottom, perId, variantCells, flowers, glows, liquids, liquidsIn, liquidsPocket, liquidsClearOut, liquidsClearIn, tintMap } = r;
   let restTop = -1, restBottom = Infinity;
   const meshes = new Map();
   // Non-region meshes share one static group per chunk so the whole ground
@@ -850,20 +870,24 @@ function finishChunkBuild(rec, fade) {
   // axis, so border cells pick up their neighbor chunk's sources too. Skipped
   // when the chunk holds no tintable blocks (glowstone-only chunks).
   for (const [id, list] of perId) {
+    // See-through solids (solid but non-opaque, by capability) ride the
+    // CLEAR band after the liquids, matching their liquid-boundary pair.
+    const clearSolid = BLOCK_INFO[id].solid && !BLOCK_INFO[id].opaque;
     const { rest, groups, restTop: rt, restBottom: rb } = partitionRegion(id, list);
     if (rt > restTop) restTop = rt;
     if (rb < restBottom) restBottom = rb;
     if (rest.length) {
       const mesh = buildBoxes(rest, getMats(id), tintMap);
-      // Glass draws after liquids so it composites over water whether the
-      // glass sits behind or in front of the surface.
-      if (id === GLASS) mesh.renderOrder = ORDERS.GLASS;
+      // Clear solids draw after liquids; at liquid boundaries the
+      // depthless attenuated clear sheets let them composite over the
+      // tint instead of being erased by the surface depth.
+      if (clearSolid) mesh.renderOrder = ORDERS.CLEAR;
       restGroup.add(mesh);
       meshes.set(id, mesh);
     }
     for (const g of groups.values()) {
       const mesh = buildBoxes(g.list, regionMaterials(g.region, "b:" + id, () => getMats(id)), tintMap);
-      if (id === GLASS) mesh.renderOrder = ORDERS.GLASS;
+      if (clearSolid) mesh.renderOrder = ORDERS.CLEAR;
       registerRegionMesh(g.region, mesh);
       sceneRef.add(mesh);
       meshes.set(g.region.key + ":" + id, mesh);
@@ -977,9 +1001,11 @@ function finishChunkBuild(rec, fade) {
   // quad (ORDERS.LIQUID_INSIDE). Each viewpoint sees exactly one sheet per
   // quad (backface culling); the sheets write depth, so the nearest interface
   // occludes what sits behind it instead of composing through in
-  // transparency. Back color is static per quad: trapped air (bubble,
-  // well, mixed cavity) the inside color, open air (surface, detached cube)
-  // the outside color. Glass draws after the liquids (ORDERS.GLASS).
+  // transparency — except the clear pair, depthless and attenuated so a
+  // submerged window composites. Back color is static per quad: trapped
+  // air (bubble, well, mixed cavity — non-solid content neighbors count
+  // as pockets too) the inside color, open air (surface, detached cube)
+  // the outside color. Clear solids draw after the liquids (ORDERS.CLEAR).
   const quadMesh = (mat, quads, order) => {
     const mesh = new THREE.InstancedMesh(liquidGeo, mat, quads.length);
     for (let i = 0; i < quads.length; i++) writeLiquidQuad(mesh, i, quads[i]);
@@ -992,6 +1018,8 @@ function finishChunkBuild(rec, fade) {
     { map: liquids, role: "outside", order: ORDERS.LIQUID_OUTSIDE, suffix: "_out" },
     { map: liquidsIn, role: "inside", order: ORDERS.LIQUID_INSIDE, suffix: "_in" },
     { map: liquidsPocket, role: "pocket", order: ORDERS.LIQUID_INSIDE, suffix: "_pocket" },
+    { map: liquidsClearOut, role: "outsideClear", order: ORDERS.LIQUID_OUTSIDE, suffix: "_clearout" },
+    { map: liquidsClearIn, role: "insideClear", order: ORDERS.LIQUID_INSIDE, suffix: "_clearin" },
   ]) {
     for (const [lid, list] of map) {
       const { rest, groups, restTop: rt, restBottom: rb } = partitionRegion(lid, list);

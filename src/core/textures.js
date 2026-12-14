@@ -112,7 +112,7 @@ export function setLiquidFogOverride(id, on) {
 function roleFog(id, role, on) {
   const style = ROLE_STYLE[role];
   const spec = liquidSpec(id, style.spec);
-  const roleOver = role === "inside" ? insideRoleStyle(id) : {};
+  const roleOver = role.startsWith("inside") ? insideRoleStyle(id) : {};
   return on ?? roleOver.fog ?? spec.fog ?? true;
 }
 
@@ -360,6 +360,10 @@ export function material(map, opts = {}) {
 // pockets reuse the surface fire motif at 0.8 (entry `pocket` override).
 // Backface culling shows exactly one sheet per viewpoint. Both sheets write
 // depth, so the nearest interface occludes block undersides and far walls.
+// The one exception is the clear pair (ROLE_STYLE below): at a
+// liquid↔see-through-solid boundary the sheets are depthless and
+// attenuated, so a submerged window composites instead of being erased
+// by their depth.
 // New liquids register a spec; the mesher dispatches through it without forks.
 const LIQUID_DEFAULTS = {
   outside: { color: "#2f66cc", opacity: 0.9, grain: 16 },
@@ -416,7 +420,16 @@ const ROLE_STYLE = {
   outside: { side: THREE.FrontSide, spec: "outside", tex: "outside", depthWrite: true },
   inside: { side: THREE.BackSide, spec: "outside", tex: "outside", depthWrite: true },
   pocket: { side: THREE.BackSide, spec: "inside", tex: "inside", depthWrite: true },
+  // Clear pair (mesher routes liquid↔see-through-solid boundaries here,
+  // by BLOCK_INFO capability, never by id): same side/spec/texture as
+  // outside/inside, but depthless and attenuated by CLEAR_FACE_SCALE at
+  // material creation, so the window behind the boundary composites
+  // over the tint instead of being depth-erased.
+  outsideClear: { side: THREE.FrontSide, spec: "outside", tex: "outside", depthWrite: false },
+  insideClear: { side: THREE.BackSide, spec: "outside", tex: "outside", depthWrite: false },
 };
+// Opacity multiplier for the clear pair (transparent specs only).
+const CLEAR_FACE_SCALE = 0.45;
 function liquidSpec(id, specKey) {
   const entry = liquidSpecById.get(id) || liquidSpecById.get(WATER);
   return { ...LIQUID_DEFAULTS[specKey], ...(entry[specKey] || {}) };
@@ -461,18 +474,25 @@ export function liquidSurfaceMat(id, role) {
     const entry = liquidSpecById.get(id) || liquidSpecById.get(WATER);
     const style = ROLE_STYLE[role];
     const spec = liquidSpec(id, style.spec);
-    const roleOver = role === "inside" ? insideRoleStyle(id) : {};
+    const roleOver = role.startsWith("inside") ? insideRoleStyle(id) : {};
     // Per-liquid pocket override (lava only): trapped-air backs may reuse
     // another role's motif at their own opacity instead of the inside
     // grain — same texture object, so shared, region and veil materials
     // follow with no per-material walk.
     const pock = role === "pocket" ? entry.pocket || {} : {};
     const texKey = entry.key + "_" + (pock.tex ?? style.tex);
+    const transparent = roleOver.transparent ?? spec.transparent ?? true;
+    const baseOpacity = roleOver.opacity ?? pock.opacity ?? spec.opacity;
+    // Clear pair: attenuated so the window reads through the tint
+    // (transparent specs only — an opaque celestial spec stays solid).
+    const clearScale = transparent && role.endsWith("Clear") ? CLEAR_FACE_SCALE : 1;
     liquidMatCache.set(k, new THREE.MeshBasicMaterial({
       map: TEX[texKey],
-      transparent: roleOver.transparent ?? spec.transparent ?? true,
-      opacity: roleOver.opacity ?? pock.opacity ?? spec.opacity,
-      depthWrite: style.depthWrite,
+      transparent,
+      opacity: baseOpacity * clearScale,
+      // ROLE_STYLE depthWrite for blended sheets; opaque sheets always
+      // write, so celestial walls keep occluding front-to-back.
+      depthWrite: transparent ? style.depthWrite : true,
       side: style.side,
       fog: liquidFogOverride.has(id) ? liquidFogOverride.get(id) : roleFog(id, role, null),
     }));

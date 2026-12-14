@@ -212,8 +212,8 @@ function ensureMotes(scene, camera) {
   // Drawn after the liquid sheets (ORDERS.MOTE sits above both liquid
   // bands), so submerged motes read over the surface blue instead of being
   // painted over by it; depth test stays on, so rock still occludes and
-  // motes above the surface stay hidden. Below glass (ORDERS.GLASS), which
-  // keeps drawing after the liquids.
+  // motes above the surface stay hidden. Below clear solids
+  // (ORDERS.CLEAR), which keep drawing after the liquids.
   motes.pts.renderOrder = ORDERS.MOTE;
   scene.add(motes.pts);
 }

@@ -30,6 +30,13 @@ export const FLOWER_VARIANTS = [
 ];
 
 const GRID = 30;
+// Vertical squash anchored at the cell bottom (buildGeometry): without it
+// the top petal tip's face sits exactly at local y=1.0 — coplanar with
+// the liquid pocket sheet over a submerged flower (mesher bucket rule),
+// which read as the bloom poking through the pocket ceiling. At 0.99 the
+// tip tops out at 99% of the cell height, clear of the plane; the 1%
+// height loss is invisible.
+const Y_SQUASH = 0.99;
 const BLOOM_R = 7;
 const BLOOM_CY = 20.5;
 const CORE_R = 3.4;
@@ -103,7 +110,10 @@ function buildGeometry(variant) {
     const ox = (cx + 0.5) / GRID - 0.5, oy = (cy + 0.5) / GRID - 0.5, oz = (cz + 0.5) / GRID - 0.5;
     for (const f of faces) {
       for (const [x, y, z] of f.c) {
-        positions.push(x + ox, y + oy, z + oz);
+        // Y_SQUASH about the cell bottom (-0.5): axis-aligned faces stay
+        // axis-aligned, so the baked normals remain exact.
+        const wy = -0.5 + (y + oy + 0.5) * Y_SQUASH;
+        positions.push(x + ox, wy, z + oz);
         normals.push(f.n[0], f.n[1], f.n[2]);
         colors.push(r / 255, g / 255, b / 255);
       }
