@@ -29,6 +29,18 @@ export const LIQUID_SWIM_EPS = 0.05;
 // height plus settle dust) and its search granularity.
 export const LIQUID_DRIFT_DEPTH = 1.5;
 export const LIQUID_DRIFT_STEP = 0.05;
+// Lid graze: liquid fit reads (headroom, body fits) tolerate the body
+// top grazing the ceiling cell by this much — the vertical twin of
+// collide.js WALL_ALLOW. Without it a mob taller than the water layer
+// by a few centimetres (pig h=1.02 in a 1-thick layer under a flush
+// lid) has no legal ride at all. The feet bound stays strict.
+export const LID_GRAZE = WALL_ALLOW;
+// Body height a liquid fit reads at: the true height, or the graze
+// height for an actual drift pose (the one clamped subtraction behind
+// every graze-scoped fit).
+export function liquidGrazeHeight(h) {
+  return Math.max(0.05, h - LID_GRAZE);
+}
 // Vertical scan budget (blocks) shared by every liquid-column read —
 // surface scans up, landing scans down, span walks, stance fallbacks:
 // one bound, so no rule sees a column another rule misses. Any real
@@ -96,6 +108,33 @@ export function liquidSurfaceTopAt(px, pz, hw, py, maxScan = LIQUID_VERT_SCAN) {
   return top;
 }
 
+// The liquid surface a goal cell belongs to, or null when the cell is dry
+// land. This is the one nav-eligibility read for wet goals: a goal is
+// reachable by floating iff it lies in the liquid segment whose true
+// surface this returns — at any depth of the segment (the rise passes it),
+// at the surface itself (first air cell over the top), or on a block whose
+// top face is the surrounding surface. A solid lid splits segments: the
+// scan stops at the lid, so a goal under a lid never claims the surface
+// above it. Pure cell reads over the centre column only.
+export function liquidColumnSurfaceAt(x, y, z, maxScan = LIQUID_VERT_SCAN) {
+  if (isLiquid(getBlock(x, y, z))) {
+    return liquidSurfaceTopAt(x + 0.5, z + 0.5, 0.05, y, maxScan);
+  }
+  // First air cell over a surface, or the top of a block at the surface
+  // (a neighbouring column at the block's level tops out exactly here).
+  if (isLiquid(getBlock(x, y - 1, z))) {
+    const top = liquidSurfaceTopAt(x + 0.5, z + 0.5, 0.05, y - 1, maxScan);
+    if (top === y) return y;
+  }
+  if (liquidSolidAt(x, y - 1, z)) {
+    for (const [nx, nz] of [[x - 1, z], [x + 1, z], [x, z - 1], [x, z + 1]]) {
+      if (!isLiquid(getBlock(nx, y - 1, nz))) continue;
+      if (liquidSurfaceTopAt(nx + 0.5, nz + 0.5, 0.05, y - 1, maxScan) === y) return y;
+    }
+  }
+  return null;
+}
+
 // Highest surface top under a footprint, scanning down from topY.
 export function liquidSurfaceTopBelow(px, pz, hw, topY, depth = 8) {
   let top = null;
@@ -123,7 +162,7 @@ export function liquidFloatLevelAt(mob, x, z, refY) {
 
 export function liquidHeadroomAt(px, feetY, pz, h) {
   const bx = Math.floor(px), bz = Math.floor(pz);
-  for (let by = Math.floor(feetY); by <= Math.floor(feetY + h - 1e-4); by++) {
+  for (let by = Math.floor(feetY); by <= Math.floor(feetY + h - LID_GRAZE - 1e-4); by++) {
     if (liquidSolidAt(bx, by, bz)) return false;
   }
   return true;
@@ -132,13 +171,13 @@ export function liquidHeadroomAt(px, feetY, pz, h) {
 export function liquidBodyFitsAt(px, feetY, pz, hw, h) {
   const x0 = Math.floor(px - hw), x1 = Math.floor(px + hw);
   const z0 = Math.floor(pz - hw), z1 = Math.floor(pz + hw);
-  const y0 = Math.floor(feetY), y1 = Math.floor(feetY + h - 1e-4);
+  const y0 = Math.floor(feetY), y1 = Math.floor(feetY + h - LID_GRAZE - 1e-4);
   for (let by = y0; by <= y1; by++)
     for (let bx = x0; bx <= x1; bx++)
       for (let bz = z0; bz <= z1; bz++) {
         if (bx + 1 <= px - hw || bx >= px + hw) continue;
         if (bz + 1 <= pz - hw || bz >= pz + hw) continue;
-        if (by + 1 <= feetY || by >= feetY + h) continue;
+        if (by + 1 <= feetY || by >= feetY + h - LID_GRAZE) continue;
         if (liquidSolidAt(bx, by, bz)) return false;
       }
   return true;
@@ -151,7 +190,14 @@ export function liquidRideLevelFor(mob, x, z, surface) {
   const y = floatTargetY(surface, mob.h);
   if (liquidHeadroomAt(x, y, z, mob.h)) return { surface, y };
   const limit = y - LIQUID_DRIFT_DEPTH;
-  for (let yy = y - LIQUID_DRIFT_STEP; yy >= limit; yy -= LIQUID_DRIFT_STEP) {
+  // Descending candidates: the drift grid plus every integer level in
+  // the window — a thin layer's only fit can be the exact layer
+  // bottom, which the grid (anchored at the fractional natural level)
+  // steps over entirely.
+  const cands = new Set();
+  for (let yy = y - LIQUID_DRIFT_STEP; yy >= limit; yy -= LIQUID_DRIFT_STEP) cands.add(yy);
+  for (let iy = Math.ceil(limit); iy <= Math.floor(y); iy++) cands.add(iy);
+  for (const yy of [...cands].sort((a, b) => b - a)) {
     if (liquidHeadroomAt(x, yy, z, mob.h)) return { surface, y: yy };
   }
   return null;
@@ -178,9 +224,13 @@ export function liquidLiddedRideAt(mob, x, z, r, py) {
 // Lowest lidded ride at the body column and the nose cells (the nose box
 // is about to touch there). Null when no forward liquid is lidded. Unlike
 // the windowed drift read it sees a lid from any depth, so a fast rise
-// brakes in time. Only cells of the same liquid body count: a lower
-// neighboring pool must not drag the ride down (its windowed drift would
-// have refused it as unreachable). A lid only counts when it constrains
+// brakes in time. Only discs in the body's own surface segment count:
+// a disc over a neighbouring segment — a lower pool's lid ahead, or
+// the previous segment behind at a lid end, where the spinning nose
+// keeps re-reading the slab the body already cleared — must not drag
+// the ride down (its windowed drift would have refused it as
+// unreachable, and the body box rides the footprint segment above).
+// A lid only counts when it constrains
 // below the natural float level — hovering exactly at the drift still
 // reports it, so the regime never loses a lid it already sits under.
 export function liquidLidTargetAt(mob, yaw) {
@@ -193,7 +243,7 @@ export function liquidLidTargetAt(mob, yaw) {
     const nx = mob.pos.x + Math.sin(yaw) * d, nz = mob.pos.z + Math.cos(yaw) * d;
     const nl = liquidLiddedRideAt(mob, nx, nz, mob.nose?.r ?? 0.2, mob.pos.y);
     if (nl == null) continue;
-    if (bodyTs != null && Math.abs(nl.surface - bodyTs) > 1 + LIQUID_SWIM_EPS) continue;
+    if (bodyTs != null && Math.abs(nl.surface - bodyTs) > LIQUID_SWIM_EPS) continue;
     if (nl.y < floatTargetY(nl.surface, mob.h) - 1e-3 && (best == null || nl.y < best)) best = nl.y;
   }
   return best;
@@ -493,7 +543,11 @@ export function liquidShouldRelease(mob, floating, isGrounded) {
   }
   if (mob.liquid.phase === "float" && liquidExitClear(mob) && isGrounded()
     && !liquidWetCommit(mob, floating)) return true;
-  if (mob.liquid.phase === "enter" && !floating && !liquidEntryProbe(mob, false)
+  // A latched plan owns its entry: the probe reads the live heading cone,
+  // not the planned column, so losing it mid-turn would arm/disarm every
+  // tick (the mob turns back, re-arms, turns again). Under a plan only
+  // the progress ledger / timeout above may give the entry up.
+  if (mob.liquid.phase === "enter" && !floating && !mob.nav && !liquidEntryProbe(mob, false)
     && isGrounded()) return true;
   if (floating && bodyClearOfLiquid(mob)) {
     const tsBelow = liquidSurfaceTopBelow(mob.pos.x, mob.pos.z, mob.hw, mob.pos.y + mob.h + 1);
@@ -610,17 +664,25 @@ export const EXIT_AVOID_HALF = Math.PI / 8;
 export const EXIT_AVOID_T = 3.0;
 
 // March out from the body and classify the way: "exit" (dry over a real
-// landing at d), "open" (still in liquid at the range: open water ahead),
+// landing at d), "open" (still in liquid at the range: open water ahead,
+// or the ray enters a segment standing above the current one — a
+// rising column past a lid end is a way on, never blocked by whatever
+// solid stands beyond the column),
 // or "blocked" (a wall or a lid shuts the way, or the exit has no landing).
 export function liquidRayVerdict(mob, yaw, range = EXIT_PLAN_RANGE) {
   const sx = Math.sin(yaw), sz = Math.cos(yaw);
   const y = mob.pos.y;
   const along = mob.nose?.along ?? 0, nr = mob.nose?.r ?? 0.2;
+  const tsHere = liquidSurfaceTopAt(mob.pos.x, mob.pos.z, 0.05, y);
   for (let d = EXIT_PLAN_STEP; d <= range + 1e-9; d += EXIT_PLAN_STEP) {
     const px = mob.pos.x + sx * d, pz = mob.pos.z + sz * d;
     const gx = px + sx * along, gz = pz + sz * along;
     if (!liquidBodyFitsAt(px, y, pz, mob.hw, mob.h)) return { kind: "blocked", d };
     if (!liquidBodyFitsAt(gx, y, gz, nr, mob.h)) return { kind: "blocked", d };
+    if (tsHere != null) {
+      const tsStep = liquidSurfaceTopAt(px, pz, 0.05, y);
+      if (tsStep != null && tsStep > tsHere + LIQUID_SWIM_EPS) return { kind: "open", d };
+    }
     if (!liquidOverlapAt(px, y, pz, 0.05, mob.h) && !liquidOverlapAt(gx, y, gz, nr, mob.h)) {
       return liquidLandingBelow(mob, px, pz, y) != null ? { kind: "exit", d } : { kind: "blocked", d };
     }
@@ -682,4 +744,20 @@ export function liquidLidded(mob) {
   const ts = liquidSurfaceTopAt(mob.pos.x, mob.pos.z, mob.hw, mob.pos.y) ?? liquidTouchSurface(mob);
   if (ts == null) return false;
   return liquidLidOver(mob, ts);
+}
+
+// Whether any column under the current footprint holds liquid capped
+// by solid at that liquid's surface — the tail-overlap lid read behind
+// the drift fits: at a tunnel mouth the centre has crossed onto dry
+// bank while the body box still spans the lid-capped water cell. Pure
+// read over the box footprint.
+export function liquidFootprintLidded(mob) {
+  const ts = liquidSurfaceTopAt(mob.pos.x, mob.pos.z, mob.hw, mob.pos.y);
+  if (ts == null) return false;
+  for (let bx = Math.floor(mob.pos.x - mob.hw); bx <= Math.floor(mob.pos.x + mob.hw); bx++) {
+    for (let bz = Math.floor(mob.pos.z - mob.hw); bz <= Math.floor(mob.pos.z + mob.hw); bz++) {
+      if (isLiquid(getBlock(bx, ts - 1, bz)) && liquidSolidAt(bx, ts, bz)) return true;
+    }
+  }
+  return false;
 }

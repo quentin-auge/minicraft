@@ -19,9 +19,10 @@ import {
 } from "./step.js";
 import {
   liquidLandingBelow, liquidRideLevelFor, liquidSurfaceTopAt,
-  liquidSurfaceTopBelow, liquidTouchSurface, liquidSolidAt, LIQUID_VERT_SCAN,
+  liquidSurfaceTopBelow, liquidTouchSurface, liquidSolidAt, LIQUID_VERT_SCAN, LID_GRAZE, liquidGrazeHeight,
 } from "./liquidcolumn.js";
 import { mobCanFloat } from "./registry.js";
+import { floatTargetY } from "./livestock.js";
 import { stairDiagonal } from "./stairs.js";
 
 // 8-way neighbour order: cardinals first, then diagonals — fixed, so two
@@ -47,11 +48,21 @@ function stanceCellOf(stance) {
 // no solid of the centre column inside the swept level band [y0, y1+h]
 function columnBandClear(mob, x, z, y0, y1) {
   const lo = Math.floor(Math.min(y0, y1));
-  const hi = Math.floor(Math.max(y0, y1) + mob.h - 1e-4);
+  // Lid graze on the band top (liquidcolumn LID_GRAZE): a drift entry
+  // into a flush-lid layer top-grazes the ceiling cell by design.
+  const hi = Math.floor(Math.max(y0, y1) + mob.h - LID_GRAZE - 1e-4);
   for (let by = lo; by <= hi; by++) {
     if (liquidSolidAt(x, by, z)) return false;
   }
   return true;
+}
+
+// A ride below the natural float level is a lid drift (the resume
+// search in liquidRideLevelFor stepped down until the body fit):
+// stamped on the stance so the debug draw reads the traversed
+// submerged cell instead of straddling the surface above the lid.
+function rideLidded(mob, ride) {
+  return ride.y < floatTargetY(ride.surface, mob.h) - 1e-3;
 }
 
 // The canonical wet stance of a cell: ride level (drift under a lid) of
@@ -69,8 +80,8 @@ function wetTopStance(mob, x, z, refY) {
   if (surface == null) return null;
   const ride = liquidRideLevelFor(mob, cx, cz, surface);
   if (!ride) return null;
-  if (!centerHeadroom(cx, ride.y, cz, mob.h)) return null;
-  return { y: ride.y, wet: true, surface: ride.surface };
+  if (!centerHeadroom(cx, ride.y, cz, liquidGrazeHeight(mob.h))) return null;
+  return { y: ride.y, wet: true, surface: ride.surface, lidded: rideLidded(mob, ride) };
 }
 
 // One edge from `from` into cell (x, z), or null. Kinds mirror the
@@ -113,7 +124,14 @@ export function stanceEdge(ctx, from, x, z) {
   // vertically inside the target column; the edge itself is lateral.
   const top = wetTopStance(mob, x, z, from.y);
   if (top) {
-    const liquidHere = isLiquid(getBlock(x, Math.floor(from.y), z));
+    // Entry is honest when the feet cell is already liquid, or when
+    // the body at the entry level already reaches the segment (its
+    // top overlaps the segment bottom — a higher segment entered
+    // from a lower ride, buoyancy lifts the rest of the way).
+    let segBottom = Math.floor(top.surface) - 1;
+    while (segBottom > 0 && isLiquid(getBlock(x, segBottom - 1, z))) segBottom--;
+    const liquidHere = isLiquid(getBlock(x, Math.floor(from.y), z))
+      || (from.y + mob.h > segBottom + 1e-3 && from.y < top.surface - 1e-3);
     if (liquidHere && columnBandClear(mob, x, z, from.y, top.y)) {
       const kind = !from.wet ? "columnEnter"
         : (top.surface === from.surface ? "cruise" : "columnTransfer");
@@ -185,6 +203,7 @@ export function neighborEdges(ctx, node) {
     }
     out.push({
       x: node.x + dx, y: to.y, z: node.z + dz, wet: to.wet, surface: to.surface,
+      ...(to.lidded === true ? { lidded: true } : {}),
       kind: to.kind,
       cost: dx && dz ? Math.SQRT2 + (stair ? STAIR_DETOUR_COST : 0) : 1,
     });
@@ -204,7 +223,7 @@ export function floatStartStance(mob, canFloatOverride = null) {
   if (surface == null) return null;
   const ride = liquidRideLevelFor(mob, x + 0.5, z + 0.5, surface);
   if (!ride) return null;
-  return { x, y: ride.y, z, wet: true, surface: ride.surface };
+  return { x, y: ride.y, z, wet: true, surface: ride.surface, lidded: rideLidded(mob, ride) };
 }
 
 // Dry support under a point, for start-cell reads that must not depend

@@ -134,6 +134,9 @@ export function cellChecksum(cells) {
     h = Math.imul(h ^ c.y, 16777619);
     h = Math.imul(h ^ c.z, 16777619);
     h = Math.imul(h ^ Math.round((c.surface ?? c.y) * 1000), 16777619);
+    // Lid drifts draw as cubes instead of surface boxes: same cells,
+    // different draw — hashed only when present, so legacy hashes hold.
+    if (c.lidded === true) h = Math.imul(h ^ 0x9e3779b1, 16777619);
   }
   return h >>> 0;
 }

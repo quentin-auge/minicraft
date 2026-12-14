@@ -30,8 +30,8 @@ import { mobCanFloat } from "./registry.js";
 import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
-import { navTick, navShadow, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, nextNavRiseCell, plannedFallLanding, navAheadCell, navGoalPoint, navCurrentCell } from "./nav.js";
-import { offerLevelChange, isStepCommit, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, STEP_ENCOUNTER_TURN } from "./stairs.js";
+import { navTick, navShadow, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, nextNavRiseCell, plannedFallLanding, navAheadCell, navEntryCell, navGoalPoint, navCurrentCell } from "./nav.js";
+import { offerLevelChange, isStepCommit, updateStepVia, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, STEP_ENCOUNTER_TURN } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
 import {
   aabbIntersectsSolid, noseHitsSolid, noseOverDrop, hasSupport,
@@ -55,7 +55,8 @@ import {
   liquidExitClear,
   liquidOverlapAt, LIQUID_REARM_T, LIQUID_YIELD_T,
   liquidHigh, liquidRayVerdict, planLiquidExit, EXIT_AVOID_T, EXIT_AVOID_HALF, liquidLidded,
-  LIQUID_TIMEOUT,
+  liquidSpanAt, liquidShaftLoad, liquidShaftCapacity,
+  LIQUID_TIMEOUT, liquidGrazeHeight, liquidSurfaceTopAt, liquidRideLevelFor,
 } from "./liquidcolumn.js";
 // Re-exports: the headless rigs read shared physics through this module.
 export { aabbIntersectsSolid, segmentWalkable } from "./step.js";
@@ -2019,7 +2020,7 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // still overlaps the wall. Depenetrate first, facing-first out to a full
   // cell, else hold still for the pocket escape below. Only ever runs while
   // the body intersects solid, so free bodies never see it.
-  if (aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h)
+  if (aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, liquidGrazeHeight(mob.h))
     && !unwedgeLiquidBody(mob)) {
     return;
   }
@@ -2029,8 +2030,8 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // blocks the slide — the XZ-only circle gate over-reports stacked
   // meetings, so the 3D read owns them. Level peers keep the exact gate
   // plus the separating walk-out below.
-  const makeLiquidStep = (yaw = mob.yaw, soft = false) => {
-    const base = makeStepOk(mob, true, true, mob.nose.along, yaw, 0, 0, soft);
+  const makeLiquidStepNose = (yaw = mob.yaw, noseAlong = mob.nose.along, soft = false) => {
+    const base = makeStepOk(mob, true, true, noseAlong, yaw, 0, 0, soft);
     // Ghost (third failed exit in a row): walls only, level peers yield.
     if (!peers || mob.lane || liq.ghostT > 0) return base;
     const disjoint = (o) => o.pos.y >= mob.pos.y + mob.h - 0.05
@@ -2049,6 +2050,14 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
       return peerPenAt(mob, nx, nz, sx, sz, mob.pos.y, peers, grid, 0, disjoint) <= cur + 1e-9;
     };
   };
+  const makeLiquidStep = (yaw = mob.yaw, soft = false) => makeLiquidStepNose(yaw, mob.nose.along, soft);
+  // Column-centring step: body-box fit only (noseAlong 0), the turned
+  // twin of makeLiquidStep. Facing the centre, the body translates to
+  // it while the snout disc may graze the far wall — the same nose
+  // tolerance the straddle rise already has in the vertical plane.
+  // Displacement stays in the facing direction: the mob turns to the
+  // centre and steps toward it, never strafing sideways.
+  const makeBodyStep = (yaw = mob.yaw) => makeLiquidStepNose(yaw, 0, false);
   // True pocket: no XYZ progress for a full second — no advance, no rise,
   // no peer-cap wait (the outer stillness clock freezes on holds, rises,
   // and queued waits, so this only ever reads a genuine stall). Never
@@ -2122,7 +2131,9 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
     // current heading — an oblique approach must rise in the column the
     // green route entered, not a neighbour the cone happened to touch.
     const aheadCellIn = navAheadCell(mob);
-    const planAim = aheadCellIn?.wet === true ? navGoalPoint(mob) : null;
+    const entryCellIn = mob.nav ? navEntryCell(mob) : null;
+    const planAim = aheadCellIn?.wet === true ? navGoalPoint(mob)
+      : entryCellIn ? { x: entryCellIn.x + 0.5, z: entryCellIn.z + 0.5 } : null;
     const aim = planAim ?? liquidAimCell(mob, mob.yaw)
       ?? (liq.qx != null ? { x: liq.qx, z: liq.qz } : null);
     const tx = aim?.x
@@ -2131,9 +2142,16 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
       ?? (mob.target ? mob.target.z : mob.pos.z + Math.cos(mob.yaw));
     const yawGoal = Math.atan2(tx - mob.pos.x, tz - mob.pos.z);
     const ride = liquidRideTargetY(mob, yawGoal, mob._liquidCapY);
+    // A latched plan owns its entry: the liquid step gate (the dry datum
+    // gate refuses the tall-water cell, the peer gate would refuse the
+    // committed column step) and curve walks while turning — no
+    // stop-turn-stop hesitation at the column face. A free entry keeps
+    // the dry gate + gated turn: shaft metering orders the crowd.
+    const planned = !!mob.nav;
     driveToward(mob, dt, yawGoal,
-      () => makeStepOk(mob, supported, floating, mob.nose.along, mob.yaw),
-      moveVector, { turnOk: turnGate });
+      planned ? () => makeLiquidStep()
+        : () => makeStepOk(mob, supported, floating, mob.nose.along, mob.yaw),
+      moveVector, { turnOk: turnGate, curve: planned });
     if (floating && ride != null && mob.pos.y >= ride - 0.15) {
       liq.phase = "float";
       // The exit bearing only ever comes from a live goal: targetless
@@ -2260,11 +2278,23 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   if (gate !== Infinity && mob.pos.y < gate - 0.3) {
     // Centre on the planned column cell under a latched plan (the cell
     // the shadow projects onto, when wet), else the mob's own cell.
+    // At a lid end the rising column is the NEXT wet cell (its surface
+    // stands above the drift segment's): centring on the current slab
+    // cell would drive the body back under the lid — centre on the
+    // ahead column instead and let the horizontal carry the footprint
+    // clear of the lid before the rise.
     const planCell = navCurrentCell(mob);
-    const ccx = planCell?.wet === true ? planCell.x + 0.5 : Math.floor(mob.pos.x) + 0.5;
-    const ccz = planCell?.wet === true ? planCell.z + 0.5 : Math.floor(mob.pos.z) + 0.5;
+    const riseAhead = aheadCell?.wet === true && aheadCell.surface !== planCell?.surface;
+    const riseCell = riseAhead ? aheadCell : planCell;
+    const ccx = riseCell?.wet === true ? riseCell.x + 0.5 : Math.floor(mob.pos.x) + 0.5;
+    const ccz = riseCell?.wet === true ? riseCell.z + 0.5 : Math.floor(mob.pos.z) + 0.5;
+    // Centring is a turned step: face the column centre and step to
+    // it with the body-box fit (makeBodyStep) — nose-first with the
+    // snout disc read against the bank beyond a 1-wide column would
+    // refuse every step in, while the body itself fits the centre.
+    // Displacement stays in the facing direction throughout.
     driveToward(mob, dt, Math.atan2(ccx - mob.pos.x, ccz - mob.pos.z),
-      makeLiquidStep, moveVector, { turnOk: turnGateLiq });
+      makeBodyStep, moveVector, { turnOk: turnGateLiq });
     liq.still = null;
     return;
   }
@@ -2318,30 +2348,68 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
     : stalled && !violetLiq && liquidSolidAhead(mob) && !cornerCut ? slideDeflect(mob, dt, yawGoal, supported, floating)
     : yawGoal;
   // Blocked by another mob (never by a wall here — walls refuse through
-  // the lid gate instead): strafe laterally without turning — the nose
-  // stays on the exit bearing while the body slides sideways
-  // under/around the blocker. A turn-then-step would cancel itself every
-  // tick (each sidestep unturns the previous one), so the strafe translates
-  // instead. The pass-under cap in the vertical plane keeps the slide below
-  // the peer.
+  // the lid gate instead): collision sidesteps below keep the nose on
+  // the exit bearing while the body slides under/around the blocker —
+  // collision resolution, not travel (travel always faces its
+  // displacement). The pass-under cap in the vertical plane keeps the
+  // slide below the peer.
   let res = driveToward(mob, dt, driveYaw, cornerCut ? () => makeLiquidStep(driveYaw, true) : makeLiquidStep, moveVector, { turnOk: turnGateLiq });
   if (res.dist <= 1e-9) {
     const bx0 = mob.pos.x, bz0 = mob.pos.z;
     const stride = mob.speed * dt;
-    for (const s of [1, -1]) {
-      const tx = mob.pos.x - Math.cos(driveYaw) * s * stride;
-      const tz = mob.pos.z + Math.sin(driveYaw) * s * stride;
-      const bx = mob.pos.x, bz = mob.pos.z;
-      moveVector(mob, tx, tz, makeLiquidStep());
-      if (Math.hypot(mob.pos.x - bx, mob.pos.z - bz) > 1e-9) break;
+    // Turned centring on a rising column ahead (route cell under nav,
+    // scanned segment in free roam): tried BEFORE the collision
+    // sidesteps below — a sidestep out of the slab side is a fall,
+    // not a way on, when a rising column stands ahead.
+    const curCell = navCurrentCell(mob);
+    let armCell = null;
+    const route = mob.nav?.path;
+    const ci = route && curCell ? route.indexOf(curCell) : -1;
+    if (ci >= 0) {
+      for (let i = ci; i < route.length; i++) {
+        if (route[i].wet === true && route[i].surface !== curCell?.surface) { armCell = route[i]; break; }
+      }
     }
-    // True pocket (forward and both laterals refused at ride level): never
-    // grind — back the nose out and hand back to the legacy regime instead
-    // of wedging until the timeout. The stuck clock below owns the fuse.
-    // Snap-free: at most two strides per tick toward the 1 m bail point
-    // instead of teleporting — a paced-to-zero stride holds in place (the
-    // file discipline owns the wait), a full stride glides out while the
-    // pocket persists. No regime clear: the climb keeps its queue place.
+    if (!armCell && curCell?.wet === true && mob.pos.y < curCell.y - 0.3) armCell = curCell;
+    if (!armCell) {
+      // Free roam (no latched route to name the column): scan ahead
+      // along the drive heading for a liquid segment standing above
+      // the centre column's segment — the rising column past a lid
+      // end is the free swimmer's way on, exactly as under nav.
+      const tsHere = liquidSurfaceTopAt(Math.floor(mob.pos.x) + 0.5, Math.floor(mob.pos.z) + 0.5, 0.05, mob.pos.y);
+      if (tsHere != null) {
+        for (let d = 0.4; d <= 1.6 && !armCell; d += 0.2) {
+          const px = mob.pos.x + Math.sin(driveYaw) * d, pz = mob.pos.z + Math.cos(driveYaw) * d;
+          const tsA = liquidSurfaceTopAt(px, pz, 0.05, mob.pos.y);
+          if (tsA == null || tsA <= tsHere) continue;
+          const cx = Math.floor(px), cz = Math.floor(pz);
+          const rideA = liquidRideLevelFor(mob, cx + 0.5, cz + 0.5, tsA);
+          if (rideA && rideA.y > mob.pos.y + 0.3) armCell = { x: cx, z: cz };
+        }
+      }
+    }
+    if (armCell) {
+      // Turned centring on the rising column (body fit, facing the
+      // centre): repeated each refused tick until the centre is
+      // reached and buoyancy owns the rise.
+      const ccx = armCell.x + 0.5, ccz = armCell.z + 0.5;
+      driveToward(mob, dt, Math.atan2(ccx - mob.pos.x, ccz - mob.pos.z),
+        makeBodyStep, moveVector, { turnOk: turnGateLiq });
+    }
+    // Collision resolution only (peer ahead / true pocket): lateral
+    // sidesteps and the back-out glide below translate without turning
+    // — they are not travel: the intended displacement stays the
+    // forward bearing, exactly like a separation shove. Travel itself
+    // (nav, centring, cruise) always faces its displacement.
+    if (Math.hypot(mob.pos.x - bx0, mob.pos.z - bz0) <= 1e-9) {
+      for (const sd of [1, -1]) {
+        const tx = mob.pos.x - Math.cos(driveYaw) * sd * stride;
+        const tz = mob.pos.z + Math.sin(driveYaw) * sd * stride;
+        const bx = mob.pos.x, bz = mob.pos.z;
+        moveVector(mob, tx, tz, makeLiquidStep());
+        if (Math.hypot(mob.pos.x - bx, mob.pos.z - bz) > 1e-9) break;
+      }
+    }
     if (Math.hypot(mob.pos.x - bx0, mob.pos.z - bz0) <= 1e-9) {
       const back = Math.min(1.0, 2 * Math.max(0, (mob.speed ?? 1) * dt));
       const bxx = mob.pos.x, bzz = mob.pos.z;
@@ -2389,8 +2457,9 @@ function unwedgeLiquidBody(mob) {
     for (const d of [0.15, 0.3, 0.45, 0.6, 0.8, 1.0]) {
       const cx = mob.pos.x + dx * d, cz = mob.pos.z + dz * d;
       if (wet) {
-        if (aabbIntersectsSolid(cx, mob.pos.y, cz, mob.hw, mob.h)) continue;
-        if (!centerHeadroom(cx, mob.pos.y, cz, mob.h)) continue;
+        const hEff = liquidGrazeHeight(mob.h);
+        if (aabbIntersectsSolid(cx, mob.pos.y, cz, mob.hw, hEff)) continue;
+        if (!centerHeadroom(cx, mob.pos.y, cz, hEff)) continue;
         mob.pos.x = cx; mob.pos.z = cz;
         return true;
       }
@@ -3600,7 +3669,20 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // read of the tick — floating implies supported, and under the liquid
   // regime floating reads tail-inclusive so buoyancy holds until the
   // rear is free).
-  const { surface, floating, floatDrive, supported } = resolveSupport(mob);
+  let { surface, floating, floatDrive, supported } = resolveSupport(mob);
+  // Pre-entry contour: under a latched plan, before its wet entry cell
+  // and while the planned cell under the mob is dry, incidental water
+  // contact (a footprint corner-graze while rounding a pool on the
+  // bank) is not support — floatDrive would admit walking on the
+  // wrong column's surface and let it capture the mob. The dry gates
+  // keep it on the bank cells until the planned entry arms it.
+  if (mob.nav && !mob.liquid && navCurrentCell(mob)?.wet !== true) {
+    const preEntry = navEntryCell(mob);
+    if (preEntry && !(Math.floor(mob.pos.x) === preEntry.x && Math.floor(mob.pos.z) === preEntry.z)) {
+      floating = false;
+      floatDrive = false;
+    }
+  }
   // Water-entry damping, mirrored from the player controller: a falling
   // body entering liquid keeps 30% of its downward velocity. _wasFloating
   // tracks the previous slice so fixed-step sub-slices damp exactly once.
@@ -3635,12 +3717,72 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     const openProbe = liquidEntryProbe(mob, floating, null);
     const probe = openProbe != null && peers != null
       ? liquidEntryProbe(mob, floating, peers) : openProbe;
-    if (probe) mob.liquid = { phase: "enter", t: 0, qx: probe.qx, qz: probe.qz };
+    // Under a latched plan the entry belongs to the planned column
+    // (navEntryCell): a cone probe touching a neighbouring column must
+    // not arm — the mob keeps walking the route to its own entry. The
+    // wet-body arm (qx-less probe) obeys the same gate by centre cell:
+    // a footprint graze of a neighbour column on a corner cut is not
+    // the planned entry (the plan-arm below fires on proximity).
+    const entryCell = mob.nav ? navEntryCell(mob) : null;
+    // Perpendicular lane: when the route enters the column through a
+    // cardinal face (predecessor beside the entry cell), the mob arms
+    // only aligned with the column centre axis — an offset centre
+    // walks in diagonally and clips the corner. Unaligned, it keeps
+    // dry-walking; the pursuit steers it onto the lane (the entry
+    // point sits at the column centre). A diagonal predecessor (the
+    // plan's own oblique entry) carries no lane constraint.
+    const eIdxPre = entryCell && mob.nav ? mob.nav.path.indexOf(entryCell) : -1;
+    const entryPred = eIdxPre > 0 ? mob.nav.path[eIdxPre - 1] : null;
+    const ENTRY_LANE_TOL = 0.35;
+    let laneOk = true;
+    if (entryCell && entryPred) {
+      if (entryPred.x === entryCell.x && entryPred.z !== entryCell.z) {
+        laneOk = Math.abs(mob.pos.x - (entryCell.x + 0.5)) <= ENTRY_LANE_TOL;
+      } else if (entryPred.z === entryCell.z && entryPred.x !== entryCell.x) {
+        laneOk = Math.abs(mob.pos.z - (entryCell.z + 0.5)) <= ENTRY_LANE_TOL;
+      }
+    }
+    const probePlanned = probe == null || entryCell == null
+      || (probe.qx != null
+        ? (Math.floor(probe.qx) === entryCell.x && Math.floor(probe.qz) === entryCell.z && laneOk)
+        : (Math.floor(mob.pos.x) === entryCell.x && Math.floor(mob.pos.z) === entryCell.z));
+    if (probe && probePlanned) mob.liquid = { phase: "enter", t: 0, qx: probe.qx, qz: probe.qz };
+    // Plan-arm: the planned entry cell arms on proximity, not on
+    // heading-cone luck — the dry primitives read the column face as a
+    // wall and turn along it while the cone waits for a facing that
+    // may never come. Shaft metering still applies (a full shaft
+    // queues the same way below).
+    let planFull = false;
+    if (!mob.liquid && entryCell && mobCanFloat(mob)) {
+      // Cardinal adjacency only: arming from a diagonal bank cell makes
+      // the enter drive clip the neighbour column's corner on the way
+      // in; standing on the entry cell's own bank face walks straight
+      // in. The route's own predecessor cell is exempt — when the plan
+      // itself enters diagonally, arming there is the planned approach.
+      // (A purely diagonal approach still arms through the probe
+      // gate above — probe point in the entry column.)
+      const pcx = Math.floor(mob.pos.x), pcz = Math.floor(mob.pos.z);
+      // Same row/column as the entry (the approach axis — the lane
+      // gate above already aligned the centre on it), or the route's
+      // own predecessor cell. The centre need not reach the
+      // predecessor cell: the nose disc touches the lid face while
+      // the centre is still a cell short, and the servo will not
+      // stride closer — arming from the axis here is what lets the
+      // enter drive take it from there.
+      const cardinal = pcx === entryCell.x || pcz === entryCell.z
+        || (entryPred !== null && pcx === entryPred.x && pcz === entryPred.z);
+      if (cardinal && laneOk && Math.hypot(entryCell.x + 0.5 - mob.pos.x, entryCell.z + 0.5 - mob.pos.z) < 1.6) {
+        const span = liquidSpanAt(entryCell.x + 0.5, entryCell.z + 0.5, mob.pos.y, mob.h);
+        planFull = peers != null && span != null
+          && liquidShaftLoad(mob, entryCell.x + 0.5, entryCell.z + 0.5, peers) >= liquidShaftCapacity(mob, span);
+        if (!planFull) mob.liquid = { phase: "enter", t: 0, qx: entryCell.x + 0.5, qz: entryCell.z + 0.5 };
+      }
+    }
     // Queue hold: the approach is committable but the shaft is full — keep
     // the goal and keep pressing instead of re-picking away on the stillness
     // clock (the trip below reads this hold). The shaft drains through the
     // regime releases (or the 20 s timeout), so the hold always ends.
-    mob._liquidQueued = openProbe != null && probe == null;
+    mob._liquidQueued = !mob.liquid && ((openProbe != null && probe == null) || planFull);
   } else {
     mob._liquidQueued = false;
   }

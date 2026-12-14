@@ -13,6 +13,8 @@ import { stanceEdge, neighborEdges } from "../../../src/mobs/moves.js";
 import { shoreExitTarget } from "../../../src/mobs/step.js";
 import { scanStep } from "../../../src/mobs/stairs.js";
 import { createTarget } from "../../../src/mobs/targets.js";
+import { liquidColumnSurfaceAt } from "../../../src/mobs/liquidcolumn.js";
+import { navCellPose } from "../../../src/mobs/nav-debug.js";
 
 const FLOAT_CAPS = { walk: true, float: true };
 
@@ -172,6 +174,98 @@ function makeMob(x, y, z) {
   const down = scanStep(mob2);
   assert.ok(down && down.y === 2 && down.sign < 0, `scan: −2 drop offered within maxDrop 3, got ${JSON.stringify(down?.y)}`);
   console.log("PASS tall-step-scan");
+}
+
+// --- column eligibility: every block in a column, and at its surface ------
+// The movements are the shipped ones (bank entry, rise, cruise, exit);
+// the rule under test is only which blocks nav may target wet: a goal in
+// the column segment (any depth) or at its surface matches a wet node of
+// that same surface, never a different segment's surface.
+function buildTallColumn() {
+  resetWorld("over");
+  setDimension("over");
+  for (let x = 0; x <= 12; x++) for (let z = 0; z <= 6; z++) {
+    setBlock(x, 0, z, STONE);
+    if (x <= 4) setBlock(x, 1, z, STONE); // west bank, top at 2
+    if (x === 5) for (let y = 1; y <= 5; y++) setBlock(x, y, z, WATER); // column, surface top 6
+    if (x >= 6) for (let y = 1; y <= 5; y++) setBlock(x, y, z, STONE); // east bank, top at 6
+  }
+}
+for (const by of [1, 3, 4]) {
+  buildTallColumn();
+  setBlock(5, by, 3, STONE); // submerged block at this height of the column
+  assert.equal(liquidColumnSurfaceAt(5, by + 1, 3), 6,
+    `column-eligibility: on-top cell of the y${by} block lies in the surface-6 segment`);
+  const mob = makeMob(2.5, 2, 3.5);
+  const p = planPath(mob, createTarget("block", { x: 5, y: by, z: 3 }), { capabilities: FLOAT_CAPS });
+  assert.ok(p && p.cells.some((c) => c.wet && c.surface === 6),
+    `column-eligibility: the y${by} block in the column is targetable at surface 6`);
+  assert.ok(p.cells.filter((c) => c.wet).every((c) => c.lidded !== true),
+    `column-eligibility: open-column wet cells are never stamped lidded (y${by})`);
+}
+{
+  // Surface block: top face exactly at the column surface (water beside it).
+  buildTallColumn();
+  setBlock(5, 5, 3, STONE); // block top at 6 == surface, water cells beside it
+  assert.equal(liquidColumnSurfaceAt(5, 6, 3), 6,
+    "surface-eligibility: the air cell over a surface block reads surface 6");
+  const mob = makeMob(2.5, 2, 3.5);
+  const p = planPath(mob, createTarget("block", { x: 5, y: 5, z: 3 }), { capabilities: FLOAT_CAPS });
+  assert.ok(p && p.goal.x === 5 && p.goal.y === 6 && p.goal.z === 3,
+    `surface-eligibility: the surface block is targetable on its top, got ${JSON.stringify(p?.goal)}`);
+  // A non-floater targets none of the column blocks wet.
+  buildTallColumn();
+  setBlock(5, 3, 3, STONE);
+  const walker = makeMob(2.5, 2, 3.5);
+  walker.floatCapable = false;
+  assert.equal(planPath(walker, createTarget("block", { x: 5, y: 3, z: 3 }), { capabilities: { walk: true } }), null,
+    "column-eligibility: a non-floater cannot target a mid-column block");
+  console.log("PASS column-eligibility");
+}
+
+// --- slab-sealed segment: the surface above never claims the goal below ---
+{
+  resetWorld("over");
+  setDimension("over");
+  for (let x = 0; x <= 12; x++) for (let z = 0; z <= 6; z++) {
+    setBlock(x, 0, z, STONE);
+    if (x === 5) {
+      for (let y = 1; y <= 6; y++) setBlock(x, y, z, WATER); // lower segment, surface 7 under the slab
+      setBlock(x, 7, z, STONE); // slab sealing the segment
+      for (let y = 8; y <= 11; y++) setBlock(x, y, z, WATER); // upper segment, surface 12
+    } else {
+      for (let y = 1; y <= 11; y++) setBlock(x, y, z, STONE); // banks/walls, tops at 12
+    }
+  }
+  setBlock(5, 3, 3, STONE); // target below the slab
+  assert.equal(liquidColumnSurfaceAt(5, 4, 3), 7,
+    "slab-segment: the goal's segment surface is 7 (under the slab), not 12");
+  const mob = makeMob(8.5, 12, 3.5);
+  assert.equal(planPath(mob, createTarget("block", { x: 5, y: 3, z: 3 }), { capabilities: FLOAT_CAPS }), null,
+    "slab-segment: the upper surface never claims a goal sealed below the slab");
+  console.log("PASS slab-segment-refusal");
+}
+
+// --- lidded column: a block under the lid targets at the drift surface ----
+{
+  resetWorld("over");
+  setDimension("over");
+  for (let x = 0; x <= 14; x++) for (let z = 0; z <= 12; z++) setBlock(x, 0, z, STONE); // ground top 1
+  for (let y = 1; y <= 4; y++) for (let x = 5; x <= 7; x++) setBlock(x, y, 6, WATER); // surface top 5
+  for (let x = 5; x <= 7; x++) setBlock(x, 5, 6, STONE); // lid flush over the surface
+  setBlock(6, 2, 6, STONE); // submerged block under the lid
+  assert.equal(liquidColumnSurfaceAt(6, 3, 6), 5,
+    "lid-eligibility: the under-lid segment surface is 5");
+  const mob = makeMob(3.5, 1, 6.5);
+  const p = planPath(mob, createTarget("block", { x: 6, y: 2, z: 6 }), { capabilities: FLOAT_CAPS });
+  assert.ok(p, "lid-eligibility: the under-lid block is targetable");
+  const wet = p.cells.find((c) => c.wet && c.x === 6 && c.z === 6);
+  assert.ok(wet && wet.surface === 5 && wet.y < floatTargetY(5, mob.h),
+    `lid-eligibility: the route rides the drift under the lid, got ${JSON.stringify(wet)}`);
+  assert.equal(wet.lidded, true, "lid-eligibility: the drift cell is stamped lidded for the volumetric draw");
+  assert.equal(navCellPose(wet, "cube").py, 4.5,
+    "lid-eligibility: the volumetric draw glues to the ceiling cell (surface 5), not the feet cell");
+  console.log("PASS lid-eligibility");
 }
 
 console.log("move-parity.test.mjs: ALL PASS");

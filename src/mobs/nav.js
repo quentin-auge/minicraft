@@ -6,11 +6,11 @@
 // Debug rendering (one rule, see nav-debug.js): 3D strategies draw cubes
 // everywhere; otherwise dry cells draw a floor slab while they hold their
 // level and one green cube per level change on the lower cell (takeoff
-// cell going up, landing cell going down), while wet cells
-// draw a half-height box centred on their liquid surface (cruise, shore,
-// air-exit and water-landing legs alike). Only the unconsumed tail
-// (path.slice(nav.index)) draws, so walked cells disappear as the mob
-// advances.
+// cell going up, landing cell going down) — while wet cells draw
+// volumetric when submerged (a tall liquid-column rise as one volume
+// in its column, a lid drift as full traversed cells under the
+// ceiling) and half-immersed only at a natural surface ride. Only the
+// unconsumed tail draws, so walked cells disappear as the mob advances.
 //
 // Two registries keep the engine generic:
 //   - traversal strategies (this file): how a mob crosses the world.
@@ -36,7 +36,10 @@ import { dirVec, normYaw } from "./corridor.js";
 import { cornerCrossing, VIA_LEAVE_DROP } from "./stairs.js";
 import { ARRIVE_D } from "./roam.js";
 import { mobType } from "./registry.js";
-import { neighborEdges, floatStartStance } from "./moves.js";
+import { neighborEdges, stanceEdge, floatStartStance } from "./moves.js";
+import { liquidColumnSurfaceAt, liquidRideLevelFor, LIQUID_VERT_SCAN } from "./liquidcolumn.js";
+import { navEntryRefY, NAV_LEVEL_EPS } from "./nav-debug.js";
+
 import { contactGoalTiers, targetCells, targetKind, registerTargetKind, createTarget } from "./targets.js";
 
 // Traversal strategy registry (stable keys).
@@ -136,6 +139,14 @@ export const NAV_PROGRESS = 0.05;
 // this much (a route shifted by a push keeps its shape; a detour around
 // a new wall is longer).
 export const NAV_SAME_ROUTE = 1.0;
+// Deep wet goal entry preference: cruising into a deep goal's column at
+// its surface (arriving over the target without ever rising through it)
+// costs this much extra in the search, so a direct column entry into
+// that column — the rise that passes the targeted cell — always wins
+// when one exists. It is a preference, never a ban: with no direct
+// entry the cruise route still plans (wide pools, lidded drifts), and
+// the level-penalty-off retry strips it like every other surcharge.
+export const NAV_DEEP_ENTRY_PENALTY = 1e6;
 // Dynamic replan slice: the per-tick wall-clock budget one mob's suspended
 // search may spend while it keeps walking its current route (the search
 // below resumes next tick, never restarts).
@@ -162,10 +173,16 @@ function cellKey(c) {
 // A planned cell: position plus the traversal regime. Wet nodes (float
 // legs: cruise, entry, air-exit, water landing) carry their liquid
 // surface so the debug overlay can straddle it; dry nodes carry neither.
-// Stable shape — every plan, every strategy, every test.
+// Stable shape — every plan, every strategy, every test. One exception:
+// a lid-drift wet node also carries `lidded: true` (the stamp rides
+// only when true, so ordinary cells keep the exact stable shape).
 function planCell(node) {
   const wet = node.wet === true;
-  return { x: node.x, y: node.y, z: node.z, wet, surface: wet ? (node.surface ?? null) : null };
+  return {
+    x: node.x, y: node.y, z: node.z, wet,
+    surface: wet ? (node.surface ?? null) : null,
+    ...(wet && node.lidded === true ? { lidded: true } : {}),
+  };
 }
 
 function resolveCapabilities(mob, opts = {}) {
@@ -258,25 +275,6 @@ export function peerObstacles(peers, mob) {
   return out;
 }
 
-// Next planned stance above the datum: a nav commit chases a pursuit
-// carrot, not a stance — a mob held back (peers) parks its carrot
-// against the riser face where no body fits (null datum) and the dock
-// starves while the mob grinds. The next rise cell is a real stance
-// the planner guaranteed walkable, whatever holds the mob back.
-// Integer levels only (dry ground walk): fractional float-ride nodes
-// are not steps — steering at one would pull a floater off its plan.
-export function nextNavRiseCell(mob, curCell) {
-  const cells = mob.nav?.path;
-  if (!cells) return null;
-  const up = effStepUp(mob);
-  const from = Math.max(0, mob.nav.index ?? 0);
-  for (let j = from; j < cells.length; j++) {
-    const c = cells[j];
-    if (!Number.isInteger(c.y)) continue;
-    if (c.y > curCell + 1e-3 && c.y - curCell <= up + 1e-3) return c;
-  }
-  return null;
-}
 
 // Minimal binary heap (f, then insertion order): deterministic pops, so
 // two plans over the same world return the same path.
@@ -377,20 +375,38 @@ export function beginSearch(mob, target, opts = {}) {
   // goals drop from every tier (all dropped ⇒ proven, "No path").
   // Surface-anchored and legacy unanchored targets keep the plain
   // tiers: wet arrival at the column surface is the float contract.
-  const swimOk = target?.anchor !== "bed" || !!resolveCapabilities(mob, merged).swim;
+  const swimCapable = !!resolveCapabilities(mob, merged).swim;
+  const swimOk = target?.anchor !== "bed" || swimCapable;
   // A stance is submerged when liquid sits in it or right above it: the
   // on-top tier lands in the liquid itself, the beside tier at the bed
   // block's own level with the column overhead — both unreachable for a
   // floater, whatever the wet XZ match would otherwise accept.
   const submerged = (g) => isLiquid(getBlock(g.x, g.y, g.z)) || isLiquid(getBlock(g.x, g.y + 1, g.z));
+  // Deep-liquid goal eligibility (default tiers only — custom tiers own
+  // their geometry): a targeted liquid cell the terminal ride band
+  // never overlaps (below the drift feet, e.g. the lower cell of a
+  // lidded layer) is only a goal when its own XZ admits a vertical
+  // entry — rising through the cell is the one honest way in. Without
+  // it the goal drops from every tier: proven "No path", never a plan
+  // that cruises over the cell and spins there.
+  const spec = targetKind(target?.key);
+  const defaultTiers = !!spec && !spec.goalTiers && !spec.goalsFor;
+  const srcCells = defaultTiers ? targetCells(target) : [];
+  const goalKept = (g) => {
+    if (swimCapable || !srcCells.length) return true;
+    const src = srcCells.filter((c) =>
+      (c.x === g.x && c.z === g.z && g.y === c.y + 1)
+      || (g.y === c.y && Math.abs(g.x - c.x) + Math.abs(g.z - c.z) === 1));
+    return !src.length || src.some((c) => liquidTargetEligible(mob, c));
+  };
   const tiers = [];
   for (const goalCells of contactGoalTiers(target, mob)) {
-    const kept = swimOk ? goalCells : goalCells.filter((g) => !submerged(g));
+    const kept = (swimOk ? goalCells : goalCells.filter((g) => !submerged(g))).filter(goalKept);
     if (kept.length) tiers.push(kept);
   }
   return {
     mob, target, opts: merged, tiers, tier: 0, tierState: null,
-    plan: null, timedOut: false, capped: false, finished: false,
+    plan: null, timedOut: false, capped: false, finished: false, deepPenaltyOff: false,
     deadlineAt: merged.deadline ?? (merged.maxMs != null ? performance.now() + merged.maxMs : Infinity),
   };
 }
@@ -401,14 +417,123 @@ export function searchStatus(search) {
   return (search.capped || search.timedOut) ? "unknown" : "proven";
 }
 
-// A wet node matches a goal on XZ only when some goal in that column
-// sits at or below the node's surface (a submerged or surface goal the
-// float level legitimately covers). Dry goals above the water — a
-// tread over a pool — are never reached from underneath.
-function wetGoalMatch(node, goalsXZ) {
-  if (node.wet !== true || node.surface == null) return false;
-  const ys = goalsXZ.get(node.x + "," + node.z);
-  return ys != null && ys.some((y) => y <= node.surface + 1e-9);
+// Next planned stance above the datum: a nav commit chases a pursuit
+// carrot, not a stance — a mob held back (peers) parks its carrot
+// against the riser face where no body fits (null datum) and the dock
+// starves while the mob grinds. The next rise cell is a real stance
+// the planner guaranteed walkable, whatever holds the mob back.
+// Integer levels only (dry ground walk): fractional float-ride nodes
+// are not steps — steering at one would pull a floater off its plan.
+export function nextNavRiseCell(mob, curCell) {
+  const cells = mob.nav?.path;
+  if (!cells) return null;
+  const up = effStepUp(mob);
+  const from = Math.max(0, mob.nav.index ?? 0);
+  for (let j = from; j < cells.length; j++) {
+    const c = cells[j];
+    if (!Number.isInteger(c.y)) continue;
+    if (c.y > curCell + 1e-3 && c.y - curCell <= up + 1e-3) return c;
+  }
+  return null;
+}
+
+
+// The surface a goal cell can be reached floating on, or null for a dry
+// goal: the surface the goal kind carries (soak wet slots), else the true
+// surface of the liquid segment the goal cell lies in
+// (liquidcolumn.js liquidColumnSurfaceAt) — every block in a column and
+// every block at its surface is eligible this way, at any depth, because
+// the entry rise passes them all. A wet node matches a goal only on
+// XZ *and* this surface: a column under a lid or below a slab never claims
+// the surface above it. The one rule behind planner matching and arrival.
+function wetSurfaceForGoal(g) {
+  if (g.surface != null) return g.surface;
+  return liquidColumnSurfaceAt(g.x, g.y, g.z);
+}
+
+function wetGoalsByXZ(goalCells) {
+  const map = new Map();
+  for (const g of goalCells) {
+    const s = wetSurfaceForGoal(g);
+    if (s == null) continue;
+    const k = g.x + "," + g.z;
+    if (!map.has(k)) map.set(k, new Set());
+    map.get(k).add(s);
+  }
+  return map;
+}
+
+function wetGoalHit(node, goalsWet) {
+  return node.wet === true && goalsWet.get(node.x + "," + node.z)?.has(node.surface) === true;
+}
+
+// XZs of deep wet goals: goal cells in a liquid segment whose surface
+// stands above the goal level (surface not carried by the goal — soak
+// wet slots ride their own surface and stay out). Rising through the
+// targeted cell is the honest arrival there, so the search prices
+// cruise/support arrivals into these columns at the surface out
+// (NAV_DEEP_ENTRY_PENALTY): entering the column itself wins.
+function deepWetGoalXZs(goalCells) {
+  const deep = new Set();
+  for (const g of goalCells) {
+    if (g.surface != null) continue;
+    const s = liquidColumnSurfaceAt(g.x, g.y, g.z);
+    if (s == null || g.y >= s - 1e-3) continue;
+    deep.add(g.x + "," + g.z);
+  }
+  return deep;
+}
+
+// The targeted cells of a deep wet terminal column: target cells in
+// the terminal's XZ column whose top lies below the surface of the
+// same liquid segment the terminal rides. Empty for dry terminals,
+// surface-level targets, other segments, and targets whose column the
+// route never centers on (soak blocks). The one deep-column read
+// behind the debug cap (wetTerminalCapY) and the crossing arrival
+// (crossedDeepTarget): the aimed cells are the targets — the surface
+// above them is neither targeted nor drawn.
+export function wetDeepTargetCells(target, cell) {
+  if (cell?.wet !== true || cell.surface == null) return [];
+  const out = [];
+  for (const c of targetCells(target)) {
+    if (c.x !== cell.x || c.z !== cell.z) continue;
+    const top = c.y + 1;
+    if (top >= cell.surface - 1e-3) continue;
+    if (liquidColumnSurfaceAt(c.x, top, c.z) !== cell.surface) continue;
+    out.push(c);
+  }
+  return out;
+}
+
+// The level the debug green stops at for a wet terminal cell: the top
+// of the highest deep targeted cell in its column, or null.
+export function wetTerminalCapY(target, cell) {
+  const cells = wetDeepTargetCells(target, cell);
+  return cells.length ? Math.max(...cells.map((c) => c.y + 1)) : null;
+}
+
+// Whether a targeted liquid cell is an honest float goal (see the
+// beginSearch filter): the ride band overlaps the cell (surface and
+// lid-drift traversals), or the cell's XZ admits a vertical entry —
+// a dry neighbour stance at/below the cell top from which stanceEdge
+// enters this column (columnEnter) and the rise passes through the
+// cell. Pure voxel reads plus the one free-move edge rule.
+function liquidTargetEligible(mob, c) {
+  if (!isLiquid(getBlock(c.x, c.y, c.z))) return true;
+  const surface = liquidColumnSurfaceAt(c.x, c.y, c.z);
+  if (surface == null) return true;
+  const ride = liquidRideLevelFor(mob, c.x + 0.5, c.z + 0.5, surface);
+  if (!ride) return true;
+  if (ride.y < c.y + 1 - 1e-3 && ride.y + (mob.h ?? 1) > c.y + 1e-3) return true;
+  const ctx = { mob, canFloat: true, maxDrop: mob.maxDrop ?? 1 };
+  for (const [nx, nz] of [[c.x - 1, c.z], [c.x + 1, c.z], [c.x, c.z - 1], [c.x, c.z + 1]]) {
+    const t = groundBelow(nx + 0.5, c.y + 1, nz + 0.5, LIQUID_VERT_SCAN);
+    if (t == null || t > c.y + 1) continue;
+    if (isLiquid(getBlock(nx, Math.floor(t), nz))) continue;
+    const to = stanceEdge(ctx, { x: nx, y: t, z: nz, wet: false, surface: null }, c.x, c.z);
+    if (to?.wet === true && to.kind === "columnEnter") return true;
+  }
+  return false;
 }
 
 // Prime the current tier (strategy, start cell, radius, heap). Tiers that
@@ -427,18 +552,12 @@ function primeTierSearch(search) {
     const goalCells = capGoals(search.tiers[search.tier], start);
     const goals = new Set(goalCells.map(cellKey));
     // Wet-node match: a floating node rides a fractional level, so its
-    // exact key can never equal an integer goal — match those on XZ
-    // instead, but ONLY a goal at or below the node's surface: a dry
-    // goal high above the water (a tread over a pool) must never be
-    // "reached" by floating underneath it in the same column.
-    const goalsXZ = new Map();
-    for (const g of goalCells) {
-      const k = g.x + "," + g.z;
-      if (!goalsXZ.has(k)) goalsXZ.set(k, []);
-      goalsXZ.get(k).push(g.y);
-    }
+    // exact key can never equal an integer goal — match those on XZ plus
+    // the eligible surface (wetSurfaceForGoal). Dry nodes keep exact.
+    const goalsWet = wetGoalsByXZ(goalCells);
+    const goalsDeep = deepWetGoalXZs(goalCells);
     const moves3D = !!strategy.moves3D;
-    if (goals.has(cellKey(start)) || wetGoalMatch(start, goalsXZ)) {
+    if (goals.has(cellKey(start)) || wetGoalHit(start, goalsWet)) {
       search.plan = { cells: [planCell(start)], goalCells, goal: start, cost: 0, tier: search.tier, moves3D };
       search.timedOut = false;
       search.capped = false;
@@ -460,7 +579,7 @@ function primeTierSearch(search) {
     gScore.set(startKey, 0);
     open.push({ f: heuristic(start, goalCells[0]), g: 0, order: 0, node: start });
     search.tierState = {
-      strategy, ctx, start, goals, goalsXZ, goalCells, moves3D,
+      strategy, ctx, start, goals, goalsWet, goalsDeep, goalCells, moves3D,
       open, gScore, came, order: 1, expanded: 0, budget, maxR2: maxR * maxR,
     };
     return true;
@@ -475,7 +594,7 @@ function primeTierSearch(search) {
 // next tier).
 function stepTierSearch(search, sliceEnd) {
   const ts = search.tierState;
-  const { open, gScore, came, goals, goalsXZ, goalCells, strategy, ctx, start, maxR2 } = ts;
+  const { open, gScore, came, goals, goalsWet, goalsDeep, goalCells, strategy, ctx, start, maxR2 } = ts;
   // Slice/deadline check at the loop top, before any pop: returning
   // suspended after a pop would drop that node (its neighbours would
   // never generate on resume, silently costing optimality). The count
@@ -496,7 +615,7 @@ function stepTierSearch(search, sliceEnd) {
     const cur = open.pop();
     const curKey = cellKey(cur.node);
     if (cur.g > (gScore.get(curKey) ?? Infinity)) continue;
-    if (goals.has(curKey) || wetGoalMatch(cur.node, goalsXZ)) {
+    if (goals.has(curKey) || wetGoalHit(cur.node, goalsWet)) {
       const cells = [];
       let node = cur.node;
       while (node) {
@@ -524,7 +643,24 @@ function stepTierSearch(search, sliceEnd) {
       const rdx = nb.x - start.x, rdz = nb.z - start.z;
       if (rdx * rdx + rdz * rdz > maxR2) continue;
       const nk = cellKey(nb);
-      const g = cur.g + nb.cost;
+      // Deep wet goal columns must be entered, not cruised into at the
+      // surface: a cruise/support arrival into a deep goal XZ at its
+      // surface — or any diagonal wet edge into it, whose corner clip
+      // grazes the neighbour column on the way in — prices out, and so
+      // does becoming wet anywhere else (a dry→wet edge into a
+      // non-goal column: entering the wrong column first, however the
+      // route later doubles back). Cardinal column entries into the
+      // goal column stay free. Dropping the surcharges on the
+      // capped-tier retry strips both (any route beats none).
+      let g = cur.g + nb.cost;
+      if (!search.deepPenaltyOff && nb.wet === true && goalsDeep?.size) {
+        const nkXZ = nb.x + "," + nb.z;
+        const deepHere = goalsDeep.has(nkXZ) && goalsWet.get(nkXZ)?.has(nb.surface) === true;
+        const badArrival = deepHere
+          && (nb.kind === "cruise" || nb.kind === "support" || (nb.x !== cur.node.x && nb.z !== cur.node.z));
+        const wrongEntry = !deepHere && cur.node.wet !== true;
+        if (badArrival || wrongEntry) g += NAV_DEEP_ENTRY_PENALTY;
+      }
       if (g >= (gScore.get(nk) ?? Infinity)) continue;
       gScore.set(nk, g);
       came.set(nk, cur.node);
@@ -550,6 +686,21 @@ export function stepSearch(search, sliceMs = Infinity) {
     if (search.plan) return search;
     const outcome = stepTierSearch(search, sliceEnd);
     if (outcome !== "tier-capped" && outcome !== "tier-proven") return search;
+    // A deep-penalized search can spend its whole node budget expanding
+    // the flat frontier (every f below the first penalized edge's)
+    // without ever reaching the goal: capped is not "no route", it is
+    // "the penalty priced the route out of the budget". Retry the same
+    // tier once with the deep-entry penalty stripped — guided geometric
+    // search finds the cruise route instead of reading unknown forever.
+    // A timed-out tier never retries (its deadline already ruled; soak
+    // slices rely on it), and a retry that caps again finishes unknown.
+    if (outcome === "tier-capped" && !search.deepPenaltyOff) {
+      search.deepPenaltyOff = true;
+      search.capped = false;
+      search.tierState = null;
+      continue;
+    }
+    search.deepPenaltyOff = false;
     search.tierState = null;
     search.tier++;
   }
@@ -679,7 +830,7 @@ export function flushDynamicNavs() {
     // least its geometric bound, so this stays a necessary-condition
     // filter for the better-wake test below.
     const rem = remainingLength(nav);
-    const start = nav.path[Math.min(nav.index ?? 0, nav.path.length - 1)]
+    const start = nav.path[navCellIndex(nav)]
       ?? { x: Math.floor(mob.pos.x), z: Math.floor(mob.pos.z) };
     const goal = nav._dynGoal;
     // Both flags are collected over the whole batch (no early break on
@@ -754,17 +905,20 @@ function firstInvalidCell(mob, cells, from, capabilities) {
 
 function pathStillValid(mob, nav) {
   if (!nav.path?.length) return false;
-  return firstInvalidCell(mob, nav.path, nav.index ?? 0, nav.capabilities) < 0;
+  return firstInvalidCell(mob, nav.path, navCellIndex(nav), nav.capabilities) < 0;
 }
 
 // Route metres from the mob's arc position to the start of path cell
-// `idx` (the imminent-blockage measure).
+// `idx` (the imminent-blockage measure). `idx` is a cell index; the
+// cumulative lengths are point-indexed (routeOf) — `cellPoint` maps
+// the cell to its first point.
 function routeLenTo(nav, idx) {
   const cum = nav.cum;
   if (!cum?.length) return 0;
   const i = Math.max(0, Math.min(cum.length - 2, Math.floor(nav.arc ?? 0)));
   const arcLen = cum[i] + ((nav.arc ?? 0) - i) * (cum[i + 1] - cum[i]);
-  return Math.max(0, (cum[Math.min(idx, cum.length - 1)] ?? 0) - arcLen);
+  const at = nav.cellPoint?.[idx] ?? idx;
+  return Math.max(0, (cum[Math.min(at, cum.length - 1)] ?? 0) - arcLen);
 }
 
 // Swap a validated plan onto the nav, projecting the mob onto the new
@@ -774,6 +928,7 @@ function adoptDynamicPlan(mob, nav, plan) {
   nav.path = plan.cells;
   nav.points = route.points;
   nav.cum = route.cum;
+  nav.cellPoint = route.cellPoint;
   nav.goalCells = plan.goalCells;
   nav.tier = plan.tier ?? 0;
   nav.moves3D = !!plan.moves3D;
@@ -880,7 +1035,7 @@ function serviceDynamicNav(mob) {
     nav._dynImminent = false;
     if (want !== "blocked") nav._dynBetter = false;
     if (want === "blocked") {
-      const bad = firstInvalidCell(mob, nav.path, nav.index ?? 0, nav.capabilities);
+      const bad = firstInvalidCell(mob, nav.path, navCellIndex(nav), nav.capabilities);
       if (bad < 0) {
         // False positive: the route still stands. But the same write may
         // have opened a better way beside it (a flat hole next to a
@@ -895,14 +1050,17 @@ function serviceDynamicNav(mob) {
       nav._dynBlockedAt = bad;
       nav._dynImminent = routeLenTo(nav, bad) < NAV_HOLD_DIST;
       const lastValid = bad - 1;
-      if (lastValid >= (nav.index ?? 0) && nav._dynSkipLocalFor !== bad) {
+      if (lastValid >= navCellIndex(nav) && nav._dynSkipLocalFor !== bad) {
         const ctx = makeCtx(mob, mob.maxDrop ?? 1, null, nav.capabilities);
         const cand = [];
         const hi = Math.min(nav.path.length - 1, bad - 1 + NAV_LOCAL_WINDOW);
         for (let j = bad; j <= hi; j++) {
           const c = nav.path[j];
           if (!c.wet && !ctx.walkable(c.x, c.y, c.z)) continue;
-          cand.push({ x: c.x, y: c.y, z: c.z });
+          // Wet candidates keep their surface: the reconnect match is the
+          // same surface rule as a head plan, never a bare XZ hit.
+          cand.push(c.wet ? { x: c.x, y: c.y, z: c.z, wet: true, surface: c.surface ?? null }
+            : { x: c.x, y: c.y, z: c.z });
         }
         if (cand.length) {
           const startNode = nav.path[lastValid];
@@ -941,7 +1099,7 @@ function serviceDynamicNav(mob) {
       const spliced = joinIdx >= bad
         ? [...nav.path.slice(0, bad), ...plan.cells.slice(1), ...nav.path.slice(joinIdx + 1)]
         : null;
-      if (spliced && pathStillValid(mob, { path: spliced, index: nav.index ?? 0, capabilities: nav.capabilities })) {
+      if (spliced && pathStillValid(mob, { path: spliced, index: navCellIndex(nav), capabilities: nav.capabilities })) {
         finishDynAdoption(mob, nav, {
           cells: spliced, goalCells: nav.goalCells, goal: plan.goal,
           tier: nav.tier ?? 0, moves3D: nav.moves3D, cost: plan.cost,
@@ -1002,6 +1160,7 @@ export function assignNav(mob, target, opts = {}, preplanned = null) {
     path: plan.cells,
     points: route.points,
     cum: route.cum,
+    cellPoint: route.cellPoint,
     goalCells: plan.goalCells,
     tier: plan.tier ?? 0,
     moves3D: !!plan.moves3D,
@@ -1043,10 +1202,11 @@ export function assignNav(mob, target, opts = {}, preplanned = null) {
 // width plus one snout of the final goal cell, at the goal level.
 const END_REACH = 0.75;
 function reachedEnd(mob, nav) {
+  if (isDeepLiquidTerminal(nav)) return false;
   const g = nav.path[nav.path.length - 1];
   if (!g) return false;
-  if (nav.index < nav.path.length - 2) return false;
-  if (Math.abs(mob.pos.y - goalRefY(g)) > 0.5) return false;
+  if (navCellIndex(nav) < nav.path.length - 2) return false;
+  if (Math.abs(mob.pos.y - goalRefY(mob, g)) > 0.5) return false;
   const reach = (mob.hw ?? 0.3) + END_REACH;
   const dx = mob.pos.x - (g.x + 0.5), dz = mob.pos.z - (g.z + 0.5);
   return dx * dx + dz * dz <= reach * reach;
@@ -1065,7 +1225,7 @@ export function navUnstick(mob, peers = null) {
   if (reachedEnd(mob, nav)) { clearNav(mob); return true; }
   nav.unstuck = (nav.unstuck ?? 0) + 1;
   if (nav.unstuck > NAV_UNSTICK_MAX) { clearNav(mob); return false; }
-  const next = nav.path[Math.min(nav.path.length - 1, nav.index + 1)];
+  const next = nav.path[Math.min(nav.path.length - 1, navCellIndex(nav) + 1)];
   if (next) nav.avoid = [...(nav.avoid ?? []), { x: next.x + 0.5, z: next.z + 0.5, r: 0.45 }];
   const caps = { capabilities: nav.capabilities, ...(nav.caps ?? {}) };
   const obstacles = [...peerObstacles(peers, mob), ...(nav.avoid ?? [])];
@@ -1076,6 +1236,7 @@ export function navUnstick(mob, peers = null) {
   nav.path = plan.cells;
   nav.points = route.points;
   nav.cum = route.cum;
+  nav.cellPoint = route.cellPoint;
   nav.goalCells = plan.goalCells;
   nav.tier = plan.tier ?? 0;
   nav.moves3D = !!plan.moves3D;
@@ -1111,14 +1272,38 @@ export function clearNav(mob) {
 // is 3D: a staircase descends, so the level is part of the line and of its
 // length. A spiral folds back on itself in plan (two legs share the same
 // footprint one floor apart), and only the level tells them apart.
+//
+// A tall wet transition expands to two points in the target cell: the
+// entry point (target XZ at the entry feet level, navEntryRefY — where
+// the body physically enters the liquid) and the ride point (target XZ
+// at the float feet level). The mob walks flat into the column, then
+// the line rises inside it — pursuit and projection read the entry
+// point, never a diagonal shortcut up the column face. Every point
+// tags its path cell (`cell`); `cellPoint[i]` is the first point index
+// of path cell i. `nav.index` is a point index; cell-indexed reads go
+// through navCellIndex (one converter, below).
 function routeOf(cells) {
-  const points = cells.map((c) => ({ x: c.x + 0.5, z: c.z + 0.5, y: c.y }));
+  const points = [];
+  const cellPoint = [];
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i];
+    if (i > 0 && c.wet === true) {
+      const ref = navEntryRefY(cells[i - 1], c, null);
+      const top = c.surface ?? c.y;
+      if (ref != null && top != null && Math.abs(top - ref) > 1 + NAV_LEVEL_EPS) {
+        cellPoint[i] = points.length;
+        points.push({ x: c.x + 0.5, z: c.z + 0.5, y: ref, cell: i });
+      }
+    }
+    if (cellPoint[i] == null) cellPoint[i] = points.length;
+    points.push({ x: c.x + 0.5, z: c.z + 0.5, y: c.y, cell: i });
+  }
   const cum = [0];
   for (let i = 0; i + 1 < points.length; i++) {
     cum.push(cum[i] + Math.hypot(points[i + 1].x - points[i].x, points[i + 1].z - points[i].z,
       (points[i + 1].y ?? 0) - (points[i].y ?? 0)));
   }
-  return { points, cum, length: cum[cum.length - 1] ?? 0 };
+  return { points, cum, length: cum[cum.length - 1] ?? 0, cellPoint };
 }
 
 function segLen(pts, i) {
@@ -1127,25 +1312,65 @@ function segLen(pts, i) {
   return Math.hypot(b.x - a.x, b.z - a.z, (b.y ?? 0) - (a.y ?? 0));
 }
 
-// Goal level for the arrival checks: the goal's own level, or the liquid
-// surface for a water goal — a floating mob rides surface − h/3, so the
-// integer cell level would never read reached (and a found plan would
-// wedge instead of arriving). Soak goals carry their exact surface;
-// generic liquid goals scan up to the top of the column, so those read at
-// their true surface too.
-function goalRefY(g) {
-  if (g.surface != null) return g.surface;
-  if (!isLiquid(getBlock(g.x, g.y, g.z))) return g.y;
-  let top = g.y + 1, by = g.y + 1;
-  for (let n = 0; n < 32 && isLiquid(getBlock(g.x, by, g.z)); n++, by++) top = by + 1;
-  return top;
+// Goal level for the arrival checks: the goal's own level, or the ride
+// level of its eligible liquid surface (wetSurfaceForGoal — the same
+// read that matched the wet node — through liquidRideLevelFor: the
+// natural float level, or the lid drift below it). Arrival reads the
+// level the body actually rides at the terminal stance; keying it to
+// the surface made every lidded arrival unreachable (the drift sits
+// ~a body height below the surface, outside every tolerance) and the
+// mob spun on its goal cell forever.
+function goalRefY(mob, g) {
+  const surface = wetSurfaceForGoal(g);
+  if (surface == null) return g.y;
+  return liquidRideLevelFor(mob, g.x + 0.5, g.z + 0.5, surface)?.y ?? surface;
+}
+
+// Deep wet arrival: crossing the targeted cell itself is the
+// objective — the body centre reaches the cell's centre while the body
+// still overlaps the cell, mid-rise, and the nav ends that tick (the
+// shadow runs under the liquid regime too, so the stop is immediate,
+// not at the surface above). A body already above the cell (spawned
+// or cruised over it at the surface) never reads crossed — the
+// surface arrival below owns those.
+function crossedDeepTarget(mob, nav) {
+  const term = nav.path[nav.path.length - 1];
+  if (term?.wet !== true) return null;
+  const cells = wetDeepTargetCells(nav.target, term);
+  if (!cells.length) return null;
+  const hw = mob.hw ?? 0.3;
+  const midY = mob.pos.y + (mob.h ?? 1) / 2;
+  for (const c of cells) {
+    if (midY < c.y + 0.5 || mob.pos.y >= c.y + 1) continue;
+    if (mob.pos.x + hw <= c.x || mob.pos.x - hw >= c.x + 1) continue;
+    if (mob.pos.z + hw <= c.z || mob.pos.z - hw >= c.z + 1) continue;
+    return c;
+  }
+  return null;
+}
+
+// Deep liquid terminal: the route ends in a wet cell whose targeted
+// cells include liquid (an aimed water block mid-column). Passing
+// over it at the surface is NOT an arrival — only crossing the
+// targeted cell is (crossedDeepTarget above) — so every surface-based
+// arrival read below stands down for these plans. A solid submerged
+// block keeps the surface contract: the body can never cross its cell.
+function isDeepLiquidTerminal(nav) {
+  const term = nav.path?.[nav.path.length - 1];
+  if (term?.wet !== true) return false;
+  return wetDeepTargetCells(nav.target, term)
+    .some((c) => isLiquid(getBlock(c.x, c.y, c.z)));
 }
 
 // Arrived: the mob stands on one of the target blocks — its centre is
-// over the goal cell, at the goal level.
+// over the goal cell, at the goal level. A deep wet terminal first:
+// crossing the targeted cell ends the plan before the surface reads.
 function arrivedAtGoal(mob, nav) {
+  const crossed = crossedDeepTarget(mob, nav);
+  if (crossed) return crossed;
+  if (isDeepLiquidTerminal(nav)) return null;
   for (const g of nav.goalCells) {
-    if (Math.abs(mob.pos.y - goalRefY(g)) > 0.5) continue;
+    if (Math.abs(mob.pos.y - goalRefY(mob, g)) > 0.5) continue;
     const dx = mob.pos.x - (g.x + 0.5);
     const dz = mob.pos.z - (g.z + 0.5);
     if (Math.abs(dx) <= 0.5 && Math.abs(dz) <= 0.5) return g;
@@ -1165,11 +1390,12 @@ function arrivedAtGoal(mob, nav) {
 // body over that neighbour is not an arrival — the mob still has to walk
 // the last step to touch the block.
 function pressedAtGoal(mob, nav) {
+  if (isDeepLiquidTerminal(nav)) return null;
   if ((nav.tier ?? 0) !== 0) return null;
-  if (nav.index < nav.path.length - 2) return null;
+  if (navCellIndex(nav) < nav.path.length - 2) return null;
   const reach = (mob.hw ?? 0.3) + 0.5;
   for (const g of nav.goalCells) {
-    if (Math.abs(mob.pos.y - goalRefY(g)) > 0.5) continue;
+    if (Math.abs(mob.pos.y - goalRefY(mob, g)) > 0.5) continue;
     const dx = mob.pos.x - (g.x + 0.5);
     const dz = mob.pos.z - (g.z + 0.5);
     if (dx * dx + dz * dz <= reach * reach) return g;
@@ -1185,7 +1411,7 @@ function pressedAtGoal(mob, nav) {
 // cell reads as contact (the target definition), not as a stall.
 function pressedAtSide(mob, nav) {
   if ((nav.tier ?? 0) === 0) return null;
-  if (nav.index < nav.path.length - 2) return null;
+  if (navCellIndex(nav) < nav.path.length - 2) return null;
   const kind = targetKind(nav.target?.key);
   // Default tiers only: the side goals are the lateral neighbours of the
   // target blocks, so a goal cell maps back to its block. A custom
@@ -1194,7 +1420,7 @@ function pressedAtSide(mob, nav) {
   const near = [];
   const reach = (mob.hw ?? 0.3) + 0.6;
   for (const g of nav.goalCells) {
-    if (Math.abs(mob.pos.y - goalRefY(g)) > 0.5) continue;
+    if (Math.abs(mob.pos.y - goalRefY(mob, g)) > 0.5) continue;
     const dx = mob.pos.x - (g.x + 0.5);
     const dz = mob.pos.z - (g.z + 0.5);
     if (dx * dx + dz * dz <= reach * reach) near.push(g);
@@ -1360,7 +1586,7 @@ export function navOnPath(mob, x, z, radius = 1.2) {
   const nav = mob?.nav;
   if (!nav) return true;
   const r2 = radius * radius;
-  for (let i = nav.index; i < nav.path.length; i++) {
+  for (let i = navCellIndex(nav); i < nav.path.length; i++) {
     const c = nav.path[i];
     const dx = c.x + 0.5 - x, dz = c.z + 0.5 - z;
     if (dx * dx + dz * dz <= r2) return true;
@@ -1435,12 +1661,24 @@ function publishNavCommit(mob, tx, tz, extra = {}) {
   return true;
 }
 
-// The planned index clamped onto the route (the one clamp behind
+// The path-cell index `nav.index` (a point index on the planned line,
+// see routeOf) currently sits in: the point's `cell` tag. The one
+// converter behind every cell-indexed read (path slices, goal checks,
+// fall detection); point-indexed reads (projection window, arc math)
+// use `nav.index` raw. A nav without points (hand-built stubs) reads
+// the index as the cell directly.
+export function navCellIndex(nav) {
+  if (!nav?.path?.length) return 0;
+  const raw = Math.max(0, nav.index ?? 0);
+  const tagged = nav.points?.[raw]?.cell;
+  return Math.max(0, Math.min(tagged ?? raw, nav.path.length - 1));
+}
+
+// The planned cell index clamped onto the route (the one clamp behind
 // every remaining-tail read: shadow projection, fall detection,
 // liquid-drive steering).
 export function navIndex(nav) {
-  if (!nav?.path?.length) return 0;
-  return Math.max(0, Math.min(nav.path.length - 1, nav.index ?? 0));
+  return navCellIndex(nav);
 }
 
 // The planned cell the shadow projection currently reads (null with
@@ -1463,6 +1701,20 @@ export function navAheadCell(mob) {
     if (c.x !== Math.floor(mob.pos.x) || c.z !== Math.floor(mob.pos.z)) return c;
   }
   return path[path.length - 1];
+}
+
+// The first remaining wet cell of the route: the column the plan
+// enters and rises in. The liquid drive's commitment read — arming
+// and the enter aim belong to this column, never to whatever tall
+// liquid a heading cone happens to touch first. Null when the route
+// holds no wet cell ahead.
+export function navEntryCell(mob) {
+  const path = mob.nav?.path;
+  if (!path?.length) return null;
+  for (let i = navCellIndex(mob.nav); i < path.length; i++) {
+    if (path[i].wet === true) return path[i];
+  }
+  return null;
 }
 
 // World point a plan-guided drive steers at: the shadow pursuit point
@@ -1603,8 +1855,16 @@ export function navShadow(mob) {
   }
   const proj = projectPath(nav, mob.pos);
   if (!proj) {
-    clearNav(mob);
-    return false;
+    // A deep liquid terminal never ends by fiat here either: a
+    // single-cell plan spawned at the surface over the aimed column
+    // has no line to project onto, but the nav stays until the
+    // crossing (or the stall net gives up).
+    if (!isDeepLiquidTerminal(nav)) {
+      clearNav(mob);
+      return false;
+    }
+    nav.steer = null;
+    return true;
   }
   nav.index = Math.max(0, Math.min(nav.points.length - 2, Math.floor(proj.arc)));
   nav.arc = proj.arc;
@@ -1750,6 +2010,7 @@ export function navTick(mob, dt, supported, floating, peers = null) {
       nav.path = plan.cells;
       nav.points = route.points;
       nav.cum = route.cum;
+      nav.cellPoint = route.cellPoint;
       nav.goalCells = plan.goalCells;
       nav.tier = plan.tier ?? 0;
       nav.moves3D = !!plan.moves3D;

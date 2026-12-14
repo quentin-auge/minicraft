@@ -19,15 +19,22 @@
 // draws a half-height 1x0.5x1 green box centred on its liquid surface —
 // half above, half below — the same read as a shore drop; when the leg
 // enters or transfers between surfaces more than a block apart (a
-// liquid-column rise), the whole rise additionally draws as a 'vol' in
-// the target column, between the entry level and the surface, under
-// the surface box. Float never draws at its (submerged) feet level.
+// liquid-column rise), it draws instead as a single 'vol' in the target
+// column, between the entry level and the surface — the column only,
+// no surface box capping it. Submerged movement always draws
+// volumetric: a tall span is 'vol' even on a lid drift (`lidded` wet
+// cell under a ceiling — the climbed pillar, never collapsed to the
+// ceiling cube), and a short lid-drift leg draws as a full 'cube'
+// filling its traversed cell — never the half-immersed box straddling
+// the lid above it. Only a natural surface ride reads 'surf'. Float
+// never draws at its (submerged) feet level except by that lidded
+// cube alignment.
 // A legacy wet cell with no surface falls back to its feet level. The
 // first cell of a tail has no predecessor: a wet start deep in a column
 // reads its rise from the mob's real feet level when the caller passes
 // it (`startY`), so the initial climb draws too.
 //
-// Consumption: only the remaining path draws — path.slice(nav.index) — so
+// Consumption: only the remaining path draws (remainingNavCells) — so
 // green cells disappear as the mob walks them. Pre-planned legs with no nav
 // yet (soak queue legs) draw whole, with the same rule.
 //
@@ -64,7 +71,18 @@ export function navCellPose(c, kind, span = null) {
       px: c.x + 0.5, py: (span.lo + span.hi) / 2, pz: c.z + 0.5,
     };
   }
-  if (kind === "cube") return { cube: true, px: c.x + 0.5, py: c.y + 0.5, pz: c.z + 0.5 };
+  // The cube fills the cell the stance sits in: integer dry levels
+  // read c.y exactly; fractional float rides align to their feet
+  // cell instead of floating at the fractional y. A lid drift is the
+  // exception: its ride sits a body-height below the ceiling (feet
+  // cell at the segment bottom), while the body traverses the cell
+  // directly under the lid — the segment surface minus one.
+  if (kind === "cube") {
+    const py = c.lidded === true && c.surface != null
+      ? c.surface - 0.5
+      : Math.floor(c.y) + 0.5;
+    return { cube: true, px: c.x + 0.5, py, pz: c.z + 0.5 };
+  }
   if (kind === "surf") {
     const s = c.surface ?? c.y;
     return {
@@ -85,21 +103,41 @@ export function nextNavCap(cap, need) {
   return Math.min(next, NAV_OVERLAY_MAX);
 }
 
+// The feet level at which a wet cell is entered from its predecessor:
+// the predecessor's own stance reference (its surface when wet, its
+// level when dry), or the caller's start level for a tail head with no
+// predecessor. The one entry read behind both the debug span below and
+// the planned-line expansion in nav.js (routeOf) — a wet transition
+// enters the target column at this level, then rises to its ride.
+export function navEntryRefY(prev, cur, startRef = null) {
+  if (!prev) return startRef;
+  if (prev.wet !== true) return prev.y;
+  // A lidded predecessor is entered at its drift ride, not its surface,
+  // when the leg changes segment: the body rides a body-height below
+  // the lid segment surface, and the rise into the next column starts
+  // there (span + expansion read the real climb, e.g. a +1 surface past
+  // a lid end is still a tall rise from the drift). Within the same
+  // segment the entry stays at the surface (a flat drift spans nothing
+  // and reads its traversed cube).
+  if (prev.lidded === true && cur?.surface !== prev.surface) return prev.y;
+  return prev.surface ?? prev.y;
+}
+
 // The vertical span a cell draws as a volume, or null. One rule for
 // every regime, measured between the two stance references of the leg
 // (dry `y`, wet `surface`): a wet cell spans from its entry reference
-// (the predecessor's level/surface, or the caller's start level for a
-// tail head) to its own surface; a dry cell spans a takeoff up to the
-// next cell, a landing down from the predecessor, or a fall out of
+// (navEntryRefY) to its own surface; a dry cell spans a takeoff up to
+// the next cell, a landing down from the predecessor, or a fall out of
 // water down from the exited surface. A shore hop landing at the
 // surface spans nothing (flat), exactly like a hold.
-export function navCellSpan(prev, cur, next = null, startRef = null) {
+export function navCellSpan(prev, cur, next = null, startRef = null, goalCapY = null) {
   if (cur?.wet === true) {
-    const top = cur.surface ?? cur.y;
-    if (top == null) return null;
-    let ref = null;
-    if (prev) ref = prev.wet === true ? (prev.surface ?? prev.y) : prev.y;
-    else if (startRef != null) ref = startRef;
+    const surface = cur.surface ?? cur.y;
+    if (surface == null) return null;
+    // A deep wet terminal stops at the targeted cell's top, not at the
+    // surface above it (callers pass the cap for the last cell only).
+    const top = goalCapY != null && goalCapY < surface ? goalCapY : surface;
+    const ref = navEntryRefY(prev, cur, startRef);
     if (ref == null || Math.abs(top - ref) <= NAV_LEVEL_EPS) return null;
     return { lo: Math.min(ref, top), hi: Math.max(ref, top) };
   }
@@ -131,11 +169,14 @@ export function navCellSpan(prev, cur, next = null, startRef = null) {
 // 'vol' for the same legs taller than one block (the full jump/drop
 // height, stretched on that same lower cell) and for liquid-column
 // rises/drops between surfaces farther than a block apart;
-// 'surf' for every wet cell, plus a 'vol' visit under it for a tall
-// rise/drop (eachNavKind emits both, so the surface box always draws);
+// 'surf' for every other wet cell (a tall wet rise reads 'vol' alone —
+// the column, with no surface box capping it; a lidded wet cell reads
+// 'cube' — its full traversed cell under the ceiling);
 // 'slab' otherwise, including a dry landing
 // out of water at the exited surface level (the shore hop reads flat —
-// only a fall below the surface reads as a drop).
+// only a fall below the surface reads as a drop). Wet precedence is
+// span first (tall = 'vol', lidded or not), then lidded 'cube', then
+// the surface-ride 'surf'.
 // prev null (first cell) reads slab unless it is wet (surf) or itself
 // takes off upward (cube/vol, by the next-cell rule).
 export function navCellKind(prev, cur, moves3D, next = null, startRef = null, span = undefined) {
@@ -144,18 +185,32 @@ export function navCellKind(prev, cur, moves3D, next = null, startRef = null, sp
   // cell); callers that only need the kind let it derive here.
   const s = span === undefined ? navCellSpan(prev, cur, next, startRef) : span;
   if (cur?.wet === true) {
-    return s && s.hi - s.lo > 1 + NAV_LEVEL_EPS ? "vol" : "surf";
+    // One wet rule: submerged movement draws volumetric, surface
+    // movement half-immersed. A tall span is the column volume even
+    // under a lid (the climbed pillar); a short/none span on a lid
+    // drift is the full traversed cell under the ceiling ('cube'),
+    // never the half-immersed box straddling the lid above it; only
+    // a natural surface ride reads 'surf'.
+    if (s && s.hi - s.lo > 1 + NAV_LEVEL_EPS) return "vol";
+    if (cur.lidded === true) return "cube";
+    return "surf";
   }
   if (!s) return "slab";
   return s.hi - s.lo > 1 + NAV_LEVEL_EPS ? "vol" : "cube";
 }
 
 // The unconsumed tail of a latched plan: cells behind the mob are gone.
-// Pure slice — callers draw exactly this.
+// Pure slice — callers draw exactly this. `nav.index` is a point index
+// on the planned line (nav.js); the point's `cell` tag is the path
+// index it sits in — a wet entry expands to two points in one cell, so
+// the tag, not the raw index, slices the cells. A nav without points
+// (hand-built stubs) reads the index as the cell directly.
 export function remainingNavCells(mob) {
   const path = mob?.nav?.path;
   if (!path || !path.length) return [];
-  const i = Math.max(0, Math.min(mob.nav.index ?? 0, path.length));
+  const raw = Math.max(0, mob.nav.index ?? 0);
+  const tagged = mob.nav.points?.[raw]?.cell;
+  const i = Math.max(0, Math.min(tagged ?? raw, path.length));
   return path.slice(i);
 }
 
@@ -165,25 +220,28 @@ export function remainingNavCells(mob) {
 // its predecessor (step-down landing, shore hop) and its successor (the
 // step-up takeoff cube sits on this cell, so the lookahead rides along).
 // A wet cell whose leg rises/drops more than a block between surfaces
-// visits twice: 'vol' for the column span, then 'surf' for the surface
-// box on top. opts.startY (the mob's real feet level) only seeds the
-// span of a wet first cell — a tail head with no predecessor.
+// visits once as 'vol' — the column span alone. opts.startY (the mob's
+// real feet level) only seeds the span of a wet first cell — a tail
+// head with no predecessor. opts.goalCapY (the top of the targeted
+// cell, last cell only) caps a wet terminal's span there instead of at
+// its surface — and reads 'vol' even when that span is a block or
+// less, so no surface box caps the aimed column.
 export function eachNavKind(cells, moves3D, visit, opts = {}) {
   let prev = null;
   for (let i = 0; i < cells.length; i++) {
     const c = cells[i];
     const next = cells[i + 1] ?? null;
     const startRef = i === 0 ? (opts.startY ?? null) : null;
-    const span = navCellSpan(prev, c, next, startRef);
-    const kind = navCellKind(prev, c, moves3D, next, startRef, span);
+    const capY = i === cells.length - 1 ? (opts.goalCapY ?? null) : null;
+    const span = navCellSpan(prev, c, next, startRef, capY);
+    let kind = navCellKind(prev, c, moves3D, next, startRef, span);
+    if (capY != null && c?.wet === true && span && span.hi - span.lo > NAV_LEVEL_EPS) kind = "vol";
     visit(kind, c, span);
-    if (kind === "vol" && c?.wet === true) visit("surf", c, null);
     prev = c;
   }
 }
 
-// Instance count for a set of cells (every visit, not every cell: a
-// tall wet rise draws its column volume plus its surface box). Both
+// Instance count for a set of cells (one visit per cell). Both
 // overlays size their instanced mesh through this one count.
 export function countNavVisits(cells, moves3D, opts = {}) {
   let need = 0;

@@ -25,7 +25,7 @@ import { effectiveLiquidAnchor, resolveLiquidAim } from "../core/blocks.js";
 import { pickMob } from "./pick.js";
 import { setGreenPaint } from "./paint.js";
 import { allMobs } from "./registry.js";
-import { assignNav, clearNav } from "./nav.js";
+import { assignNav, clearNav, wetTerminalCapY } from "./nav.js";
 import { dim } from "../core/store.js";
 import { toast } from "../world/portals.js";
 import {
@@ -186,16 +186,21 @@ function drawBox() {
 function refreshOverlay() {
   if (!overlay) return;
   const { box, path } = overlayContent();
-  // Instance need counts visits, not cells: a tall wet rise draws its
-  // column volume plus its surface box (two instances, one cell).
-  const need = countNavVisits(path, !state.pathFlat, { startY: state.mob?.pos.y ?? null });
+  // A deep wet terminal stops its green at the targeted cell's top,
+  // not at the surface above it (nav.js wetTerminalCapY).
+  const termCell = path[path.length - 1] ?? null;
+  const goalCapY = state.mob?.nav && termCell ? wetTerminalCapY(state.mob.nav.target, termCell) : null;
+  const drawOpts = { startY: state.mob?.pos.y ?? null, goalCapY };
+  // Instance need counts visits (one per cell: a tall wet rise draws
+  // its column volume alone).
+  const need = countNavVisits(path, !state.pathFlat, drawOpts);
   ensureCapacity(need);
   // The mob's feet level joins the signature: a deep-submerged start
   // draws its remaining rise, which shrinks as the mob climbs in place
   // (same cells, same checksum — only the level moves).
   const sig = `${state.phase}|${path.length}|${state.pathFlat ? "flat" : "cube"}`
     + `|${box ? `${box.lo.x},${box.lo.y},${box.lo.z},${box.hi.x},${box.hi.y},${box.hi.z}` : "none"}`
-    + `|${state.aimHalf}`
+    + `|${state.aimHalf}|cap=${goalCapY}`
     + `|${cellChecksum(path)}|${state.mob ? Math.floor(state.mob.pos.y) : ""}`;
   if (sig === signature) return;
   signature = sig;
@@ -212,7 +217,7 @@ function refreshOverlay() {
     if (p.cube) m.makeTranslation(p.px, p.py, p.pz);
     else { m.makeScale(p.sx, p.sy, p.sz); m.setPosition(p.px, p.py, p.pz); }
     overlay.setMatrixAt(n++, m);
-  }, { startY: state.mob?.pos.y ?? null });
+  }, drawOpts);
   overlay.count = n;
   overlay.instanceMatrix.needsUpdate = true;
   overlay.visible = n > 0;

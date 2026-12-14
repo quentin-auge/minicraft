@@ -23,6 +23,7 @@ import { WALL_ALLOW } from "./collide.js";
 import {
   liquidDriftLevelAt, liquidLandingBelow, liquidLiddedRideAt,
   liquidSurfaceTopAt, floatRideTargetY, liquidOverlapAt, bodyClearOfLiquid, liquidExitClear,
+  liquidRideTargetY, liquidLidTargetAt, liquidGrazeHeight, liquidFootprintLidded,
 } from "./liquidcolumn.js";
 
 // Base stride speed straight from master's pig/cow walk; the divisor slows
@@ -294,6 +295,19 @@ export function aabbIntersectsSolid(px, py, pz, hw, h) {
       if (mobExtraSolid && mobExtraSolid(bx, by, bz)) return true;
       }
   return false;
+}
+
+// A pose that is legal only under the lid graze: it intersects rock at
+// full height but clears at the graze height — a drift ride pressed
+// against a ceiling cell by construction. The straddle at a lid end
+// (footprint still spanning the lid cell while the nose already reads
+// the open column beyond it) is exactly this pose, and every surface
+// based lid read misses it (the footprint scan finds the taller
+// neighbouring segment). Fits keyed on this read the graze height for
+// such a pose instead of refusing every stride out from under the lid.
+export function lidGrazeLegalAt(px, py, pz, hw, h) {
+  return aabbIntersectsSolid(px, py, pz, hw, h)
+    && !aabbIntersectsSolid(px, py, pz, hw, liquidGrazeHeight(h));
 }
 
 // Worst body-vs-rock overlap depth (max intersection volume over the
@@ -582,6 +596,10 @@ export function supportCellAt(mob, x, z, fromCell, upMax = null) {
     const dy = g - fromCell;
     if (dy >= -maxDrop - 1e-3 && dy <= up + 1e-3
       && !isLiquid(getBlock(Math.floor(x), Math.floor(g), Math.floor(z)))
+      // A dry stance is a dry body: liquid overlapping the body over a
+      // dry feet cell (a thin layer over a bed pocket) reads floating
+      // in execution, so the datum must not shadow the wet volume.
+      && liquidSurface(x, g + 0.01, z, mob.hw, mob.h) == null
       && !aabbIntersectsSolid(x, g + 0.01, z, mob.hw, mob.h)
       && centerHeadroom(x, g + 0.01, z, mob.h)) {
       return { cell: g, y: g + 0.01, dry: true };
@@ -1279,6 +1297,7 @@ export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = 
     // over a real landing (pools drain like columns, no drop limit).
     let y = mob.pos.y;
     let floatStep = false;
+    let destLidded = false;
     if (floatDrive && mob.liquid == null) {
       const fl = floatLevelAt(mob, nx, nz, mob.pos.y);
       if (fl) {
@@ -1301,6 +1320,7 @@ export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = 
       if (fl) {
         y = fl.y;
         floatStep = true;
+        destLidded = fl.y < floatTargetY(fl.surface, mob.h) - 1e-3;
       } else if (destWet) {
         floatStep = true;
       } else if (liquidLandingBelow(mob, nx, nz, mob.pos.y) != null) {
@@ -1316,20 +1336,47 @@ export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = 
     // hull straddles the lid column) steps at the current level and rises
     // once clear. Without it the stride would clip the lid mid-move.
     // Pose-at-ride only under the regime; legacy reads the ride directly.
+    // The lid graze height (liquidcolumn LID_GRAZE) applies only to an
+    // actual drift pose — destination drift, or the current ride
+    // already drifting under a lid: a drift top-grazes the ceiling
+    // cell by construction, and full-height reads would refuse every
+    // stride of a legal drift. Everywhere else the fit stays exact.
     const gx = nx + Math.sin(yaw) * noseAlong, gz = nz + Math.cos(yaw) * noseAlong;
+    // The nose reaches the lid cell before the centre does: a drift
+    // ride at the nose destination counts as lidded too.
+    if (mob.liquid != null && !destLidded) {
+      const nfl = liquidDriftLevelAt(mob, gx, gz, mob.pos.y);
+      destLidded = nfl != null && nfl.y < floatTargetY(nfl.surface, mob.h) - 1e-3;
+    }
+    // No dest graze-legal read: the graze shaves the top band, so any
+    // pose whose only overlap is a top sliver against a side wall
+    // would read graze-legal too — entering a graze pose by translation
+    // stays governed by the drift reads above. The graze-legal read
+    // below (current pose only) lets a body already in a drift pose
+    // stride out of it at the graze height instead of freezing.
     if (floatStep) {
-      const fitAt = (yy) => !aabbIntersectsSolid(nx, yy, nz, hw, mob.h)
-        && !aabbIntersectsSolid(gx, yy, gz, nr, mob.h);
+      // Current-pose lidded read: the lid target scans body+nose discs,
+      // so a nose already reaching into the lid cell counts even when
+      // the centre column is still dry bank (its ride reads natural).
+      // Tail overlap counts too: at a tunnel mouth the centre has
+      // crossed onto dry bank while the body footprint still spans
+      // the lid-capped water cell behind it.
+      const nowLidded = mob.liquid != null
+        && (liquidLidTargetAt(mob, yaw) != null || liquidFootprintLidded(mob)
+          || lidGrazeLegalAt(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h));
+      const hEff = (destLidded || nowLidded) ? liquidGrazeHeight(mob.h) : mob.h;
+      const fitAt = (yy) => !aabbIntersectsSolid(nx, yy, nz, hw, hEff)
+        && !aabbIntersectsSolid(gx, yy, gz, nr, hEff);
       if (!fitAt(mob.pos.y)) return false;
       if (!fitAt(y)) y = mob.pos.y;
-      if (centerHeadroom(nx, y, nz, mob.h)) return true;
+      if (centerHeadroom(nx, y, nz, hEff)) return true;
       // Contact slide: an already-touching floating hull may hold its line
       // or ease off the contact, never deepen it.
-      const cur = bodyOverlapDepth(mob.pos.x, y, mob.pos.z, hw, mob.h);
+      const cur = bodyOverlapDepth(mob.pos.x, y, mob.pos.z, hw, hEff);
       if (cur <= 1e-9) return false;
-      const cand = bodyOverlapDepth(nx, y, nz, hw, mob.h);
+      const cand = bodyOverlapDepth(nx, y, nz, hw, hEff);
       if (cand > cur + 1e-9) return false;
-      return centerHeadroom(nx, y, nz, mob.h);
+      return centerHeadroom(nx, y, nz, hEff);
     }
     if (aabbIntersectsSolid(nx, y, nz, hw, mob.h)) return false;
     // Soft nose (the step commit): a snout hanging over a drop never vetoes
@@ -1724,11 +1771,24 @@ export function stepVertical(mob, dt, surface, floating, supported) {
         ny = bodyLid.y;
         mob.vel.y = 0;
       }
+      // A drift pose top-grazes the lid cell by construction: the
+      // spring's rock reads use the graze height when lidded, or every
+      // tick reads "wedged" and landUnwedged glides the body backward
+      // against the enter drive forever. Lidded for the graze reads
+      // the full ride target (nose-aware lid dip included): at a
+      // tunnel mouth the centre column is still dry bank while the
+      // nose already rides the drift.
+      const liddedTarget = ts != null && target != null && target < floatTargetY(ts, mob.h) - 1e-3;
+      const hFit = (lidded || liddedTarget
+        || lidGrazeLegalAt(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h)) ? liquidGrazeHeight(mob.h) : mob.h;
+      // The spring never moves INTO rock: ny acceptance stays full
+      // height. The graze only stops the wedged verdict (and its
+      // backward glide) firing on an already-legal drift pose.
       if (!aabbIntersectsSolid(mob.pos.x, ny, mob.pos.z, mob.hw, mob.h)) {
         mob.pos.y = ny;
       } else {
         mob.vel.y = 0;
-        if (aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h)) {
+        if (aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, hFit)) {
           // Wedged in place (embedded pose): the floor snap only unwedges
           // near the ground — a graze high above the floor is a lid bonk,
           // and snapping down would teleport the mob to the bottom and loop
@@ -1737,7 +1797,7 @@ export function stepVertical(mob, dt, surface, floating, supported) {
           // a lid-pressed body straight to the bottom.
           const g = groundBelow(mob.pos.x, mob.pos.y, mob.pos.z);
           if (g != null && g <= mob.pos.y + 1e-3 && mob.pos.y - g <= (mob.maxDrop ?? 1) + 1) {
-            if (!aabbIntersectsSolid(mob.pos.x, g, mob.pos.z, mob.hw, mob.h)) {
+            if (!aabbIntersectsSolid(mob.pos.x, g, mob.pos.z, mob.hw, hFit)) {
               mob.pos.y = g;
             } else {
               landUnwedged(mob, g, dt);

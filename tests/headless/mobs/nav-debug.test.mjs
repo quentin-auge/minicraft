@@ -11,13 +11,13 @@ import assert from "node:assert/strict";
 import { STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles, floatTargetY } from "../../../src/mobs/livestock.js";
-import { planPath } from "../../../src/mobs/nav.js";
+import { planPath, wetTerminalCapY } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { clearEntryClaims } from "../../../src/mobs/entry.js";
 import {
   NAV_PATH_SLAB, NAV_SHEET_LIFT, NAV_SURF_H, NAV_LEVEL_EPS,
   NAV_OVERLAY_MIN, NAV_OVERLAY_MAX, nextNavCap,
-  navCellKind, navCellSpan, navCellPose, remainingNavCells, eachNavKind,
+  navCellKind, navCellSpan, navCellPose, remainingNavCells, eachNavKind, navEntryRefY,
 } from "../../../src/mobs/nav-debug.js";
 
 function makeMob(x, y, z) {
@@ -37,9 +37,9 @@ function makeMob(x, y, z) {
   };
 }
 
-function kindsOf(cells, moves3D = false, startY = null) {
+function kindsOf(cells, moves3D = false, startY = null, goalCapY = null) {
   const out = [];
-  eachNavKind(cells, moves3D, (kind, c, span) => out.push([kind, c, span]), { startY });
+  eachNavKind(cells, moves3D, (kind, c, span) => out.push([kind, c, span]), { startY, goalCapY });
   return out;
 }
 
@@ -116,6 +116,40 @@ console.log("PASS pose");
   assert.deepEqual(remainingNavCells({ nav: null }), [], "no nav draws nothing");
   assert.deepEqual(remainingNavCells({ nav: { path: [{ x: 0, y: 1, z: 0 }] } }),
     [{ x: 0, y: 1, z: 0 }], "missing index draws whole");
+  // Point index with a wet entry expansion: two points tag cell 1, so
+  // both point positions slice the tail at cell 1 (no early vanish of
+  // the column while the mob is still entering it).
+  const path = [{ x: 0, y: 1, z: 0 }, { x: 1, y: 5.5, z: 0, wet: true, surface: 6 }, { x: 2, y: 0, z: 0 }];
+  const points = [{ cell: 0 }, { cell: 1 }, { cell: 1 }, { cell: 2 }];
+  assert.deepEqual(remainingNavCells({ nav: { path, points, index: 1 } }), path.slice(1),
+    "entry-point index slices by its cell tag");
+  assert.deepEqual(remainingNavCells({ nav: { path, points, index: 2 } }), path.slice(1),
+    "ride-point index slices by its cell tag");
+  assert.deepEqual(remainingNavCells({ nav: { path, points, index: 3 } }), path.slice(2),
+    "past the ride point the cell is consumed");
+}
+console.log("PASS consume-points");
+
+// --- entry reference: the one wet-entry level read -----------------------
+{
+  assert.equal(navEntryRefY({ y: 2 }, { y: 5.5, wet: true, surface: 6 }), 2,
+    "dry predecessor: entry at its feet level");
+  assert.equal(navEntryRefY({ y: 5.5, wet: true, surface: 6 }, { y: 2.5, wet: true, surface: 3 }), 6,
+    "wet predecessor: entry at its surface");
+  assert.equal(navEntryRefY({ y: 5.5, wet: true, surface: null }, { y: 2.5, wet: true, surface: 3 }), 5.5,
+    "legacy wet predecessor without surface falls back to feet");
+  assert.equal(navEntryRefY({ y: 11.06, wet: true, surface: 12, lidded: true }, { y: 12.66, wet: true, surface: 13 }), 11.06,
+    "lidded predecessor: entry at its drift ride, not its surface");
+  const rise = kindsOf([
+    { x: 0, y: 11.06, z: 0, wet: true, surface: 12, lidded: true },
+    { x: 1, y: 12.66, z: 0, wet: true, surface: 13 },
+  ]);
+  assert.equal(rise[1][0], "vol", "lid-end rise: a +1 surface past a lid reads vol from the drift ride");
+  assert.deepEqual([rise[1][2].lo, rise[1][2].hi], [11.06, 13], "lid-end rise: span runs drift ride to the new surface");
+  assert.equal(navEntryRefY(null, { y: 5.5, wet: true, surface: 6 }, 2), 2,
+    "tail head reads the caller's start level");
+  assert.equal(navEntryRefY(null, { y: 5.5, wet: true, surface: 6 }), null,
+    "tail head without a start level reads null");
 }
 console.log("PASS consume");
 
@@ -283,7 +317,7 @@ console.log("PASS fall-out");
 }
 console.log("PASS tall-dry");
 
-// --- liquid column: entry vol + surf, cruise surf, shore slab -----------
+// --- liquid column: entry vol alone, cruise surf, shore slab ------------
 {
   resetWorld("over");
   setDimension("over");
@@ -301,7 +335,8 @@ console.log("PASS tall-dry");
   const vi = kinds.findIndex(([k]) => k === "vol");
   assert.ok(vi >= 0 && kinds[vi][1].wet === true, "column: the entry cell reads vol");
   assert.deepEqual([kinds[vi][2].lo, kinds[vi][2].hi], [2, 6], "column: span runs bank feet to surface");
-  assert.equal(kinds[vi + 1][0], "surf", "column: the surface box still draws under the vol");
+  assert.equal(kinds.length, p.cells.length, "column: one visit per cell — the vol stands alone, no surface cap");
+  assert.ok(kinds[vi + 1][1] !== kinds[vi][1], "column: the next visit is the next cell, not a surf on the vol cell");
   const exit = kinds.findIndex(([, c], i) => i > 0 && c.wet !== true && kinds.slice(0, i).some(([, pc]) => pc.wet === true) && c.x === 6);
   assert.ok(exit > 0 && kinds[exit][0] === "slab", "column: the shore hop out reads slab");
   // Deep-submerged start: the rise draws from the mob's real feet level.
@@ -311,7 +346,100 @@ console.log("PASS tall-dry");
   const kinds2 = kindsOf(p2.cells, p2.moves3D, deep.pos.y);
   assert.equal(kinds2[0][0], "vol", "column: the deep start's first cell reads vol");
   assert.deepEqual([kinds2[0][2].lo, kinds2[0][2].hi], [2, 6], "column: the initial rise spans feet to surface");
+  // A cap passed for a NON-terminal wet cell changes nothing: the
+  // traverse entry still draws its full column to the surface.
+  const cappedTraverse = kindsOf(p.cells, p.moves3D, null, 4);
+  const tv = cappedTraverse.findIndex(([k]) => k === "vol");
+  assert.deepEqual([cappedTraverse[tv][2].lo, cappedTraverse[tv][2].hi], [2, 6],
+    "column: intermediate wet cells ignore the cap (traverse rises full height)");
 }
 console.log("PASS liquid-column-vol");
+
+// --- terminal cap: the green stops at the targeted cell, not the surface -
+{
+  // Pure spans: bank entry capped at the aimed top; surface cruise
+  // capped DOWN to the aimed top; shallow cap still reads vol.
+  const rise = kindsOf([{ x: 0, y: 2, z: 0 }, { x: 1, y: 5.66, z: 0, wet: true, surface: 6 }], false, null, 4);
+  assert.equal(rise[1][0], "vol", "cap: bank entry capped reads vol");
+  assert.deepEqual([rise[1][2].lo, rise[1][2].hi], [2, 4], "cap: span runs entry feet to aimed top");
+  const descend = kindsOf([
+    { x: 0, y: 5.66, z: 0, wet: true, surface: 6 },
+    { x: 1, y: 5.66, z: 0, wet: true, surface: 6 },
+  ], false, null, 3);
+  assert.equal(descend[1][0], "vol", "cap: cruise terminal capped reads vol (no surf box on top)");
+  assert.deepEqual([descend[1][2].lo, descend[1][2].hi], [3, 6], "cap: span runs aimed top to surface");
+  const shallow = kindsOf([{ x: 0, y: 5, z: 0 }, { x: 1, y: 5.66, z: 0, wet: true, surface: 6 }], false, null, 5.5);
+  assert.equal(shallow[1][0], "vol", "cap: sub-block span still reads vol, never surf");
+  assert.deepEqual([shallow[1][2].lo, shallow[1][2].hi], [5, 5.5], "cap: shallow span entry to aimed top");
+  // Without a cap the same cells keep the pre-cap reads.
+  const plain = kindsOf([{ x: 0, y: 2, z: 0 }, { x: 1, y: 5.66, z: 0, wet: true, surface: 6 }]);
+  assert.deepEqual([plain[1][2].lo, plain[1][2].hi], [2, 6], "cap: uncapped span still runs to the surface");
+}
+console.log("PASS terminal-cap-pure");
+
+// --- wetTerminalCapY: aimed-cell top in the terminal column, else null ---
+{
+  resetWorld("over");
+  setDimension("over");
+  clearEntryClaims();
+  for (let x = 0; x <= 12; x++) for (let z = 0; z <= 6; z++) {
+    setBlock(x, 0, z, STONE);
+    if (x <= 4) setBlock(x, 1, z, STONE); // west bank, top 2
+    if (x === 5) for (let y = 1; y <= 5; y++) setBlock(x, y, z, WATER); // column, surface 6
+    if (x >= 6) for (let y = 1; y <= 5; y++) setBlock(x, y, z, STONE); // east bank, top 6
+  }
+  const waterTarget = createTarget("block", { x: 5, y: 3, z: 3 }); // water cell mid-column
+  const wetTerm = { x: 5, y: 5.66, z: 3, wet: true, surface: 6 };
+  assert.equal(wetTerminalCapY(waterTarget, wetTerm), 4,
+    "capY: water block mid-column caps at its own top (4), not the surface (6)");
+  assert.equal(wetTerminalCapY(waterTarget, { x: 5, y: 6, z: 3, wet: false, surface: null }), null,
+    "capY: dry terminal never caps");
+  assert.equal(wetTerminalCapY(createTarget("block", { x: 9, y: 5, z: 3 }), wetTerm), null,
+    "capY: target in another column never caps");
+  assert.equal(wetTerminalCapY(createTarget("block", { x: 5, y: 5, z: 3 }), wetTerm), null,
+    "capY: surface-level target (top == surface) never caps");
+  // Live plan to the mid-column water block: capped kinds stop at 4.
+  const mob = makeMob(2.5, 2, 3.5);
+  const p = planPath(mob, waterTarget, { capabilities: { walk: true, float: true } });
+  assert.ok(p && p.cells[p.cells.length - 1].wet === true, "capY: the plan ends wet in the column");
+  const cap = wetTerminalCapY(waterTarget, p.cells[p.cells.length - 1]);
+  assert.equal(cap, 4, "capY: live terminal caps at the aimed cell top");
+  const kinds = kindsOf(p.cells, p.moves3D, null, cap);
+  const last = kinds[kinds.length - 1];
+  assert.equal(last[0], "vol", "capY: live terminal reads vol");
+  assert.equal(last[2].hi, 4, "capY: live green stops at the aimed cell, below the surface");
+}
+console.log("PASS terminal-cap");
+
+// --- lidded drift: volumetric traversed cell, never half-immersed --------
+{
+  // Realistic pig drift under a lid at y5 over 2 water cells (surface
+  // 5): ride feet ≈3.96 (body in the upper cell, head at the ceiling).
+  const liddedCell = { x: 1, y: 3.96, z: 0, wet: true, surface: 5, lidded: true };
+  const cruisePrev = { x: 0, y: 3.96, z: 0, wet: true, surface: 5, lidded: true };
+  assert.equal(navCellKind(cruisePrev, liddedCell, false), "cube",
+    "lidded: a drift cell under a ceiling reads cube (full traversed cell)");
+  assert.equal(navCellKind({ x: 0, y: 2, z: 0 }, liddedCell, false, { x: 2, y: 2, z: 0 }), "vol",
+    "lidded: a tall entry span reads vol (the climbed pillar), never collapsed to the ceiling cube");
+  assert.deepEqual(navCellSpan({ x: 0, y: 2, z: 0 }, liddedCell), { lo: 2, hi: 5 },
+    "lidded: the tall span runs entry feet to surface");
+  const pose = navCellPose(liddedCell, "cube");
+  assert.ok(pose.cube && Math.abs(pose.py - 4.5) < 1e-12,
+    "lidded: pose fills the cell glued under the ceiling (4..5), not the feet cell (3..4)");
+  const unstamped = { x: 1, y: 3.96, z: 0, wet: true, surface: 5 };
+  assert.equal(navCellKind(cruisePrev, unstamped, false), "surf",
+    "lidded: the same cell without the stamp keeps the surface box");
+  assert.ok(Math.abs(navCellPose({ x: 0, y: 1, z: 0 }, "cube").py - 1.5) < 1e-12,
+    "cube pose: integer dry level unchanged");
+  assert.ok(Math.abs(navCellPose({ x: 0, y: 1.4, z: 0 }, "cube").py - 1.5) < 1e-12,
+    "cube pose: fractional ride aligns to its feet cell");
+  // Terminal cap still wins over the lidded cube: capped vol to the aimed top.
+  const capped = kindsOf(
+    [{ x: 0, y: 2, z: 0 }, { x: 1, y: 4.3, z: 0, wet: true, surface: 6, lidded: true }],
+    false, null, 4);
+  assert.equal(capped[1][0], "vol", "lidded+cap: the terminal cap vol wins over the cube");
+  assert.deepEqual([capped[1][2].lo, capped[1][2].hi], [2, 4], "lidded+cap: span entry to aimed top");
+}
+console.log("PASS lidded-cube");
 
 console.log("nav-debug.test.mjs: ALL PASS");

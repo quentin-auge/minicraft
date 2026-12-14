@@ -17,6 +17,7 @@ import {
   liquidEntryProbe, bodyClearOfLiquid, liquidExitClear, liquidSolidAhead, liquidRideTargetY,
   liquidPeerCapY, liquidShaftLoad, liquidShaftCapacity, liquidSpanAt, liquidWetCommit,
   LIQUID_PEER_GAP, planLiquidExit, liquidRayVerdict, liquidLidded, liquidCapsAnyone,
+  liquidRideLevelFor, LID_GRAZE,
 } from "../../../src/mobs/liquidcolumn.js";
 import { clearEntryClaims } from "../../../src/mobs/entry.js";
 
@@ -1876,5 +1877,27 @@ function normYawT(y) {
   assert.ok(maxDev < 0.15, `locked: one line, no dither (max dev ${maxDev.toFixed(2)} rad)`);
 }
 console.log("PASS liquid-locked-crossing");
+
+// --- flush lid over a 1-thick water layer: the drift fit ------------------
+// Pig (h=1.02) top-grazes the lid by 0.02 < LID_GRAZE: a ride exists at
+// the layer bottom. Cow (h=1.3) exceeds the graze: still refused.
+{
+  resetWorld("over");
+  setDimension("over");
+  clearEntryClaims();
+  for (let x = 0; x <= 12; x++) for (let z = 0; z <= 6; z++) {
+    setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); // floor top 3
+    if (x >= 4 && x <= 8) { setBlock(x, 3, z, WATER); setBlock(x, 4, z, STONE); } // 1-thick layer + flush lid
+  }
+  const pig = makeMob("pig", 6.5, 3, 3.5, Math.PI / 2);
+  const ride = liquidRideLevelFor(pig, 6.5, 3.5, 4);
+  assert.ok(ride && ride.y > 3 && ride.y < 3.2,
+    `thin-lid: pig fits the 1-thick layer at the bottom (ride=${JSON.stringify(ride)})`);
+  const cow = makeMob("cow", 6.5, 3, 3.5, Math.PI / 2);
+  assert.equal(liquidRideLevelFor(cow, 6.5, 3.5, 4), null,
+    "thin-lid: cow (excess over the layer > graze) stays refused");
+  assert.ok(LID_GRAZE >= pig.h - 1, "thin-lid: graze covers the pig excess");
+}
+console.log("PASS thin-lid-ride");
 
 console.log("liquidcolumn.test.mjs: ALL PASS");

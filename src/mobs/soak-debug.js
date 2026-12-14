@@ -16,6 +16,7 @@ import * as THREE from "three";
 import { paintEnabled, setGreenPaint } from "./paint.js";
 import { allMobs } from "./registry.js";
 import { soakOwners } from "./soak.js";
+import { wetTerminalCapY } from "./nav.js";
 import {
   NAV_OVERLAY_MIN, NAV_OVERLAY_MAX, nextNavCap,
   eachNavKind, navCellPose, remainingNavCells, countNavVisits,
@@ -103,7 +104,10 @@ export function tickSoakDebug() {
   const chains = [];
   for (const mob of owners) {
     const liveCells = remainingNavCells(mob);
-    if (liveCells.length) chains.push({ cells: liveCells, flat: !mob.nav?.moves3D, startY: mob.pos.y });
+    if (liveCells.length) chains.push({
+      cells: liveCells, flat: !mob.nav?.moves3D, startY: mob.pos.y,
+      goalCapY: mob.nav ? wetTerminalCapY(mob.nav.target, liveCells[liveCells.length - 1]) : null,
+    });
     for (const leg of mob._soakLegs ?? []) {
       if (!leg.path) continue;
       chains.push({ cells: leg.path, flat: !(leg.moves3D ?? mob.nav?.moves3D) });
@@ -111,7 +115,7 @@ export function tickSoakDebug() {
   }
   let need = 0;
   for (const ch of chains) {
-    need += countNavVisits(ch.cells, !ch.flat, { startY: ch.startY ?? null });
+    need += countNavVisits(ch.cells, !ch.flat, { startY: ch.startY ?? null, goalCapY: ch.goalCapY ?? null });
   }
   ensureCapacity(need);
   const m = new THREE.Matrix4();
@@ -124,7 +128,7 @@ export function tickSoakDebug() {
       if (p.cube) m.makeTranslation(p.px, p.py, p.pz);
       else { m.makeScale(p.sx, p.sy, p.sz); m.setPosition(p.px, p.py, p.pz); }
       overlay.setMatrixAt(n++, m);
-    }, { startY: ch.startY ?? null });
+    }, { startY: ch.startY ?? null, goalCapY: ch.goalCapY ?? null });
     if (n >= capacity) break;
   }
   overlay.count = n;
