@@ -1593,7 +1593,7 @@ document.addEventListener("keyup", (e) => {
                 scene, dim, x: spot.x, y: spot.y, z: spot.z,
                 rand: Math.random, exact: true, yaw,
               });
-              if (mob) settleReleased(mob, yaw);
+              if (mob) settleReleased(mob, mob.yaw);
             }
           }
         }

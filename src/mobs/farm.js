@@ -207,9 +207,22 @@ function spotFree(x, y, z, yaw, hw, h, nose) {
 // persistence rule. Peer-aware like the grab release: never stacks the
 // newborn onto a live mob (the separation backstop would unstack it, but
 // spawning clean beats resolving). With {exact: true} the caller already
-// resolved the grapple-equivalent spot (including its peer rule), so the
-// hook only asserts a free body box and places — no search, no second
-// peer rule; the rise search below serves the legacy debug rig.
+// resolved the grapple-equivalent spot (body box + peer rule), so the
+// hook places there without moving it — but the spot resolution is
+// yaw-blind while the requested yaw (the camera's, for B) usually is
+// not: the nose disc would spawn inside a wall in a 1-wide trench. The
+// exact branch therefore rotates the yaw (15° steps from the request)
+// to the first heading whose body box + nose disc + peer rule pass at
+// the untouched spot AND whose forward room probe (one nose reach plus
+// half a metre ahead, same level) passes too — preferring room so a
+// heading that merely fits the disc at the spot but faces a wall a
+// metre on (spawned at a trench end, camera toward the far wall) does
+// not walk the newborn nose-first into it under settleReleased's ahead
+// target. Room is a preference, not a requirement: the first
+// disc-fitting heading is the fallback, so a short trench (end walls
+// within room reach both ways) still places. Returns null only when
+// no heading fits the disc at the spot; the rise search below serves
+// the legacy debug rig.
 export function spawnQuadrupedAt(kind, scene, x, z, y, rand = Math.random, dimName = null, opts = {}) {
   sceneRef = scene;
   const dimNow = dimName ?? activeDim;
@@ -217,11 +230,29 @@ export function spawnQuadrupedAt(kind, scene, x, z, y, rand = Math.random, dimNa
   if (!spec) return null;
   const shape = specCircles(spec);
   const hw = shape.hw, h = shape.h;
+  const probe = { pos: { x: 0, y: 0, z: 0 }, yaw: 0, hw, nose: shape.nose, tail: shape.tail, alive: true };
+  const peers = [...mobs].filter((m) => m.alive && m.dim === dimNow);
+  const peerFree = (sx, sy, sz, syaw) => {
+    probe.yaw = syaw;
+    return !mobBlockedAt(probe, sx, sz, sy, peers, 0, null, 0);
+  };
   if (opts.exact) {
-    const yaw = opts.yaw ?? rand() * Math.PI * 2;
-    // Body box only, like the grapple release (no nose rule there): the
-    // spot already passed the grapple-equivalent resolution + peer veto.
-    if (aabbIntersectsSolid(x, y, z, hw, h)) return null;
+    const wantYaw = opts.yaw ?? rand() * Math.PI * 2;
+    const room = shape.nose.along + shape.nose.r + 0.5;
+    // Two passes in one sweep: a heading with forward room wins at once;
+    // the first disc-fitting heading is kept as fallback, so a short
+    // trench (end walls within room reach both ways) still places —
+    // "No spot" only when no heading fits the disc at the spot at all.
+    let yaw = null, fallback = null;
+    for (let k = 0; k < 24 && yaw == null; k++) {
+      const cand = wantYaw + k * Math.PI / 12;
+      if (!spotFree(x, y, z, cand, hw, h, shape.nose) || !peerFree(x, y, z, cand)) continue;
+      if (fallback == null) fallback = cand;
+      const fx = x + Math.sin(cand) * room, fz = z + Math.cos(cand) * room;
+      if (spotFree(fx, y, fz, cand, hw, h, shape.nose) && peerFree(fx, y, fz, cand)) yaw = cand;
+    }
+    yaw ??= fallback;
+    if (yaw == null) return null;
     const mob = createMob(kind, { x, z, y, dim: dimNow, yaw, rand });
     if (mob) {
       mobs.add(mob);
@@ -229,12 +260,6 @@ export function spawnQuadrupedAt(kind, scene, x, z, y, rand = Math.random, dimNa
     }
     return mob;
   }
-  const probe = { pos: { x: 0, y: 0, z: 0 }, yaw: 0, hw, nose: shape.nose, tail: shape.tail, alive: true };
-  const peers = [...mobs].filter((m) => m.alive && m.dim === dimNow);
-  const peerFree = (sx, sy, sz, syaw) => {
-    probe.yaw = syaw;
-    return !mobBlockedAt(probe, sx, sz, sy, peers, 0, null, 0);
-  };
   const baseYaw = rand() * Math.PI * 2;
   let sy = y, yaw = baseYaw;
   for (let t = 0; t < 5; t++) {

@@ -1025,13 +1025,20 @@ export function footingOkAt(mob, x, z, refY, yaw, noseAlong = null, edge = false
 
 // Does the snout hang over a drop? The servo reads the same way: a nose
 // over a drop must not turn the air-wall guard into a solid wall.
-export function noseOverDrop(mob, x, z, yaw) {
+export function noseOverDrop(mob, x, z, yaw, tol = 0) {
   const dx = Math.sin(yaw), dz = Math.cos(yaw);
   const reach = mob.nose.along;
   const steps = Math.max(1, Math.ceil(reach / 0.25));
   for (let i = 1; i <= steps; i++) {
     const t = reach * i / steps;
-    if (groundBelow(x + dx * t, mob.pos.y + 1, z + dz * t) !== mob.pos.y) return true;
+    // Tolerance is opt-in (noseBlockedAt passes 0.05): groundBelow
+    // returns the integer cell top while a standing mob rides at
+    // top+0.01 (support offset) or top+0.001 (spawn) — an exact compare
+    // reads every standing nose as over a drop, which silently disarmed
+    // the dead-end nose gate for any mob whose pos.y was fractional.
+    // The soft-nose caller keeps the exact historical read.
+    const g = groundBelow(x + dx * t, mob.pos.y + 1, z + dz * t);
+    if (g == null || Math.abs(g - mob.pos.y) > tol) return true;
   }
   return false;
 }

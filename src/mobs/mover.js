@@ -1810,9 +1810,13 @@ function senseLane(mob, supported, floating) {
     // A short corridor can put both nose stops in the same cell. Hold the
     // actual reversal, then release on travel rather than requiring a cell
     // that the animal's nose cannot reach. Entering a corner releases early.
+    // Open members release on alignment too: holding the turn axis in
+    // `opens` for the whole lock cell suppresses the far-end flip in a
+    // short trench (the mob cruises through the stop clearance to the
+    // opposite wall before the seek ever runs).
     const hold = (mob._onewide?.closed || (mob._onewide?.yieldT ?? 0) > 0)
       ? yawDiff(mob.yaw, turn.axis) > 0.1 || (sameCell && Math.hypot(mob.pos.x - turn.x, mob.pos.z - turn.z) < 0.2)
-      : sameCell;
+      : sameCell && yawDiff(mob.yaw, turn.axis) > 0.1;
     if (mob.lane && hold) {
       if (!opens.some(d => yawDiff(d, turn.axis) < 1e-6)) opens.push(turn.axis);
     } else mob.noseTurn = null;
@@ -2802,7 +2806,11 @@ function dropRail(mob) {
 function noseBlockedAt(mob, x, z, yaw) {
   const dx = Math.sin(yaw), dz = Math.cos(yaw);
   // A nose over a drop must not turn the air-wall guard into a solid wall.
-  if (noseOverDrop(mob, x, z, yaw)) return false;
+  // Tolerance 0.05: standing feet ride at cellTop+0.01 (or +0.001 at
+  // spawn), never exactly on the integer top groundBelow returns —
+  // the exact compare read every standing nose as over a drop and
+  // disarmed this guard (dead-end nose gate) in the real game.
+  if (noseOverDrop(mob, x, z, yaw, 0.05)) return false;
   const nx = x + dx * mob.nose.along, nz = z + dz * mob.nose.along;
   // The passing grace, on the SIDE walls only: the offset shoulder already
   // grazes the wall face up to WALL_ALLOW deep, and the offset carries the
@@ -2823,7 +2831,11 @@ function noseBlockedAt(mob, x, z, yaw) {
 // as a "turn ahead" and switch the nose guard off while the snout faces
 // the end wall (nose buried to the body stop).
 function hasTurnAhead(mob, forward) {
-  const cellFree = makeCellFree(mob);
+  // Members read FLAT cells: a rim/step-up cell beside the lane is
+  // standable (legacy free) but is no turn to walk into at datum level —
+  // counting it disarmed the dead-end nose gate in trenches, so the seek
+  // walked the mob body-first into the end wall (nose disc buried).
+  const cellFree = mob._onewide ? (x, z) => mob._onewide.cells.flatAt(x, z) : makeCellFree(mob);
   const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
   for (let i = 0; i < CARDINALS.length; i++) {
     const [ax, az] = dirVec(CARDINALS[i]);
@@ -2889,12 +2901,23 @@ function seekDeadEnd(mob, dt, supported, floating, peers = null, rand = Math.ran
     const sdriveBase = makeStepOk(mob, supported, floating, 0, mob.yaw, 0, wallShrink(mob));
     const wrapped = wrapStepOk(mob, sdriveBase);
     const noseGate = !hasTurnAhead(mob, forward) && yawDiff(mob.yaw, forward) < 0.1;
+    // Stop clearance on straight dead ends (a 1-wide cell behind the
+    // mob): probe the nose block 0.09 m ahead of the candidate so the
+    // seek trips the turn with the snout short of the end face — the
+    // pivot then starts from a pose whose disc/corner arc clears the
+    // face, where the exact-touch stop dug the snout corners into it
+    // on turn-out (spawned-at-the-end pacers included, settle target
+    // and all). Pockets and jog corners keep the exact-touch stop.
+    const [sgx, sgz] = dirVec(forward);
+    const scells = mob._onewide?.cells;
+    const scx = Math.floor(mob.pos.x), scz = Math.floor(mob.pos.z);
+    const stopClear = scells && scells.oneAt(scx - sgx, scz - sgz) ? 0.09 : 0;
     return (nx, nz) => {
       const voxelOk = wrapped(nx, nz) && descendOk(mob, nx, nz);
       if (!voxelOk) return false;
       if (peers && (!peerStepOk(mob, nx, nz, mob.pos.y, peers, null, null, peerBudget(mob)) ||
         !sweepDiscOk(mob, nx, nz, peers, null))) return false;
-      const noseBlocked = noseGate && noseBlockedAt(mob, nx, nz, forward);
+      const noseBlocked = noseGate && noseBlockedAt(mob, nx + sgx * stopClear, nz + sgz * stopClear, forward);
       if (noseBlocked) noseStopped = true;
       // Open lip reads as a dead end through the same nose liquid: past the
       // floor edge the head would hang over the void, so the step refuses

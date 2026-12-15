@@ -84,7 +84,14 @@ class DummyObject extends dummy {
   }
 }
 class DummyLight extends dummy {}
-class DummyMesh extends dummy {}
+class DummyMesh extends dummy {
+  constructor(...args) {
+    super(...args);
+    this.position = new Vector3();
+    this.rotation = new Euler();
+    this.scale = new Vector3(1, 1, 1);
+  }
+}
 class DummyPoints extends dummy {
   constructor(geo, mat) { super(); this.geometry = geo; this.material = mat; }
 }
@@ -115,6 +122,7 @@ export const InstancedMesh = class extends DummyMesh {
 };
 export const MeshBasicMaterial = DummyMaterial;
 export const MeshLambertMaterial = DummyMaterial;
+export const MeshStandardMaterial = DummyMaterial;
 export const PointsMaterial = DummyMaterial;
 export const SpriteMaterial = DummyMaterial;
 export const ShaderMaterial = DummyMaterial;

@@ -906,7 +906,10 @@ for (const kind of ["muret", "trench"]) {
   const maxZ = Math.max(...trace.map((p) => p.z));
   assert.ok(maxZ >= 1.9, `${kind}/deadend: approached the back wall (${maxZ.toFixed(2)})`);
   const tail = trace.slice(Math.floor(trace.length * 0.6));
-  assert.ok(Math.min(...tail.map((p) => p.z)) <= 1.0, `${kind}/deadend: walked back out`);
+  // Stop clearance: the seek now stops the snout 0.09 m short of the
+  // end face, so the south stop sits ~1.04 rather than at exact touch —
+  // walked back out means back through the arm to the start area.
+  assert.ok(Math.min(...tail.map((p) => p.z)) <= 1.15, `${kind}/deadend: walked back out`);
   assertClean(trace, `${kind}/deadend`);
 }
 console.log("PASS deadend (muret + trench)");
