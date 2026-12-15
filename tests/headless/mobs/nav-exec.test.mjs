@@ -8,7 +8,7 @@ import { STONE } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob, aabbIntersectsSolid, separateFarmMobs } from "../../../src/mobs/mover.js";
-import { NO_EXPIRY } from "../../../src/mobs/step.js";
+import { NO_EXPIRY, hasSupport } from "../../../src/mobs/step.js";
 import { assignNav, clearNav } from "../../../src/mobs/nav.js";
 import { buildMobGrid } from "../../../src/mobs/grid.js";
 import { planGroup } from "../../../src/mobs/forecast.js";
@@ -280,6 +280,48 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
   assert.ok(run.flips <= 8, `press-deadend: no left-right hunt (${run.flips} flips)`);
   onGoal(mob, { x: 5, y: 1, z: 0 }, "press-deadend");
   assertClean(mob, "press-deadend");
+}
+
+// --- diagonal dead-end pad: arrival releases on support, no freeze ---
+// The goal is a lone pad reached by a diagonal step. The body can
+// stand supported on it (footprint over the pad) while its centre is
+// still outside the goal square; the centre-only arrival then waited
+// out the press clock (0.3 s) before letting the mob leave, unlike a
+// free step commit which releases on touchdown. Arrival must fire on
+// support at route end, and the return leg must start moving at once.
+{
+  resetWorld("over");
+  setDimension("over");
+  setBlock(0, 1, 0, STONE); // start pad, top 2
+  setBlock(1, 2, 1, STONE); // dead-end pad, top 3 (diagonal step up)
+  const mob = makeMob(0.5, 2, 0.5, Math.PI / 4, "pig");
+  mob.stepUp = 1; // a stair walker (the harness mob carries no stepUp)
+  const target = createTarget("block", { x: 1, y: 2, z: 1 });
+  const plan = assignNav(mob, target, { capabilities: { walk: true, float: true } });
+  assert.ok(plan, "diag-deadend: a path exists");
+  const onPadSupport = () => Math.abs(mob.pos.y - 3) < 0.6
+    && Math.hypot(mob.pos.x - 1.5, mob.pos.z - 1.5) < 1.3
+    && hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw);
+  let supportTick = -1, clearTick = -1;
+  for (let t = 0; t < 1200; t++) {
+    tickFarmMob(mob, DT, (m) => ({ x: m.pos.x + 10, z: m.pos.z + 10 }));
+    if (supportTick < 0 && onPadSupport()) supportTick = t;
+    if (!mob.nav) { clearTick = t; break; }
+  }
+  assert.ok(supportTick >= 0, "diag-deadend: the mob stands supported on the pad");
+  assert.ok(clearTick >= 0, "diag-deadend: the nav arrives");
+  const gap = clearTick - supportTick;
+  assert.ok(gap <= 2, `diag-deadend: arrival releases on support, no freeze (gap ${gap} ticks)`);
+  // Departure: a fresh target back on the start pad, movement at once.
+  const back = assignNav(mob, createTarget("block", { x: 0, y: 1, z: 0 }), { capabilities: { walk: true, float: true } });
+  assert.ok(back, "diag-deadend: the return plan exists");
+  let departTick = -1;
+  for (let t = 0; t < 600; t++) {
+    const px = mob.pos.x, pz = mob.pos.z, py = mob.pos.y;
+    tickFarmMob(mob, DT, (m) => ({ x: m.pos.x - 10, z: m.pos.z - 10 }));
+    if (Math.hypot(mob.pos.x - px, mob.pos.z - pz) > 0.01 || Math.abs(mob.pos.y - py) > 0.01) { departTick = t; break; }
+  }
+  assert.ok(departTick >= 0 && departTick <= 2, `diag-deadend: the return starts at once (${departTick} ticks)`);
 }
 
 // --- a volume target: the mob walks into the volume --------------------

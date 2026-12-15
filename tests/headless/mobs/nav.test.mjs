@@ -13,7 +13,7 @@ import {
 import { createTarget } from "../../../src/mobs/targets.js";
 import { generateOverworld } from "../../../src/world/overworld.js";
 import { diagonalSweepFree } from "../../../src/mobs/step.js";
-import { scanStep as scanStepParity } from "../../../src/mobs/stairs.js";
+import { scanStep as scanStepParity, stairDiagonal } from "../../../src/mobs/stairs.js";
 
 const CAPS = { walk: true };
 const FEET = 1;
@@ -223,11 +223,14 @@ for (let x = -6; x <= 0; x++) for (let z = -6; z <= 6; z++) {
   assert.ok(minGoal < 40, `huge: the near goals are kept (${minGoal.toFixed(0)})`);
 }
 
-// --- diagonal sweep: a 2-square diagonal of the green path only with
-// no solid in the square of the diagonal --------------------------------
+// --- diagonal sweep: the sweep veto guards FLAT diagonals -------------
 // A 1-wide column rising through the swept band beside lower treads: the
-// old plan cut the corner (0,0,5)->(1,1,4) straight through the column
-// flank and the mob wedged on it. The sweep veto routes around it.
+// flat diagonal through the column flank is refused (a pinch). A
+// level-CHANGING diagonal is governed by stairDiagonal instead (the
+// shared scan/planner rule): flanks at or below the takeoff never
+// intersect the body crossing at feet level, so the drop may cut the
+// corner diagonally — priced at its executed length √2, it beats the
+// cardinal pair and the plan takes it.
 resetWorld("over");
 setDimension("over");
 for (const [x, z, s] of [[0, 0, 5], [0, 1, 5], [1, 0, 5], [1, 1, 4], [2, 1, 4], [3, 1, 4]]) {
@@ -245,13 +248,17 @@ for (const [x, z, s] of [[0, 0, 5], [0, 1, 5], [1, 0, 5], [1, 1, 4], [2, 1, 4], 
   const target = createTarget("block", { x: 2, y: 3, z: 1 });
   const p = plan(mob, target);
   assert.ok(p, "sweep: a path exists around the column");
-  assert.deepEqual(cellNames(p.cells), ["0,5,0", "1,5,0", "1,4,1", "2,4,1"],
-    "sweep: the plan walks around the column, never through its flank");
+  assert.deepEqual(cellNames(p.cells), ["0,5,0", "1,5,0", "2,4,1"],
+    "sweep: the level-changing diagonal drops past the column flank (stairDiagonal's rule, at its executed cost)");
   for (let i = 1; i < p.cells.length; i++) {
     const a = p.cells[i - 1], b = p.cells[i];
-    if (Math.abs(b.x - a.x) === 1 && Math.abs(b.z - a.z) === 1) {
+    if (Math.abs(b.x - a.x) === 1 && Math.abs(b.z - a.z) === 1 && b.y === a.y) {
       assert.ok(diagonalSweepFree(mob, a.x, a.z, a.y, b.x, b.z, b.y),
-        `sweep: diagonal ${a.x},${a.z}->${b.x},${b.z} clears the corner squares`);
+        `sweep: flat diagonal ${a.x},${a.z}->${b.x},${b.z} clears the corner squares`);
+    }
+    if (Math.abs(b.x - a.x) === 1 && Math.abs(b.z - a.z) === 1 && b.y !== a.y) {
+      assert.ok(stairDiagonal(mob, a.x, a.z, b.x - a.x, b.z - a.z, a.y),
+        `sweep: level-changing diagonal ${a.x},${a.z}->${b.x},${b.z} is a legal stair diagonal`);
     }
   }
 }

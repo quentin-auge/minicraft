@@ -1,11 +1,10 @@
-// Step commits: a mob that sees a drop/jump ≤3 cells away in any of the
-// 8 directions when it is free to choose (open roam decide, wall-follow
-// budget exit, rail/mouth exit) can commit to taking it or ignore it
-// (50/50, off the mob's own step rand stream). A drop straight ahead —
-// the mob at the head of a flight — is not a draw at all: the descent
-// direction is clear, so it is taken, and the standing offer (made before
-// the servo, so a flight is walked instead of ridden as a 1-wide lane)
-// never preempts a wall-follow ride, a latched plan or an entry commit.
+// Step commits: a mob that sees a flight (≥2 marches, each landing ≤3
+// cells away in any of the 8 directions) within ±45° of its heading
+// when it is free to choose (open roam decide, wall-follow budget exit,
+// rail/mouth exit) takes it deterministically — no coin. The standing
+// offer (made before the servo, so a flight is walked instead of
+// ridden as a 1-wide lane) never preempts a latched plan or an entry
+// commit.
 // A commit faces the drop (perpendicular if straight, diagonal if corner)
 // and walks it in a straight line, yellow while the step owns the mob
 // (`?color=1`). Right after the drop, another drop/jump within 3 cells and
@@ -17,12 +16,13 @@
 // A lone drop into a 2-deep pit never commits (no way back up); a 1-deep
 // pit is walked in and climbed back out of.
 import assert from "node:assert/strict";
-import { STONE, WATER } from "../../../src/core/blocks.js";
+import { STONE, WATER, LEAVES } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
 import { NO_EXPIRY, aabbIntersectsSolid, segmentWalkable, datumFlatAt } from "../../../src/mobs/step.js";
-import { scanStep, scanStepAll, offerLevelChange, tickLedgeExposure, tryEscapeStep, clearStepTrail, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
+import { scanStep, scanStepAll, offerLevelChange, maybeTakeStair, detectStairFlight, detectStairFlights, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, stairDiagonal, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
+import { neighborEdges } from "../../../src/mobs/moves.js";
 import { wallQuitCommit } from "../../../src/mobs/roam.js";
 import { assignNav, planPath } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
@@ -54,6 +54,18 @@ function buildRig(heights, { floor = 1 } = {}) {
     const [x, z] = k.split(",").map(Number);
     const surf = heights[k] ?? floor;
     for (let y = surf - 1; y >= 0; y--) setBlock(x, y, z, STONE);
+  }
+}
+
+// Bare rig: only the listed columns exist — no safety floor anywhere,
+// so a missed tread falls into the void instead of landing on a net.
+function buildColumns(heights) {
+  resetWorld("over");
+  clearEntryClaims();
+  setDimension("over");
+  for (const k of Object.keys(heights)) {
+    const [x, z] = k.split(",").map(Number);
+    for (let y = heights[k] - 1; y >= 0; y--) setBlock(x, y, z, STONE);
   }
 }
 
@@ -130,17 +142,15 @@ function maxStepTurn(trace) {
   assert.deepEqual([found.x, found.z, found.y], [3.5, 0.5, 3],
     "scan: the nearest drop reads its own centre and level");
   assert.ok(Math.abs(found.yaw - Math.PI / 2) < 1e-9, "scan: a straight drop faces straight");
-  // The 50/50 draw: both outcomes happen (explicit step stream).
+  // Deterministic take: no coin remains — even a legacy always-refuse
+  // step stream cannot veto a flight in the trajectory cone.
   const taker = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
-  taker.stepRng = () => 0;
-  assert.equal(offerLevelChange(taker, () => 0.999), true, "commit: the coin can land commit");
+  taker.stepRng = () => 0.999;
+  assert.equal(offerLevelChange(taker, () => 0.999), true, "commit: a seen flight is taken");
   assert.equal(taker.roam?.step, true, "commit: a step commit is installed");
   assert.deepEqual([taker.target.x, taker.target.z], [3.5, 0.5],
     "commit: the target is the landing cell");
-  const ignorer = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
-  ignorer.stepRng = () => 0.999;
-  assert.equal(offerLevelChange(ignorer, () => 0), false, "commit: the coin can land ignore");
-  assert.equal(ignorer.roam, null, "commit: ignore leaves roam alone");
+  assert.ok(taker.roam.flight?.length >= 1, "commit: the commit carries the flight queue");
 }
 {
   // A lone 2-deep drop into a hole: no same-level continuation and no
@@ -194,8 +204,11 @@ function maxStepTurn(trace) {
   const trace = run(mob, { x: 20.5, z: 0.5 }, 1500);
   assert.ok(trace.some((p) => p.step), "climb-1: the step commit owns the ascent");
   assert.ok(Math.max(...trace.map((p) => p.y)) >= 7 - 1e-3, "climb-1: threads all three lips to the top");
-  const last1 = trace[trace.length - 1];
-  assert.ok(Math.hypot(last1.x - 0.5, last1.z - 0.5) > 8, "climb-1: regular movement walks on after release");
+  // Max distance over the trace, not the final pose: roam headings
+  // after release are random, so the mob may wander back by the
+  // last tick — what matters is that it walked on past the flight.
+  assert.ok(Math.max(...trace.map((p) => Math.hypot(p.x - 0.5, p.z - 0.5))) > 8,
+    "climb-1: regular movement walks on after release");
 }
 {
   // Same flight, biggest snout (cow): the per-body lip graze threads it
@@ -212,8 +225,8 @@ function maxStepTurn(trace) {
   const trace = run(mob, { x: 20.5, z: 0.5 }, 1500);
   assert.ok(trace.some((p) => p.step), "climb-1-cow: the step commit owns the ascent");
   assert.ok(Math.max(...trace.map((p) => p.y)) >= 7 - 1e-3, "climb-1-cow: threads all three lips to the top");
-  const lastC = trace[trace.length - 1];
-  assert.ok(Math.hypot(lastC.x - 0.5, lastC.z - 0.5) > 8, "climb-1-cow: regular movement walks on after release");
+  assert.ok(Math.max(...trace.map((p) => Math.hypot(p.x - 0.5, p.z - 0.5))) > 8,
+    "climb-1-cow: regular movement walks on after release");
 }
 {
   // A diagonal drop whose corner sticks up above the takeoff: the body
@@ -453,12 +466,12 @@ console.log("PASS stall-release");
   const ignorer = makeMob(0.5, 4, 0.5, Math.PI / 2, mulberry32(7));
   ignorer.stepRng = () => 0.999;
   assert.ok(wallQuitCommit(ignorer, Math.PI / 2, mulberry32(3), () => ({ x: 9.5, z: 0.5 })),
-    "wall-quit: the exit still commits when the drop is ignored");
-  assert.ok(!ignorer.roam?.step, "wall-quit: an ignore keeps the ordinary open commit");
+    "wall-quit: the exit still commits with a refusal stream");
+  assert.ok(ignorer.roam?.step, "wall-quit: the seen flight is taken deterministically");
 }
 console.log("PASS wall-quit");
 
-// --- decide() offers drops to free roamers (and honours the ignore).
+// --- decide() offers drops to free roamers (deterministically).
 {
   const h = {
     ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1,
@@ -473,7 +486,7 @@ console.log("PASS wall-quit");
   const ignorer = makeMob(0.5, 4, 0.5, Math.PI / 2, mulberry32(2));
   ignorer.stepRng = () => 0.999;
   tickFarmMob(ignorer, DT, () => target, ignorer.rand);
-  assert.ok(!ignorer.roam?.step, "decide: the ignore path keeps ordinary roam");
+  assert.ok(ignorer.roam?.step, "decide: a refusal stream cannot veto the seen flight");
 }
 console.log("PASS decide");
 
@@ -528,12 +541,15 @@ console.log("PASS no-step-midair");
   mob.stepRng = () => 0.999;
   assert.ok(offerLevelChange(mob, () => 0), "clear: the drop straight ahead is taken");
   assert.equal(mob.roam?.step, true, "clear: the commit is installed");
-  // Farther away the same drop is a draw again (the mob may walk on).
+  // Farther away the same flight is still taken deterministically
+  // (inside the trajectory cone; only the clearOnly standing offer
+  // cares about dock distance).
   const far = makeMob(-1.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   far.stepRng = () => 0.999;
   const found = scanStep(far);
   assert.ok(found && found.d > STEP_CLEAR_DIST, "clear: a distant drop is not a clear offer");
-  assert.equal(offerLevelChange(far, () => 0), false, "clear: a distant drop keeps the draw");
+  assert.equal(offerLevelChange(far, () => 0), true, "clear: a distant flight in the cone is taken");
+  assert.equal(offerLevelChange(far, () => 0, { clearOnly: true }), false, "clear: the standing offer still refuses at distance");
   // The clear-only offer (the standing one, before the servo) takes the
   // head of the flight and refuses the rest.
   const head = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
@@ -757,6 +773,167 @@ for (const c of FLIGHT_CASES) {
 }
 console.log("PASS flight-shapes");
 
+// --- parametric 1-block staircases: a tread path (heights × plan dirs)
+// built from floating pads, walked by the yellow commit AND the green
+// plan, with the scan and the planner agreeing on the first edge. The
+// matrix covers constant climbs/descents (longer than one detected
+// flight, so the chain must re-detect), diagonals and plan zigzags.
+function stairCellsOf(heights, dirs, start = [0, 0]) {
+  const cells = [[start[0], start[1], heights[0]]];
+  let [x, z] = start;
+  dirs.forEach((d, i) => { x += d[0]; z += d[1]; cells.push([x, z, heights[i + 1]]); });
+  return cells;
+}
+
+function stairCaseRig(cells, dirs) {
+  resetWorld("over");
+  clearEntryClaims();
+  setDimension("over");
+  const put = (x, z, top) => setBlock(x, top - 1, z, STONE);
+  for (const [x, z, top] of cells) put(x, z, top);
+  // One approach pad behind the first tread, an end platform past the
+  // last (straight on plus both flanks, so arrival can settle).
+  const [fx, fz, ftop] = cells[0];
+  put(fx - dirs[0][0], fz - dirs[0][1], ftop);
+  const [lx, lz, ltop] = cells[cells.length - 1];
+  const last = dirs[dirs.length - 1];
+  put(lx + last[0], lz + last[1], ltop);
+  put(lx + last[0] + last[1], lz + last[1] - last[0], ltop);
+  put(lx + last[0] - last[1], lz + last[1] + last[0], ltop);
+  return { first: cells[0], last: cells[cells.length - 1] };
+}
+
+function reachedTread(trace, cell) {
+  const [x, , top] = cell;
+  const z = cell[1];
+  return trace.some((p) => Math.abs(p.x - (x + 0.5)) < 0.75
+    && Math.abs(p.z - (z + 0.5)) < 0.75 && Math.abs(p.y - top) < 0.6);
+}
+
+// Longest run of consecutive ticks where the step commit owns the mob
+// but it does not move at all: a healthy flight re-faces while moving
+// (segment transitions settle for a tick or two, never a freeze).
+function worstStillRun(trace) {
+  let run0 = 0, worst = 0;
+  for (let i = 1; i < trace.length; i++) {
+    if (!trace[i].step) { run0 = 0; continue; }
+    const d = Math.hypot(trace[i].x - trace[i - 1].x, trace[i].z - trace[i - 1].z);
+    if (d < 1e-3 && Math.abs(trace[i].y - trace[i - 1].y) < 1e-3) {
+      worst = Math.max(worst, ++run0);
+    } else run0 = 0;
+  }
+  return worst;
+}
+
+function firstReachingFrame(trace, cell) {
+  const [x, z, top] = cell;
+  return trace.findIndex((p) => Math.abs(p.x - (x + 0.5)) < 0.75
+    && Math.abs(p.z - (z + 0.5)) < 0.75 && Math.abs(p.y - top) < 0.6);
+}
+
+const STAIR_MATRIX = [
+  { name: "long-up", heights: Array.from({ length: 12 }, (_, i) => 10 + i), dirs: Array(11).fill([1, 0]) },
+  { name: "long-down", heights: Array.from({ length: 12 }, (_, i) => 21 - i), dirs: Array(11).fill([1, 0]) },
+  { name: "diagonal-up", heights: Array.from({ length: 9 }, (_, i) => 10 + i), dirs: Array(8).fill([1, 1]) },
+  { name: "diagonal-down", heights: Array.from({ length: 9 }, (_, i) => 17 - i), dirs: Array(8).fill([1, 1]) },
+  {
+    name: "zigzag-plan-up",
+    heights: Array.from({ length: 9 }, (_, i) => 10 + i),
+    dirs: Array.from({ length: 8 }, (_, i) => (i % 2 ? [0, -1] : [1, 0])),
+  },
+  {
+    name: "zigzag-plan-down",
+    heights: Array.from({ length: 9 }, (_, i) => 17 - i),
+    dirs: Array.from({ length: 8 }, (_, i) => (i % 2 ? [0, -1] : [1, 0])),
+  },
+  // Alternating heights: every tread reverses sign (run = 1 between
+  // flips) — a sawtooth flight, walked straight or diagonally.
+  { name: "sawtooth-up", heights: [10, 11, 10, 11, 10, 11, 10, 11], dirs: Array(7).fill([1, 0]) },
+  { name: "sawtooth-down", heights: [11, 10, 11, 10, 11, 10, 11, 10], dirs: Array(7).fill([1, 0]) },
+  { name: "sawtooth-diagonal", heights: [10, 11, 10, 11, 10, 11, 10, 11], dirs: Array(7).fill([1, 1]) },
+  // Boss: diagonal zigzag in plan (NE/NW turns) with alternating
+  // heights on every tread, both senses.
+  {
+    name: "boss-up",
+    heights: [10, 11, 10, 11, 10, 11, 10, 11, 10],
+    dirs: Array.from({ length: 8 }, (_, i) => (i % 2 ? [1, -1] : [1, 1])),
+  },
+  {
+    name: "boss-down",
+    heights: [13, 12, 13, 12, 11, 12, 11, 10, 11],
+    dirs: Array.from({ length: 8 }, (_, i) => (i % 2 ? [1, -1] : [1, 1])),
+  },
+];
+
+for (const c of STAIR_MATRIX) {
+  const cells = stairCellsOf(c.heights, c.dirs);
+  const yaw = Math.atan2(c.dirs[0][0], c.dirs[0][1]);
+  const far = { x: cells[cells.length - 1][0] + 30.5, z: cells[cells.length - 1][1] + 30.5 };
+  // Scan first: the head edge is a classified flight and a planner edge.
+  {
+    const { first } = stairCaseRig(cells, c.dirs);
+    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, yaw, mulberry32(7));
+    const found = scanStep(mob);
+    assert.ok(found != null, `${c.name}: the scan offers the head step`);
+    assert.equal(found.quality, "flight", `${c.name}: the head step classifies flight`);
+    const edges = neighborEdges({ mob }, { x: first[0], y: first[2], z: first[1], wet: false });
+    assert.ok(edges.some((e) => e.x === found.cx && e.z === found.cz && Math.abs(e.y - found.y) < 1e-3),
+      `${c.name}: the scan's head edge is a planner edge`);
+  }
+  // Yellow: the commit walks the whole path to the last tread.
+  {
+    const { first, last } = stairCaseRig(cells, c.dirs);
+    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, yaw, mulberry32(7));
+    mob.stepRng = () => 0;
+    const trace = run(mob, far, 2400);
+    assert.ok(reachedTread(trace, last), `${c.name}: the yellow commit reaches the last tread`);
+    assert.ok(stepFrames(trace).length > 100, `${c.name}: the yellow commit owns the walk`);
+    assert.ok(trace.every((p) => p.stepping === p.step), `${c.name}: yellow iff the step drives`);
+    const upto = trace.slice(0, firstReachingFrame(trace, last) + 1);
+    const stillBound = (c.name.startsWith("zigzag") || c.name.startsWith("boss")) ? 16 : 8;
+    assert.ok(worstStillRun(upto) <= stillBound, `${c.name}: no freeze beyond a pivot (${worstStillRun(upto)} ticks)`);
+    assert.ok(maxStepTurn(upto) < 0.35, `${c.name}: no parasite rotation (worst tick ${maxStepTurn(upto).toFixed(2)})`);
+  }
+  // Green: the plan routes every tread and the drive walks it.
+  {
+    const { first, last } = stairCaseRig(cells, c.dirs);
+    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, yaw, mulberry32(7));
+    const plan = assignNav(mob, createTarget("block", { x: last[0], y: last[2] - 1, z: last[1] }));
+    assert.ok(plan != null, `${c.name}: the plan routes the staircase`);
+    for (const [x, z, top] of cells) {
+      assert.ok(plan.cells.some((cc) => cc.x === x && cc.z === z && Math.abs(cc.y - top) < 1e-3),
+        `${c.name}: the plan visits tread ${x},${z}@${top}`);
+    }
+    const trace = run(mob, far, 3000);
+    assert.ok(reachedTread(trace, last), `${c.name}: the green plan reaches the last tread`);
+  }
+}
+console.log("PASS stair-matrix");
+
+// Approach yaw sweep: the mob starts ON the first tread turned away
+// from the flight (up to a quarter turn off) — the witness cone, the
+// lip clear case and the standing offer must still engage the flight
+// and rotate onto it without a stall.
+for (const c of STAIR_MATRIX.filter((m) => m.name === "sawtooth-up" || m.name === "boss-up")) {
+  const cells = stairCellsOf(c.heights, c.dirs);
+  const baseYaw = Math.atan2(c.dirs[0][0], c.dirs[0][1]);
+  const far = { x: cells[cells.length - 1][0] + 30.5, z: cells[cells.length - 1][1] + 30.5 };
+  for (const off of [Math.PI / 4, -Math.PI / 4, Math.PI / 2, -Math.PI / 2]) {
+    const { first, last } = stairCaseRig(cells, c.dirs);
+    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, baseYaw + off, mulberry32(7));
+    mob.stepRng = () => 0;
+    const trace = run(mob, far, 2400);
+    const label = `${c.name} approach ${Math.round(off * 180 / Math.PI)}deg`;
+    assert.ok(reachedTread(trace, last), `${label}: the yellow commit reaches the last tread`);
+    assert.ok(stepFrames(trace).length > 100, `${label}: the yellow commit owns the walk`);
+    const upto = trace.slice(0, firstReachingFrame(trace, last) + 1);
+    const stillBound = c.name.startsWith("boss") ? 16 : 8;
+    assert.ok(worstStillRun(upto) <= stillBound, `${label}: no freeze beyond a pivot (${worstStillRun(upto)} ticks)`);
+    assert.ok(maxStepTurn(upto) < 0.9, `${label}: re-facing never pirouettes (worst tick ${maxStepTurn(upto).toFixed(2)})`);
+  }
+}
+console.log("PASS stair-approach");
+
 // --- a flight whose LAST tread is a lone block reached after a 90° turn:
 // the chain must still take it (the flight ends there by nature).
 {
@@ -833,18 +1010,18 @@ function chainSpiralRig(levels = 16, topY = 24) {
   }
   return { floorTop: floorY + 1, floorY, topY };
 }
-{
+for (const kind of ["pig", "cow"]) {
   const { floorTop, topY } = chainSpiralRig();
   // The mob starts on the top plate, off the central pillar.
-  const mob = makeMob(2.5, topY, 0.5, 0, mulberry32(7));
+  const mob = makeMob(2.5, topY, 0.5, 0, mulberry32(7), kind);
   mob.stepRng = () => 0;
   const trace = run(mob, { x: 20.5, z: 20.5 }, 2400);
   assert.ok(minY(trace) <= floorTop + 1e-3,
     `chain-spiral: the yellow commit walks the chain spiral down (${minY(trace)} vs ${floorTop})`);
 }
-{
+for (const kind of ["pig", "cow"]) {
   const { floorTop, topY } = chainSpiralRig();
-  const mob = makeMob(2.5, topY, 0.5, 0, mulberry32(7));
+  const mob = makeMob(2.5, topY, 0.5, 0, mulberry32(7), kind);
   const plan = assignNav(mob, createTarget("block", { x: 6, y: floorTop - 1, z: 6 }));
   assert.ok(plan != null, "chain-spiral: the plan routes the chain spiral");
   const trace = run(mob, { x: 6.5, z: 6.5 }, 2400);
@@ -852,6 +1029,50 @@ function chainSpiralRig(levels = 16, topY = 24) {
     `chain-spiral: the green plan walks the chain spiral down (${minY(trace)} vs ${floorTop})`);
 }
 console.log("PASS chain-spiral");
+
+// --- the chain-built spiral as actually stamped by chain.js: single
+// blocks per level (centre + skirt + outer walls), air below the
+// plates, the same column restamped every turn. Climbing it (yellow
+// and nav, pig and cow) from the ground outside must hop plate to
+// plate — the shore-hop surface read is windowed, so the plates
+// stacked overhead in a column are not mistaken for the tread (or a
+// rim the arc must clear).
+function chainSpiralPlatesRig(levels = 16, topY = 24) {
+  const DIRS = [[1, 0], [0, -1], [-1, 0], [0, 1]];
+  const PERPS = [[0, -1], [-1, 0], [0, 1], [1, 0]];
+  resetWorld("over");
+  clearEntryClaims();
+  setDimension("over");
+  const floorY = topY - levels;
+  for (let x = -8; x <= 8; x++) for (let z = -8; z <= 8; z++) setBlock(x, floorY, z, STONE);
+  for (let i = 0; i < levels; i++) {
+    const d = DIRS[i % 4], p = PERPS[i % 4], by = topY - i - 1;
+    const cells = [[0, 0],
+      [d[0], d[1]], [d[0] * 2, d[1] * 2], [d[0] + p[0], d[1] + p[1]],
+      [d[0] * 2 + p[0], d[1] * 2 + p[1]], [d[0] + p[0] * 2, d[1] + p[1] * 2],
+      [d[0] * 2 + p[0] * 2, d[1] * 2 + p[1] * 2],
+      [d[0] * 3, d[1] * 3], [d[0] * 3 + p[0] * 2, d[1] * 3 + p[1] * 2],
+      [d[0] * 2 + p[0] * 3, d[1] * 2 + p[1] * 3]];
+    for (const [cx, cz] of cells) setBlock(cx, by, cz, STONE);
+  }
+  return { floorTop: floorY + 1, topY };
+}
+for (const kind of ["pig", "cow"]) {
+  for (const mode of ["yellow", "nav"]) {
+    const { floorTop, topY } = chainSpiralPlatesRig();
+    const mob = makeMob(6.5, floorTop, 6.5, Math.atan2(-6, -6), mulberry32(11), kind);
+    if (mode === "nav") {
+      assert.ok(assignNav(mob, createTarget("block", { x: 2, y: topY - 1, z: 0 })) != null,
+        `chain-plates ${kind} nav: the plan routes the stamped spiral up`);
+    }
+    const trace = run(mob, { x: 2.5, z: 0.5 }, 4200);
+    assert.ok(trace.some((p) => p.y >= topY - 1e-3),
+      `chain-plates ${kind} ${mode}: climbs the stamped spiral to the top`);
+    assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+      `chain-plates ${kind} ${mode}: never buried`);
+  }
+}
+console.log("PASS chain-plates-up");
 
 // --- the standing offer (made before the servo, so a flight is walked
 // instead of ridden as a rail) takes a staircase head around a core: the
@@ -910,25 +1131,21 @@ console.log("PASS corner-head-offer");
 }
 console.log("PASS classify-witness");
 
-// --- the oblique coin is drawn once per approach episode, not per call.
+// --- no coin remains: the step stream is never consulted for a take.
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1 };
   buildRig(h, { floor: 1 });
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   let draws = 0;
   mob.stepRng = () => { draws++; return 0.999; };
-  assert.equal(offerLevelChange(mob, () => 0), false, "episode: first oblique draw refuses");
-  assert.equal(draws, 1, "episode: one draw consumed");
-  assert.equal(offerLevelChange(mob, () => 0), false, "episode: same approach stays refused");
-  assert.equal(draws, 1, "episode: no re-roll inside the episode window");
-  mob._ledgeClock = 7;
-  assert.equal(offerLevelChange(mob, () => 0), false, "episode: window expired, draws again (still refuses)");
-  assert.equal(draws, 2, "episode: exactly one new draw after the window");
+  assert.equal(offerLevelChange(mob, () => { draws++; return 0.999; }), true, "episode: the seen flight is taken at once");
+  assert.equal(draws, 0, "episode: no draw consumed");
+  assert.ok(mob.roam?.flight?.length >= 1, "episode: the flight queue is carried");
 }
-console.log("PASS episode-coin");
+console.log("PASS episode-deterministic");
 
 // --- trajectory gate: a flight outside the chosen heading cone is
-// never taken, even when the coin would accept; inside it, it draws.
+// never taken; inside it, it is taken.
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1 };
   buildRig(h, { floor: 1 });
@@ -1157,7 +1374,10 @@ console.log("PASS exposure");
   const found = scanStep(mob);
   assert.equal(found?.quality, "ledge", "long tread: a drop 4 cells past the landing is a ledge, not a flight");
   mob.stepRng = () => 0;
-  assert.equal(offerLevelChange(mob, () => 0), false, "long tread: the witness door refuses");
+  // The flight read ranges to FLIGHT_SCAN (5): a tread run of 4 IS a
+  // flight now, so the witness door takes it (the classification
+  // horizon above is unchanged — exposure qualities stay 3-scoped).
+  assert.equal(offerLevelChange(mob, () => 0), true, "long tread: a 4-run flight is taken deterministically");
 }
 console.log("PASS basin-mound-policy");
 
@@ -1383,4 +1603,1568 @@ console.log("PASS 2wide-pocket-exit");
     `putback: yellow re-takes on a tread promptly (first step @${firstOnTread})`);
 }
 console.log("PASS grab-putback");
+
+// --- flight matrix: the simplified take, end to end through the real
+// farm tick — up and down, 8 directions, pig and cow, 1- and 2-wide,
+// tread runs of 1 and 3 blocks, dry and wet. The mob starts facing
+// the flight with its target beyond it (the decide path); each case
+// must walk the whole flight, release, and walk on, never buried.
+// Every tread of a matrix flight walked in order (cell coordinates
+// read back in the flight's (u, v) frame) — reaching the far level by
+// contouring around the side does not count.
+function assertMatrixTreads(trace, rig, dx, dz, down, label) {
+  const norm = dx * dx + dz * dz;
+  let from = 0;
+  for (let i = 1; i <= rig.N; i++) {
+    const lvl = down ? rig.startLevel - i : rig.startLevel + i;
+    const at = trace.findIndex((p, t) => {
+      if (t < from || Math.abs(p.y - lvl) > 0.6) return false;
+      const cx = Math.floor(p.x), cz = Math.floor(p.z);
+      const u = Math.round((cx * dx + cz * dz) / norm);
+      const v = Math.round((cx * -dz + cz * dx) / norm);
+      return u >= (i - 1) * rig.L + 1 && u <= i * rig.L && v >= 0 && v < rig.W;
+    });
+    assert.ok(at >= 0, `${label}: tread ${i} walked in order`);
+    from = at + 1;
+  }
+}
+
+function flightRigMatrix({ dx, dz, down, W, L, N, bare = false }) {
+  const px = -dz, pz = dx; // lateral unit
+  const cell = (u, v) => [dx * u + px * v, dz * u + pz * v];
+  const startLevel = down ? 8 : 3;
+  const farLevel = down ? startLevel - N : startLevel + N;
+  const h = {};
+  const put = (u, v, lvl) => { const [x, z] = cell(u, v); h[`${x},${z}`] = lvl; };
+  for (let u = -6; u <= 0; u++) for (let v = -3; v <= W + 2; v++) put(u, v, startLevel);
+  for (let i = 1; i <= N; i++) {
+    const lvl = down ? startLevel - i : startLevel + i;
+    for (let u = (i - 1) * L + 1; u <= i * L; u++) {
+      for (let v = 0; v < W; v++) put(u, v, lvl);
+    }
+  }
+  for (let u = N * L + 1; u <= N * L + 6; u++) for (let v = -3; v <= W + 2; v++) put(u, v, farLevel);
+  if (bare) {
+    buildColumns(h);
+    // A rotated lattice (diagonal directions) puts only even-parity
+    // cells: fill the start/far platform rectangles in real (u, v)
+    // coordinates so the platforms are solid, while the tread cells
+    // stay exactly the put() cells (corner-touching pads on diagonals).
+    const norm = dx * dx + dz * dz;
+    const pts = Object.keys(h).map((k) => k.split(",").map(Number));
+    const x0 = Math.min(...pts.map((p) => p[0])) - 1, x1 = Math.max(...pts.map((p) => p[0])) + 1;
+    const z0 = Math.min(...pts.map((p) => p[1])) - 1, z1 = Math.max(...pts.map((p) => p[1])) + 1;
+    for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) {
+      const u = (x * dx + z * dz) / norm, v = (x * -dz + z * dx) / norm;
+      const lvl = (u >= -6.5 && u < 0.5 && v >= -3.5 && v < W + 1.5) ? startLevel
+        : (u > N * L - 0.5 && u < N * L + 6.5 && v >= -3.5 && v < W + 1.5) ? farLevel
+        : null;
+      if (lvl != null) for (let y = 0; y < lvl; y++) setBlock(x, y, z, STONE);
+    }
+  }
+  else buildRig(h, { floor: down ? farLevel : startLevel });
+  const [sx, sz] = cell(-2, 0);
+  const [tx, tz] = cell(N * L + 6, 0);
+  return {
+    start: [sx + 0.5, startLevel, sz + 0.5],
+    yaw: Math.atan2(dx, dz),
+    target: { x: tx + 0.5, z: tz + 0.5 },
+    startLevel, farLevel, cell, L, N, W,
+  };
+}
+{
+  const DIRS8 = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  const configs = [
+    { W: 1, L: 1, N: 3 },
+    { W: 2, L: 3, N: 2 },
+    { W: 1, L: 5, N: 2 },
+  ];
+  let cases = 0;
+  for (const cfg of configs) {
+    for (const [dx, dz] of DIRS8) {
+      for (const down of [true, false]) {
+        for (const kind of ["pig", "cow"]) {
+          const rig = flightRigMatrix({ dx, dz, down, ...cfg });
+          const [sx, sy, sz] = rig.start;
+          const mob = makeMob(sx, sy, sz, rig.yaw, mulberry32(11), kind);
+          mob.stepRng = () => 0.999;
+          const flight = detectStairFlight(mob, { refYaw: rig.yaw, maxTurn: Math.PI / 2 });
+          assert.ok(flight != null, `matrix ${kind} d=${dx},${dz} down=${down} ${JSON.stringify(cfg)}: flight detected`);
+          assert.ok(flight.cells.filter((c, i) => i === 0 || c.y !== flight.cells[i - 1].y).length >= 2,
+            `matrix: ≥2 marches detected`);
+          assert.equal(maybeTakeStair(mob, () => 0.999, { heading: rig.yaw }), true,
+            `matrix ${kind} d=${dx},${dz} down=${down}: seen flight taken`);
+          const trace = run(mob, rig.target, 1600);
+          assertMatrixTreads(trace, rig, dx, dz, down, `matrix ${kind} d=${dx},${dz} down=${down}`);
+          const reached = down
+            ? trace.some((p) => p.y <= rig.farLevel + 1e-3)
+            : trace.some((p) => p.y >= rig.farLevel - 1e-3);
+          assert.ok(reached, `matrix ${kind} d=${dx},${dz} down=${down} ${JSON.stringify(cfg)}: far level reached (start ${rig.startLevel} far ${rig.farLevel})`);
+          assert.ok(trace.some((p) => p.step), "matrix: the step commit owns the flight");
+          {
+            const buriedAt = trace.findIndex((p) => aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h));
+            assert.ok(buriedAt < 0,
+              `matrix ${kind} d=${dx},${dz} down=${down} ${JSON.stringify(cfg)}: never buried in rock (at=${buriedAt} ${JSON.stringify(trace[buriedAt])})`);
+          }
+          // Walks on after release: ≥3 blocks of travel once the far
+          // level is first reached (ordinary roam after the flight is
+          // heading-random, so direction is not asserted).
+          const atFar = trace.findIndex((p) => down ? p.y <= rig.farLevel + 1e-3 : p.y >= rig.farLevel - 1e-3);
+          let walked = 0;
+          for (let t = Math.max(1, atFar); t < trace.length; t++) {
+            walked += Math.hypot(trace[t].x - trace[t - 1].x, trace[t].z - trace[t - 1].z);
+          }
+          assert.ok(walked > 3,
+            `matrix ${kind} d=${dx},${dz} down=${down} ${JSON.stringify(cfg)}: walks on past the flight (walked=${walked.toFixed(1)})`);
+          assert.ok(trace.slice(atFar).some((p) => !p.step), "matrix: released after the flight");
+          cases++;
+        }
+      }
+    }
+  }
+  console.log(`PASS flight-matrix (${cases} cases)`);
+}
+
+// --- wet matrix subset: water on the first tread of a descent still
+// walks (buoyancy owns the wet landing); a floating start at the foot
+// of an up flight that crosses the surface climbs out dry.
+{
+  const DIRS8 = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  for (const [dx, dz] of DIRS8) {
+    const rig = flightRigMatrix({ dx, dz, down: true, W: 1, L: 1, N: 3 });
+    const [cx, cz] = rig.cell(1, 0);
+    setBlock(cx, rig.startLevel - 1, cz, WATER);
+    const [sx, sy, sz] = rig.start;
+    const mob = makeMob(sx, sy, sz, rig.yaw, mulberry32(11), "pig");
+    mob.floatCapable = true;
+    mob.capabilities = { walk: true, float: true };
+    mob.trng = () => 0.95;
+    assert.equal(maybeTakeStair(mob, () => 0, { heading: rig.yaw }), true,
+      `wet-matrix down d=${dx},${dz}: wet flight taken`);
+    const trace = run(mob, rig.target, 1600);
+    assert.ok(trace.some((p) => p.y <= rig.farLevel + 1e-3),
+      `wet-matrix down d=${dx},${dz}: wet tread walked to the bottom`);
+    assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+      "wet-matrix: never buried");
+  }
+  console.log("PASS wet-matrix-down");
+}
+{
+  for (const [dx, dz] of [[1, 0], [0, 1], [1, 1]]) {
+    for (const kind of ["pig", "cow"]) {
+      const rig = flightRigMatrix({ dx, dz, down: false, W: 1, L: 1, N: 3 });
+      // Submerge the start platform and the first two treads: the
+      // flight surfaces between tread 2 and 3.
+      for (let u = -4; u <= 0; u++) { const [x, z] = rig.cell(u, 0); setBlock(x, rig.startLevel, z, WATER); }
+      for (const [u, lvl] of [[1, rig.startLevel + 1], [2, rig.startLevel + 2]]) {
+        const [x, z] = rig.cell(u, 0);
+        setBlock(x, lvl, z, WATER);
+      }
+      const [sx, , sz] = rig.start;
+      const mob = makeMob(sx, 0, sz, rig.yaw, mulberry32(11), kind);
+      mob.floatCapable = true;
+      mob.capabilities = { walk: true, float: true };
+      // Float at the shared ride level over the start surface (S+1).
+      mob.pos.y = rig.startLevel + 1 - mob.h / 3;
+      mob.fallFrom = mob.pos.y;
+      assert.equal(maybeTakeStair(mob, () => 0, { heading: rig.yaw }), true,
+        `wet-matrix up d=${dx},${dz} ${kind}: submerged flight taken`);
+      const trace = run(mob, rig.target, 2000);
+      assert.ok(trace.some((p) => p.y >= rig.farLevel - 1e-3),
+        `wet-matrix up d=${dx},${dz} ${kind}: submerged flight surfaces and climbs out`);
+      assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+        "wet-matrix up: never buried");
+    }
+  }
+  console.log("PASS wet-matrix-up");
+}
+
+// --- mode doors on the matrix geometry: the lip standing offer in a
+// 1-wide trench, maybeTakeStair directly, and a nav plan over the
+// same flight must all agree the flight is taken.
+{
+  const rig = flightRigMatrix({ dx: 1, dz: 0, down: true, W: 1, L: 1, N: 3 });
+  // Walls either side of the trench (v=±1) raised above the treads.
+  for (let u = -2; u <= 3; u++) {
+    for (const v of [-1, 1]) {
+      const [x, z] = rig.cell(u, v);
+      for (let y = rig.startLevel; y <= rig.startLevel + 2; y++) setBlock(x, y, z, STONE);
+    }
+  }
+  const [sx, sy, sz] = rig.start;
+  const mob = makeMob(sx + 1.5, sy, sz, Math.PI / 2, mulberry32(11), "pig");
+  assert.equal(maybeTakeStair(mob, () => 0, { heading: Math.PI / 2, clearOnly: true }), true,
+    "lip-matrix: the standing offer takes the trench flight head");
+  assert.ok(mob.roam?.flight?.length >= 1, "lip-matrix: queue carried");
+}
+{
+  const rig = flightRigMatrix({ dx: 1, dz: 0, down: false, W: 2, L: 1, N: 3 });
+  const [sx, sy, sz] = rig.start;
+  const mob = makeMob(sx, sy, sz, rig.yaw, mulberry32(11), "cow");
+  const [tx, tz] = rig.cell(rig.N * rig.L + 5, 0);
+  const plan = assignNav(mob, createTarget("block", { x: tx, y: rig.farLevel - 1, z: tz }));
+  assert.ok(plan != null, "nav-matrix: the plan routes the up flight");
+  const trace = run(mob, rig.target, 2000);
+  assert.ok(trace.some((p) => p.y >= rig.farLevel - 1e-3), "nav-matrix: the plan climbs out");
+}
+console.log("PASS mode-doors-matrix");
+
+// --- tread runs to 5 work, 6 does not (the flight range bound).
+{
+  const h = {};
+  for (let x = -6; x <= 0; x++) for (let z = -1; z <= 1; z++) h[`${x},${z}`] = 8;
+  for (let x = 1; x <= 6; x++) h[`${x},0`] = 7;
+  for (let x = 7; x <= 12; x++) h[`${x},0`] = 6;
+  buildRig(h, { floor: 4 });
+  const mob = makeMob(-1.5, 8, 0.5, Math.PI / 2, mulberry32(11), "pig");
+  assert.equal(detectStairFlight(mob, { refYaw: Math.PI / 2 }), null,
+    "tread6: a 6-long tread run is beyond the flight range, no flight");
+  assert.equal(maybeTakeStair(mob, () => 0, { heading: Math.PI / 2 }), false,
+    "tread6: the take refuses");
+}
+console.log("PASS tread-range");
+
+// --- symmetry: orthogonal flights (an L with 90° turns, and the
+// colimaçon around a newel) walked down and UP. Up must retrace the
+// down path cell-for-cell in reverse — descendable is climbable, by
+// the same edges, aimed at the same landing points.
+function visitedPath(trace, path, stopIdx, yTol = 0.6) {
+  // path: [{x, z, y}] tread cells in down order. Returns the order in
+  // which distinct path cells are first entered at their level, up to
+  // and including the first entry into `stopIdx` (a released mob may
+  // wander back over the flight afterwards — that is not the walk).
+  const seen = [];
+  for (const p of trace) {
+    const cx = Math.floor(p.x), cz = Math.floor(p.z);
+    const i = path.findIndex((c) => c.x === cx && c.z === cz && Math.abs(p.y - c.y) <= yTol);
+    if (i >= 0 && seen[seen.length - 1] !== i) seen.push(i);
+    if (i === stopIdx) break;
+  }
+  return seen;
+}
+function assertSymmetricRun(label, mob, target, path, ticks) {
+  const trace = run(mob, target, ticks);
+  assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+    `${label}: never buried`);
+  return trace;
+}
+function orthogonalRig(legLen) {
+  const h = {};
+  const put = (x, z, lvl) => { h[`${x},${z}`] = lvl; };
+  for (let x = -6; x <= 0; x++) for (let z = -2; z <= 2; z++) put(x, z, 10);
+  const path = [];
+  for (let i = 1; i <= 2; i++) {
+    for (let x = (i - 1) * legLen + 1; x <= i * legLen; x++) { put(x, 0, 10 - i); path.push({ x, z: 0, y: 10 - i }); }
+  }
+  const xc = 2 * legLen;
+  for (let i = 1; i <= 2; i++) {
+    for (let z = -(i - 1) * legLen - 1; z >= -i * legLen; z--) { put(xc, z, 8 - i); path.push({ x: xc, z, y: 8 - i }); }
+  }
+  for (let x = xc - 1; x <= xc + 2; x++) for (let z = -2 * legLen - 2; z <= -2 * legLen + 1; z++) {
+    if (h[`${x},${z}`] == null) put(x, z, 6);
+  }
+  buildRig(h, { floor: 5 });
+  return { path, xc, legLen };
+}
+for (const legLen of [1, 2]) {
+  const { path, xc } = orthogonalRig(legLen);
+  for (const kind of ["pig", "cow"]) {
+  // Down: from the west platform, east leg then the 90° north leg.
+  let downSeen;
+  {
+    const mob = makeMob(-1.5, 10, 0.5, Math.PI / 2, mulberry32(11), kind);
+    assert.equal(maybeTakeStair(mob, () => 0, { heading: Math.PI / 2 }), true,
+      `orth${legLen}-${kind}: down flight taken`);
+    const trace = assertSymmetricRun(`orth${legLen}-${kind} down`, mob, { x: xc + 1.5, z: -2 * legLen - 0.5 }, path, 1800);
+    downSeen = visitedPath(trace, path, path.length - 1);
+    assert.deepEqual(downSeen, path.map((_, i) => i),
+      `orth${legLen}-${kind}: down walks every tread in order (seen=${JSON.stringify(downSeen)})`);
+    assert.ok(trace.some((p) => p.y <= 6 + 1e-3), `orth${legLen}-${kind}: down reaches the far platform`);
+  }
+  // Up: same rig, from the last tread of the north leg, facing back
+  // along the reversed path (south first, then the west turn).
+  {
+    const mob = makeMob(xc + 0.5, 6, -2 * legLen + 0.5, 0, mulberry32(11), kind);
+    assert.equal(maybeTakeStair(mob, () => 0, { heading: 0 }), true,
+      `orth${legLen}-${kind}: up flight taken`);
+    const trace = assertSymmetricRun(`orth${legLen}-${kind} up`, mob, { x: -5.5, z: 0.5 }, path, 1800);
+    // Climbs hop palier-to-palier: intermediate same-level cells are
+    // overflown mid-arc, so the level tolerance widens to the hop peak.
+    const upSeen = visitedPath(trace, path, 0, 1.6);
+    assert.deepEqual(upSeen, path.map((_, i) => path.length - 1 - i),
+      `orth${legLen}-${kind}: up retraces the down path in exact reverse (seen=${JSON.stringify(upSeen)})`);
+    assert.ok(trace.some((p) => p.y >= 10 - 1e-3), `orth${legLen}-${kind}: up reaches the top platform`);
+  }
+  }
+}
+console.log("PASS orthogonal-symmetry");
+
+// Colimaçon: the existing spiral rig climbed back up, ring cell by
+// ring cell in exact reverse of the descent.
+for (const kind of ["pig", "cow"]) {
+  spiralRig();
+  const ring = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+  const path = ring.map(([x, z], i) => ({ x, z, y: 8 - i }));
+  const mob = makeMob(1.5, 1, -0.5, -Math.PI / 2, mulberry32(11), kind);
+  assert.equal(maybeTakeStair(mob, () => 0, { heading: -Math.PI / 2 }), true,
+    "colimacon-up: the spiral flight is taken from the bottom tread");
+  const trace = assertSymmetricRun(`colimacon-up-${kind}`, mob, { x: 2.5, z: 0.5 }, path, 2400);
+  const upSeen = visitedPath(trace, path, 0, 1.6);
+  // Every ring tread climbed in exact reverse order — except possibly
+  // the top cell, where the straight-ahead rule legitimately exits
+  // east onto the adjacent top platform (the same +1 edge, read
+  // straight instead of turning onto the ring's last cell).
+  assert.deepEqual(upSeen.slice(0, path.length - 1), path.map((_, i) => path.length - 1 - i).slice(0, path.length - 1),
+    `colimacon-up: ring climbed in exact reverse to the top junction (seen=${JSON.stringify(upSeen)})`);
+  assert.ok(trace.some((p) => p.y >= 8 - 1e-3), "colimacon-up: reaches the top");
+}
+console.log("PASS colimacon-up");
+
+// --- hop unification repro rigs: the 1x1-pad helix climbed (down
+// only until now) and a laned corridor ending in an orthogonal up
+// flight. Both must work with the same executor as the descent.
+for (const kind of ["pig", "cow"]) {
+  // Same helix as padHelixRig but lifted +16: the bounded datum
+  // stops at y=0, so the test pads must live above the floor.
+  resetWorld("over");
+  clearEntryClaims();
+  setDimension("over");
+  const helix = [
+    [1, 0], [1, 1], [0, 1], [0, 0], [-1, 0], [-1, -1], [0, -1], [1, -1],
+    [2, -1], [2, 0], [2, 1], [2, 2], [1, 2], [0, 2], [-1, 2], [-2, 2],
+    [-2, 1], [-2, 0], [-2, -1], [-2, -2], [-1, -2], [0, -2], [1, -2], [2, -2],
+  ];
+  helix.forEach(([x, z], i) => setBlock(x, 28 - i, z, STONE));
+  const path = helix.map(([x, z], i) => ({ x, z, y: 29 - i }));
+  const last = path[path.length - 1];
+  const mob = makeMob(last.x + 0.5, last.y, last.z + 0.5, -Math.PI / 2, mulberry32(11), kind);
+  assert.equal(maybeTakeStair(mob, () => 0, { heading: -Math.PI / 2 }), true,
+    "pad-up: the helix flight is taken from the bottom pad");
+  const trace = assertSymmetricRun(`pad-up-${kind}`, mob, { x: 1.5, z: 0.5 }, path, 2400);
+  const upSeen = visitedPath(trace, path, 0, 1.6);
+  assert.deepEqual(upSeen.slice(0, path.length), path.map((_, i) => path.length - 1 - i),
+    `pad-up: every pad climbed in exact reverse (seen=${JSON.stringify(upSeen)})`);
+  assert.ok(trace.some((p) => p.y >= 29 - 1e-3), "pad-up: reaches the top pad");
+}
+console.log("PASS pad-up");
+
+for (const kind of ["pig", "cow"]) {
+  // Corridor in lane (servo latches it), dead-ending into an
+  // orthogonal (90°) up flight: the lip take must accept the turn
+  // when no flat cell continues ahead, and the climb must hop.
+  const h = {};
+  for (let x = -8; x <= 2; x++) {
+    h[`${x},0`] = 5;
+    h[`${x},1`] = 8; h[`${x},-1`] = 8;
+  }
+  h["2,-1"] = 6; h["2,-2"] = 7; h["2,-3"] = 8;
+  for (let x = 0; x <= 4; x++) for (let z = -5; z <= -3; z++) if (h[`${x},${z}`] == null) h[`${x},${z}`] = 8;
+  buildRig(h, { floor: 4 });
+  const mob = makeMob(-7.5, 5, 0.5, Math.PI / 2, mulberry32(11), kind);
+  const trace = run(mob, { x: 2.5, z: -4.5 }, 1800);
+  const atTop = trace.findIndex((p) => p.y >= 8 - 1e-3);
+  assert.ok(atTop >= 0 && atTop < 1200,
+    `lane-orth-up: the laned corridor takes the orthogonal flight promptly (atTop=${atTop})`);
+  const seq = [];
+  for (const p of trace) {
+    const cx = Math.floor(p.x), cz = Math.floor(p.z);
+    if (cx === 2 && cz === -1 && seq.length === 0) seq.push(6);
+    if (cx === 2 && cz === -2 && seq.length === 1) seq.push(7);
+    if (cx === 2 && cz === -3 && seq.length === 2) seq.push(8);
+  }
+  assert.deepEqual(seq, [6, 7, 8], "lane-orth-up: flight cells climbed in order");
+}
+console.log("PASS lane-orth-up");
+
+// --- the flight continues while it is climbable/descendable: a
+// 24-marche colimaçon (3 full turns, same columns revisited at new
+// levels) walked in ONE commit each way — no release, no ground-exit
+// break, no trail/cap interruption — plus the junction case (flat
+// run-out beside a turning continuation) and the sign filter.
+function longSpiralRig(marches = 24, topY = 40) {
+  resetWorld("over");
+  clearEntryClaims();
+  setDimension("over");
+  const ring = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+  const path = [];
+  for (let i = 0; i < marches; i++) {
+    const [x, z] = ring[i % 8];
+    const lvl = topY - i;
+    path.push({ x, z, y: lvl });
+    setBlock(x, lvl - 1, z, STONE);
+  }
+  for (let y = 0; y <= topY; y++) setBlock(0, y, 0, STONE);
+  // Start platform beside the first tread, floor far below the last.
+  setBlock(2, topY - 1, 0, STONE);
+  setBlock(2, topY - 1, 1, STONE);
+  for (let x = -4; x <= 4; x++) for (let z = -4; z <= 4; z++) {
+    if (!path.some((c) => c.x === x && c.z === z)) setBlock(x, topY - marches - 1, z, STONE);
+  }
+  return { path, topY };
+}
+function assertContinuous(trace, label) {
+  const firstStep = trace.findIndex((p) => p.step);
+  assert.ok(firstStep >= 0, `${label}: a step commit owns the walk`);
+  // No teleport: per-tick displacement stays within one stride +
+  // hop/fall rates (a snap/elevator would jump a full level).
+  for (let t = 1; t < trace.length; t++) {
+    const dy = Math.abs(trace[t].y - trace[t - 1].y);
+    const dxz = Math.hypot(trace[t].x - trace[t - 1].x, trace[t].z - trace[t - 1].z);
+    assert.ok(dy <= 0.3 && dxz <= 0.15,
+      `${label}: no teleport at tick ${t} (dy=${dy.toFixed(2)} dxz=${dxz.toFixed(2)} at ${JSON.stringify(trace[t])})`);
+  }
+  return firstStep;
+}
+for (const kind of ["pig", "cow"]) {
+  const { path, topY } = longSpiralRig();
+  const mob = makeMob(1.5, topY, 0.5, 0, mulberry32(11), kind);
+  assert.equal(maybeTakeStair(mob, () => 0, { heading: 0 }), true, "long-spiral: down take");
+  const trace = run(mob, { x: 20.5, z: 20.5 }, 3000);
+  const from = assertContinuous(trace, "long-spiral down");
+  const farLvl = path[path.length - 1].y;
+  const atFar = trace.findIndex((p) => p.y <= farLvl + 1e-3);
+  assert.ok(atFar > from, "long-spiral down: reaches the bottom");
+  assert.ok(trace.slice(from, atFar + 1).every((p) => p.step),
+    "long-spiral down: ONE commit the whole way (no break at caps/junctions)");
+  assert.deepEqual(visitedPath(trace, path, path.length - 1), path.map((_, i) => i),
+    "long-spiral down: every marche in order");
+}
+for (const kind of ["pig", "cow"]) {
+  const { path, topY } = longSpiralRig();
+  const last = path[path.length - 1], prev = path[path.length - 2];
+  const yaw = Math.atan2(prev.x - last.x, prev.z - last.z);
+  const mob = makeMob(last.x + 0.5, last.y, last.z + 0.5, yaw, mulberry32(11), kind);
+  assert.equal(maybeTakeStair(mob, () => 0, { heading: yaw }), true, "long-spiral: up take");
+  const trace = run(mob, { x: 2.5, z: 0.5 }, 4200);
+  const from = assertContinuous(trace, "long-spiral up");
+  const atTop = trace.findIndex((p) => p.y >= topY - 1e-3);
+  assert.ok(atTop > from, "long-spiral up: reaches the top");
+  assert.ok(trace.slice(from, atTop + 1).every((p) => p.step),
+    "long-spiral up: ONE commit the whole way (no break at caps/junctions)");
+  // First-visit order (the last ring cell may be bypassed via the
+  // adjacent top platform — straight-ahead wins there, as in the
+  // colimaçon rig; the climb itself must still be exact reverse).
+  const upSeen = visitedPath(trace, path, 0, 1.6);
+  const firstOrder = upSeen.filter((v, i) => upSeen.indexOf(v) === i);
+  assert.deepEqual(firstOrder.slice(0, path.length - 1),
+    path.map((_, i) => path.length - 1 - i).slice(0, path.length - 1),
+    `long-spiral up: every marche in exact reverse (seen=${JSON.stringify(upSeen)})`);
+}
+console.log("PASS long-spiral-continuous");
+
+// Junction: the flight exceeds one detection segment (6) by the
+// time it reaches a tread that ALSO has a flat run-out east — the
+// chain must still take the turning north continuation.
+{
+  const h = {};
+  for (let x = -6; x <= 0; x++) for (let z = -2; z <= 2; z++) h[`${x},${z}`] = 12;
+  for (let i = 1; i <= 6; i++) h[`${i},0`] = 12 - i; // junction tread (6,0) at 6
+  h["7,0"] = 6; h["8,0"] = 6; // flat run-out east of the junction
+  h["6,-1"] = 5; h["6,-2"] = 4;
+  for (let x = 4; x <= 8; x++) for (let z = -4; z <= -2; z++) if (h[`${x},${z}`] == null) h[`${x},${z}`] = 4;
+  buildRig(h, { floor: 3 });
+  const mob = makeMob(-1.5, 12, 0.5, Math.PI / 2, mulberry32(11), "pig");
+  assert.equal(maybeTakeStair(mob, () => 0, { heading: Math.PI / 2 }), true, "junction: take");
+  const trace = run(mob, { x: 6.5, z: -3.5 }, 1800);
+  const path = [
+    { x: 1, z: 0, y: 11 }, { x: 2, z: 0, y: 10 }, { x: 3, z: 0, y: 9 },
+    { x: 4, z: 0, y: 8 }, { x: 5, z: 0, y: 7 }, { x: 6, z: 0, y: 6 },
+    { x: 6, z: -1, y: 5 }, { x: 6, z: -2, y: 4 },
+  ];
+  assert.deepEqual(visitedPath(trace, path, path.length - 1), path.map((_, i) => i),
+    "junction: flight continues through the turning continuation past the flat run-out");
+}
+console.log("PASS junction-continuation");
+
+// On a ridge with a down flight west and an up flight east, detection
+// returns both directions (the trajectory/cone gates choose between
+// them, never a sign lock — a sawtooth flight reverses sign mid-path).
+{
+  const h = { ...platform(-2, 0, -2, 2, 8), "1,0": 9, "2,0": 10, "-3,0": 7, "-4,0": 6 };
+  buildRig(h, { floor: 4 });
+  const mob = makeMob(0.5, 8, 0.5, Math.PI / 2, mulberry32(11), "pig");
+  const all = detectStairFlights(mob, {});
+  assert.ok(all.some((f) => f.sign === 1), "sign: the up flight is detected");
+  assert.ok(all.some((f) => f.sign === -1), "sign: the down flight is detected");
+  assert.ok(all[0].sign === 1, "sign: the ahead flight ranks first");
+}
+console.log("PASS sign-directions");
+
+// --- nav iso: the green plan climbs the same spirals the yellow
+// commit climbs, with the same hop executor — ring, 1x1 pads and
+// the pinwheel around its newel, up and (already covered) down.
+{
+  spiralRig();
+  const ring = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+  const path = ring.map(([x, z], i) => ({ x, z, y: 8 - i }));
+  const mob = makeMob(1.5, 1, -0.5, -Math.PI / 2, mulberry32(11), "pig");
+  const plan = assignNav(mob, createTarget("block", { x: 2, y: 7, z: 0 }));
+  assert.ok(plan != null, "nav-spiral-up: the plan routes the colimaçon up");
+  const trace = run(mob, { x: 2.5, z: 0.5 }, 3000);
+  const upSeen = visitedPath(trace, path, 0, 1.6);
+  // First-visit order (a replan may bounce the mob over the first
+  // tread once; the climb itself must still be ring-reverse).
+  const firstOrder = upSeen.filter((v, i) => upSeen.indexOf(v) === i);
+  assert.deepEqual(firstOrder.slice(0, path.length - 1), path.map((_, i) => path.length - 1 - i).slice(0, path.length - 1),
+    `nav-spiral-up: ring climbed in reverse (seen=${JSON.stringify(upSeen)})`);
+  assert.ok(trace.some((p) => p.y >= 8 - 1e-3), "nav-spiral-up: reaches the top");
+}
+console.log("PASS nav-spiral-up");
+{
+  resetWorld("over");
+  clearEntryClaims();
+  setDimension("over");
+  const helix = [
+    [1, 0], [1, 1], [0, 1], [0, 0], [-1, 0], [-1, -1], [0, -1], [1, -1],
+    [2, -1], [2, 0], [2, 1], [2, 2], [1, 2], [0, 2], [-1, 2], [-2, 2],
+    [-2, 1], [-2, 0], [-2, -1], [-2, -2], [-1, -2], [0, -2], [1, -2], [2, -2],
+  ];
+  helix.forEach(([x, z], i) => setBlock(x, 28 - i, z, STONE));
+  const path = helix.map(([x, z], i) => ({ x, z, y: 29 - i }));
+  const last = path[path.length - 1];
+  const mob = makeMob(last.x + 0.5, last.y, last.z + 0.5, -Math.PI / 2, mulberry32(11), "pig");
+  const plan = assignNav(mob, createTarget("block", { x: 1, y: 28, z: 0 }));
+  assert.ok(plan != null, "nav-pad-up: the plan routes the pad helix up");
+  const trace = run(mob, { x: 1.5, z: 0.5 }, 4200);
+  const upSeen = visitedPath(trace, path, 0, 1.6);
+  const firstOrder = upSeen.filter((v, i) => upSeen.indexOf(v) === i);
+  assert.deepEqual(firstOrder, path.map((_, i) => path.length - 1 - i),
+    `nav-pad-up: every pad climbed in exact reverse (seen=${JSON.stringify(upSeen)})`);
+  assert.ok(trace.some((p) => p.y >= 29 - 1e-3), "nav-pad-up: reaches the top pad");
+}
+console.log("PASS nav-pad-up");
+{
+  pinwheelRig();
+  const mob = makeMob(2.5, 2, 1.5, Math.PI, mulberry32(11), "pig");
+  const plan = assignNav(mob, createTarget("block", { x: 1, y: 7, z: 0 }));
+  assert.ok(plan != null, "nav-pinwheel-up: the plan routes the pinwheel up");
+  const trace = run(mob, { x: 1.5, z: 0.5 }, 3000);
+  assert.ok(trace.some((p) => p.y >= 8 - 1e-3),
+    `nav-pinwheel-up: climbs the diagonal spiral to the top (maxY=${Math.max(...trace.map((p) => p.y))})`);
+  assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+    "nav-pinwheel-up: never buried");
+}
+console.log("PASS nav-pinwheel-up");
+
+// --- nav in REAL corridor geometry: walled 1-wide spiral (the lane
+// servo engages there), the chain-built spiral, and a laned corridor
+// ending in an orthogonal flight — all climbed under nav.
+{
+  const ring = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+  const path = ring.map(([x, z], i) => ({ x, z, y: 16 - i }));
+  const h = {};
+  for (const c of path) h[`${c.x},${c.z}`] = c.y;
+  // Outer wall ring (radius 2), tall; gaps: entry (2,-1) at floor
+  // level 9 and exit (2,0) at the top level 16.
+  for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
+    if (Math.max(Math.abs(x), Math.abs(z)) !== 2) continue;
+    if (x === 2 && z === -1) { h[`${x},${z}`] = 9; continue; }
+    if (x === 2 && z === 0) { h[`${x},${z}`] = 16; continue; }
+    h[`${x},${z}`] = 19;
+  }
+  buildRig(h, { floor: 8 });
+  for (let y = 0; y <= 19; y++) setBlock(0, y, 0, STONE);
+  const mob = makeMob(2.5, 9, -0.5, -Math.PI / 2, mulberry32(11), "pig");
+  const plan = assignNav(mob, createTarget("block", { x: 2, y: 15, z: 0 }));
+  assert.ok(plan != null, "nav-wall-spiral: the plan routes the walled spiral up");
+  const trace = run(mob, { x: 2.5, z: 0.5 }, 3600);
+  const upSeen = visitedPath(trace, path, 0, 1.6);
+  const firstOrder = upSeen.filter((v, i) => upSeen.indexOf(v) === i);
+  assert.deepEqual(firstOrder.slice(0, path.length - 1), path.map((_, i) => path.length - 1 - i).slice(0, path.length - 1),
+    `nav-wall-spiral: ring climbed in reverse (seen=${JSON.stringify(upSeen)})`);
+  assert.ok(trace.some((p) => p.y >= 16 - 1e-3), "nav-wall-spiral: reaches the top exit");
+  assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+    "nav-wall-spiral: never buried");
+}
+console.log("PASS nav-wall-spiral");
+for (const kind of ["pig", "cow"]) {
+  const { floorTop, topY } = chainSpiralRig();
+  const mob = makeMob(6.5, floorTop, 6.5, Math.atan2(-6, -6), mulberry32(11), kind);
+  const plan = assignNav(mob, createTarget("block", { x: 2, y: topY - 1, z: 0 }));
+  assert.ok(plan != null, "nav-chain-spiral: the plan routes the chain spiral up");
+  const trace = run(mob, { x: 2.5, z: 0.5 }, 4200);
+  assert.ok(trace.some((p) => p.y >= topY - 1e-3),
+    `nav-chain-spiral: climbs to the top (maxY=${Math.max(...trace.map((p) => p.y))})`);
+  assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+    "nav-chain-spiral: never buried");
+}
+console.log("PASS nav-chain-spiral");
+{
+  const h = {};
+  for (let x = -8; x <= 2; x++) {
+    h[`${x},0`] = 5;
+    h[`${x},1`] = 8; h[`${x},-1`] = 8;
+  }
+  h["2,-1"] = 6; h["2,-2"] = 7; h["2,-3"] = 8;
+  for (let x = 0; x <= 4; x++) for (let z = -5; z <= -3; z++) if (h[`${x},${z}`] == null) h[`${x},${z}`] = 8;
+  buildRig(h, { floor: 4 });
+  const mob = makeMob(-7.5, 5, 0.5, Math.PI / 2, mulberry32(11), "pig");
+  const plan = assignNav(mob, createTarget("block", { x: 2, y: 7, z: -3 }));
+  assert.ok(plan != null, "nav-lane-orth: the plan routes the laned corridor flight");
+  const trace = run(mob, { x: 2.5, z: -4.5 }, 1800);
+  const atTop = trace.findIndex((p) => p.y >= 8 - 1e-3);
+  assert.ok(atTop >= 0 && atTop < 1500,
+    `nav-lane-orth: reaches the top promptly (atTop=${atTop})`);
+}
+console.log("PASS nav-lane-orth");
+{
+  // Multi-turn colimaçon under nav: the same XZ columns repeat at
+  // new levels, so projected-index arming overshoots treads and
+  // wedges the mob on the newel corner — the edge must arm
+  // sequentially from the occupied cell (yellow parity).
+  const { path, topY } = longSpiralRig(24, 40);
+  const last = path[path.length - 1], prev = path[path.length - 2];
+  const yaw = Math.atan2(prev.x - last.x, prev.z - last.z);
+  const mob = makeMob(last.x + 0.5, last.y, last.z + 0.5, yaw, mulberry32(11), "pig");
+  const plan = assignNav(mob, createTarget("block", { x: 2, y: topY - 1, z: 0 }));
+  assert.ok(plan != null, "nav-long-spiral: the plan routes the multi-turn spiral up");
+  const trace = run(mob, { x: 2.5, z: 0.5 }, 4200);
+  const upSeen = visitedPath(trace, path, 0, 1.6);
+  const firstOrder = upSeen.filter((v, i) => upSeen.indexOf(v) === i);
+  // The plan exits via the (2,1) platform tread, bypassing the top
+  // ring cell (1,0) — the same straight-ahead bypass as the colimaçon
+  // above; every other marche must appear in exact reverse.
+  assert.deepEqual(firstOrder.slice(0, path.length - 1), path.map((_, i) => path.length - 1 - i).slice(0, path.length - 1),
+    `nav-long-spiral: every marche climbed in reverse (seen=${JSON.stringify(upSeen)})`);
+  for (let t = 1; t < trace.length; t++) {
+    const dy = Math.abs(trace[t].y - trace[t - 1].y);
+    const dxz = Math.hypot(trace[t].x - trace[t - 1].x, trace[t].z - trace[t - 1].z);
+    assert.ok(dy <= 0.3 && dxz <= 0.15,
+      `nav-long-spiral: no teleport at tick ${t} (dy=${dy.toFixed(2)} dxz=${dxz.toFixed(2)})`);
+  }
+  assert.ok(trace.some((p) => p.y >= topY - 1e-3), "nav-long-spiral: reaches the top");
+}
+console.log("PASS nav-long-spiral");
+
+// --- climb-hop invariant: a yellow step commit climbing +1 rises by
+// a hop arc onto the tread, never by an in-place lift.
+{
+  longSpiralRig(24, 40);
+  const mob = makeMob(0.5, 18, -0.5, -Math.PI / 2, mulberry32(11), "pig");
+  mob.roam = { mode: "commit", heading: -Math.PI / 2, target: { x: -0.5, z: -0.5 }, tgt: { x: -0.5, z: -0.5 },
+    stepY: 19, stepSign: 1, step: true, t: 0, span: 1e9, runT: 0, stallT: 0, flight: null };
+  mob.target = { x: -0.5, z: -0.5 };
+  let sawHop = false, climbed = false;
+  for (let i = 0; i < 240; i++) {
+    tickFarmMob(mob, DT, () => mob.roam?.target ?? { x: -0.5, z: -0.5 }, mob.rand, null);
+    if (mob.hop) sawHop = true;
+    if (mob.pos.y >= 19 - 1e-3) climbed = true;
+  }
+  assert.ok(sawHop, "climb-hop: the +1 tread is reached by a hop arc");
+  assert.ok(climbed, "climb-hop: the mob lands on the tread above");
+}
+console.log("PASS climb-hop");
+
+// --- 1-wide ring tread around a tall pillar, void outside: pillar
+// on the left of the climb, drop on the right. Both executors must
+// climb it (and not wedge on the pillar corner).
+function pillarRingRig() {
+  const ring = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+  const path = ring.map(([x, z], i) => ({ x, z, y: 20 - i }));
+  const h = {};
+  for (const c of path) h[`${c.x},${c.z}`] = c.y;
+  for (let x = 2; x <= 5; x++) { h[`${x},-1`] = 13; h[`${x},0`] = 20; }
+  buildRig(h, { floor: 3 });
+  for (let y = 0; y <= 25; y++) setBlock(0, y, 0, STONE);
+  return path;
+}
+{
+  const path = pillarRingRig();
+  const mob = makeMob(2.5, 13, -0.5, -Math.PI / 2, mulberry32(11), "pig");
+  assert.equal(maybeTakeStair(mob, () => 0, { heading: -Math.PI / 2 }), true, "pillar-ring yellow: take");
+  const trace = run(mob, { x: 4.5, z: 0.5 }, 3000);
+  assert.ok(trace.some((p) => p.y >= 20 - 1e-3),
+    `pillar-ring yellow: reaches the top (maxY=${Math.max(...trace.map((p) => p.y))})`);
+  assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+    "pillar-ring yellow: never buried");
+}
+for (const kind of ["pig", "cow"]) {
+  const path = pillarRingRig();
+  const mob = makeMob(2.5, 13, -0.5, -Math.PI / 2, mulberry32(11), kind);
+  const plan = assignNav(mob, createTarget("block", { x: 4, y: 19, z: 0 }));
+  assert.ok(plan != null, `pillar-ring nav ${kind}: plan exists`);
+  const trace = run(mob, { x: 4.5, z: 0.5 }, 4200);
+  assert.ok(trace.some((p) => p.y >= 20 - 1e-3),
+    `pillar-ring nav ${kind}: reaches the top (maxY=${Math.max(...trace.map((p) => p.y))})`);
+  assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+    `pillar-ring nav ${kind}: never buried`);
+}
+console.log("PASS pillar-ring");
+{
+  // Corner-hugging start: on the bottom tread, offset toward the
+  // pillar corner (footprint grazing the tall neighbouring tread
+  // column) — the climb must extract and go through, both modes.
+  for (const mode of ["yellow", "nav"]) {
+    pillarRingRig();
+    const mob = makeMob(1.68, 13, -0.32, -Math.PI / 2, mulberry32(11), "pig");
+    if (mode === "yellow") {
+      assert.equal(maybeTakeStair(mob, () => 0, { heading: -Math.PI / 2 }), true, "pillar-corner yellow: take");
+    } else {
+      assert.ok(assignNav(mob, createTarget("block", { x: 4, y: 19, z: 0 })) != null, "pillar-corner nav: plan");
+    }
+    const trace = run(mob, { x: 4.5, z: 0.5 }, 4200);
+    assert.ok(trace.some((p) => p.y >= 20 - 1e-3),
+      `pillar-corner ${mode}: reaches the top (maxY=${Math.max(...trace.map((p) => p.y))})`);
+  }
+}
+console.log("PASS pillar-corner");
+
+// --- zigzag stairs: treads alternating laterally / diagonal-only
+// steps. Both executors must climb them without blocking or
+// U-turning (no return to an earlier tread after leaving it).
+function assertNoUTurn(trace, path, label) {
+  const seq = visitedPath(trace, path, path.length, 1.6);
+  let hi = -1;
+  for (const v of seq) {
+    assert.ok(v >= hi - 1, `${label}: no U-turn (sequence=${JSON.stringify(seq)})`);
+    hi = Math.max(hi, v);
+  }
+  return seq;
+}
+function zigzagRig(bare = false) {
+  const h = {};
+  for (let x = -6; x <= 0; x++) for (let z = -1; z <= 2; z++) h[`${x},${z}`] = 12;
+  // East, diagonal SE, east, diagonal NE, east, diagonal SE.
+  const cells = [[1, 0], [2, 1], [3, 1], [4, 0], [5, 0], [6, 1]];
+  const path = cells.map(([x, z], i) => ({ x, z, y: 11 - i }));
+  for (const c of path) h[`${c.x},${c.z}`] = c.y;
+  for (let x = 7; x <= 10; x++) for (let z = -1; z <= 2; z++) h[`${x},${z}`] = 6;
+  if (bare) buildColumns(h);
+  else buildRig(h, { floor: 5 });
+  return path;
+}
+{
+  const path = zigzagRig();
+  const mob = makeMob(-1.5, 12, 0.5, Math.PI / 2, mulberry32(11), "pig");
+  assert.equal(maybeTakeStair(mob, () => 0, { heading: Math.PI / 2 }), true, "zigzag yellow: take");
+  const trace = run(mob, { x: 9.5, z: 0.5 }, 2400);
+  assert.ok(trace.some((p) => p.y <= 6 + 1e-3), "zigzag yellow: reaches the far platform");
+  // U-turn check scoped to the flight itself (after release the
+  // ordinary roam may legitimately retake the flight backwards).
+  const flightTrace = trace.slice(0, trace.findIndex((p) => p.y <= 6 + 1e-3) + 1);
+  const seq = assertNoUTurn(flightTrace, path, "zigzag yellow");
+  assert.deepEqual([...new Set(seq)], path.map((_, i) => i), "zigzag yellow: every tread in order");
+}
+{
+  const path = zigzagRig();
+  const mob = makeMob(-1.5, 12, 0.5, Math.PI / 2, mulberry32(11), "pig");
+  const plan = assignNav(mob, createTarget("block", { x: 9, y: 5, z: 0 }));
+  assert.ok(plan != null, "zigzag nav: plan exists");
+  const trace = run(mob, { x: 9.5, z: 0.5 }, 3000);
+  assert.ok(trace.some((p) => p.y <= 6 + 1e-3),
+    `zigzag nav: reaches the far platform (minY=${Math.min(...trace.map((p) => p.y))})`);
+  const flightTrace = trace.slice(0, trace.findIndex((p) => p.y <= 6 + 1e-3) + 1);
+  const seq = assertNoUTurn(flightTrace, path, "zigzag nav");
+  assert.deepEqual([...new Set(seq)], path.map((_, i) => i),
+    `zigzag nav: every tread in order (seq=${JSON.stringify(seq)})`);
+}
+console.log("PASS zigzag");
+{
+  // Diagonal-only staircase: every step is a diagonal 1x1 pad.
+  resetWorld("over");
+  clearEntryClaims();
+  setDimension("over");
+  const path = [];
+  for (let i = 1; i <= 6; i++) { path.push({ x: i, z: i, y: 12 - i }); setBlock(i, 11 - i, i, STONE); }
+  for (let x = -4; x <= 0; x++) for (let z = -4; z <= 0; z++) setBlock(x, 11, z, STONE);
+  for (let x = 6; x <= 9; x++) for (let z = 5; z <= 9; z++) setBlock(x, 5, z, STONE);
+  for (let x = -4; x <= 9; x++) for (let z = -4; z <= 9; z++) {
+    if (!path.some((c) => c.x === x && c.z === z)) setBlock(x, 4, z, STONE);
+  }
+  const mobY = makeMob(-1.5, 12, -1.5, Math.PI / 4, mulberry32(11), "pig");
+  assert.equal(maybeTakeStair(mobY, () => 0, { heading: Math.PI / 4 }), true, "diag yellow: take");
+  const traceY = run(mobY, { x: 7.5, z: 7.5 }, 2400);
+  assert.ok(traceY.some((p) => p.y <= 6 + 1e-3), "diag yellow: reaches the bottom");
+  assertNoUTurn(traceY.slice(0, traceY.findIndex((p) => p.y <= 6 + 1e-3) + 1), path, "diag yellow");
+  const mobN = makeMob(-1.5, 12, -1.5, Math.PI / 4, mulberry32(11), "pig");
+  const plan = assignNav(mobN, createTarget("block", { x: 7, y: 5, z: 7 }));
+  assert.ok(plan != null, "diag nav: plan exists");
+  const traceN = run(mobN, { x: 7.5, z: 7.5 }, 3000);
+  assert.ok(traceN.some((p) => p.y <= 6 + 1e-3),
+    `diag nav: reaches the bottom (minY=${Math.min(...traceN.map((p) => p.y))})`);
+  assertNoUTurn(traceN.slice(0, traceN.findIndex((p) => p.y <= 6 + 1e-3) + 1), path, "diag nav");
+}
+console.log("PASS diagonal-stairs");
+
+// --- right-angle diagonal flight: the tread front is a sawtooth of
+// axis-aligned corners facing the mob (height bands of x+z), so every
+// diagonal march is flanked by cells at the takeoff level — the
+// cardinal pair (flat + march) walks 2 where the diagonal walks √2
+// (one step surcharge either way). The yellow commit
+// faces the diagonal and mounts the corner points in one straight
+// line; the plan must do the same (a clear diagonal costs its
+// executed √2, a via crossing its walked centre->via->centre length,
+// and the crossing keeps its locked heading through the fall/hop),
+// up and down.
+{
+  function sawRig(down) {
+    const h = {};
+    for (let x = -10; x <= 14; x++) for (let z = -10; z <= 14; z++) {
+      const s = x + z;
+      h[`${x},${z}`] = down
+        ? (s <= -4 ? 12 : s >= 12 ? 4 : 12 - Math.floor((s + 4) / 2))
+        : (s <= -4 ? 8 : s >= 12 ? 16 : 8 + Math.floor((s + 4) / 2));
+    }
+    buildRig(h, { floor: 1 });
+    return down
+      ? { startY: 12, farY: 4, tgt: { x: 8, y: 3, z: 8 } }
+      : { startY: 8, farY: 16, tgt: { x: 8, y: 15, z: 8 } };
+  }
+  const yawDevFlight = (trace, down, farY) => {
+    const end = trace.findIndex((p) => down ? p.y <= farY + 1e-3 : p.y >= farY - 0.1);
+    assert.ok(end >= 0, "right-angle: flight window ends (far level reached)");
+    let worst = 0;
+    for (let i = 0; i <= end; i++) {
+      let d = Math.abs(trace[i].yaw - Math.PI / 4);
+      if (d > Math.PI) d = 2 * Math.PI - d;
+      if (d > worst) worst = d;
+    }
+    return worst;
+  };
+  // Cost pins: a clear diagonal (stairDiagonal via null, flanks at the
+  // takeoff level) executes straight, so its length is √2 — under the
+  // cardinal pair's 2 (edge costs are executed lengths only). A via
+  // crossing (the pinwheel newel) costs its walked centre->via->centre length.
+  {
+    sawRig(false);
+    const mob = makeMob(-0.5, 9, -0.5, Math.PI / 4, mulberry32(11));
+    const edges = neighborEdges({ mob }, { x: -1, y: 9, z: -1, wet: false });
+    const diag = edges.find((e) => e.x === 0 && e.z === 0);
+    assert.ok(diag && diag.y === 10, "right-angle: the clear diagonal edge exists");
+    assert.ok(Math.abs(diag.cost - Math.SQRT2) < 1e-9,
+      `right-angle: clear diagonal costs its executed √2 (cost=${diag.cost.toFixed(3)})`);
+  }
+  {
+    pinwheelRig();
+    const mob = makeMob(1.5, 8, 0.5, Math.PI, mulberry32(7));
+    const stair = stairDiagonal(mob, 1, 0, -1, 1, 8);
+    assert.ok(stair?.via, "right-angle: the pinwheel corner is a via crossing");
+    const edges = neighborEdges({ mob }, { x: 1, y: 8, z: 0, wet: false });
+    const cross = edges.find((e) => e.x === 0 && e.z === 1);
+    assert.ok(cross && cross.y === 7, "right-angle: the via crossing edge exists");
+    const expected = Math.hypot(stair.via.x - 1.5, stair.via.z - 0.5)
+      + Math.hypot(0.5 - stair.via.x, 1.5 - stair.via.z);
+    assert.ok(Math.abs(cross.cost - expected) < 1e-9,
+      `right-angle: via crossing costs its walked length (cost=${cross.cost.toFixed(3)}, expected=${expected.toFixed(3)})`);
+  }
+  for (const down of [true, false]) {
+    const dir = down ? "down" : "up";
+    // Yellow: faces the diagonal, one straight line, either sense.
+    let rig = sawRig(down);
+    let mob = makeMob(-3.5, rig.startY, -3.5, Math.PI / 4, mulberry32(11));
+    mob.stepRng = () => 0;
+    assert.equal(maybeTakeStair(mob, () => 0, { heading: Math.PI / 4 }), true,
+      `right-angle ${dir} yellow: take`);
+    let trace = run(mob, { x: 8.5, z: 8.5 }, 2400);
+    assert.ok(yawDevFlight(trace, down, rig.farY) < 0.35,
+      `right-angle ${dir} yellow: no re-facing mid-flight`);
+    // Nav: every level-changing planned step is diagonal, the first
+    // diag commit carries the exact grid heading, and the walk keeps
+    // the diagonal bearing through the falls/hops.
+    rig = sawRig(down);
+    mob = makeMob(-3.5, rig.startY, -3.5, Math.PI / 4, mulberry32(11));
+    const plan = assignNav(mob, createTarget("block", rig.tgt));
+    assert.ok(plan != null, `right-angle ${dir} nav: plan exists`);
+    let diagSteps = 0;
+    for (let i = 1; i < plan.cells.length; i++) {
+      const a = plan.cells[i - 1], b = plan.cells[i];
+      if (b.y === a.y) continue;
+      assert.ok(b.x !== a.x && b.z !== a.z,
+        `right-angle ${dir} nav: march ${i} is diagonal, no cardinal zigzag (cells=${JSON.stringify(plan.cells.slice(Math.max(0, i - 2), i + 2))})`);
+      diagSteps++;
+    }
+    assert.ok(diagSteps >= 4, `right-angle ${dir} nav: the flight is walked diagonally (${diagSteps} marches)`);
+    let diagHeading = null;
+    for (let t = 0; t < 1200 && diagHeading == null; t++) {
+      tickFarmMob(mob, DT, () => ({ x: 8.5, z: 8.5 }), mob.rand, null);
+      if (mob.roam?.diag === true) diagHeading = mob.roam.heading;
+    }
+    assert.ok(diagHeading != null, `right-angle ${dir} nav: a diag commit is issued`);
+    assert.ok(Math.abs(diagHeading - Math.PI / 4) < 1e-9,
+      `right-angle ${dir} nav: fresh diag heading is the exact grid diagonal (heading=${diagHeading})`);
+    rig = sawRig(down);
+    mob = makeMob(-3.5, rig.startY, -3.5, Math.PI / 4, mulberry32(11));
+    assignNav(mob, createTarget("block", rig.tgt));
+    trace = run(mob, { x: 8.5, z: 8.5 }, 2400);
+    const reached = down
+      ? trace.some((p) => p.y <= rig.farY + 1e-3)
+      : trace.some((p) => p.y >= rig.farY - 0.1);
+    assert.ok(reached, `right-angle ${dir} nav: reaches the far level`);
+    assert.ok(yawDevFlight(trace, down, rig.farY) < 0.35,
+      `right-angle ${dir} nav: keeps the diagonal bearing (no zigzag, no S-turn in the falls/hops)`);
+  }
+}
+console.log("PASS right-angle-diagonal");
+
+// --- bare matrix: 1-wide flights with NO safety floor, walked by the
+// green plan (the yellow commit is the parity oracle on the same rig).
+// Straight and corner-touching diagonal (pads joint by their vertical
+// edges only), both senses, both farm kinds. A missed tread falls
+// into the void, so reaching the far platform proves every march.
+{
+  const yawDevTo = (trace, yaw, down, farY) => {
+    const end = trace.findIndex((p) => down ? p.y <= farY + 1e-3 : p.y >= farY - 1e-3);
+    assert.ok(end >= 0, "bare-matrix: flight window ends (far level reached)");
+    let worst = 0;
+    for (let i = 0; i <= end; i++) {
+      let d = Math.abs(trace[i].yaw - yaw);
+      if (d > Math.PI) d = 2 * Math.PI - d;
+      if (d > worst) worst = d;
+    }
+    return worst;
+  };
+  const reachedFar = (trace, down, farY) => trace.some((p) => down ? p.y <= farY + 1e-3 : p.y >= farY - 1e-3);
+  const runNavBare = (rig, dx, dz, down, mob, label, checkHeading = true) => {
+    const [tx, tz] = rig.cell(rig.N * rig.L + 6, 0);
+    const plan = assignNav(mob, createTarget("block", { x: tx, y: rig.farLevel - 1, z: tz }));
+    assert.ok(plan != null, `${label}: plan exists`);
+    const trace = run(mob, rig.target, 3000);
+    assertMatrixTreads(trace, rig, dx, dz, down, label);
+    assert.ok(reachedFar(trace, down, rig.farLevel), `${label}: far level reached`);
+    if (checkHeading) assert.ok(yawDevTo(trace, rig.yaw, down, rig.farLevel) < 0.5, `${label}: heading kept`);
+    const buriedAt0 = trace.findIndex((p) => aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h));
+    assert.ok(buriedAt0 < 0, `${label}: never buried (at=${buriedAt0} ${JSON.stringify(trace[buriedAt0])} prev=${JSON.stringify(trace[buriedAt0 - 1])})`);
+  };
+  for (const [dx, dz] of [[1, 0], [0, 1], [1, 1], [1, -1]]) {
+    for (const down of [true, false]) {
+      const dir = down ? "down" : "up";
+      for (const kind of ["pig", "cow"]) {
+        const rig = flightRigMatrix({ dx, dz, down, W: 1, L: 1, N: 6, bare: true });
+        const [sx, sy, sz] = rig.start;
+        const mob = makeMob(sx, sy, sz, rig.yaw, mulberry32(11), kind);
+        runNavBare(rig, dx, dz, down, mob, `bare-matrix nav ${kind} d=${dx},${dz} ${dir}`);
+      }
+      // Yellow oracle on the same bare rig (pig).
+      const rig = flightRigMatrix({ dx, dz, down, W: 1, L: 1, N: 6, bare: true });
+      const [sx, sy, sz] = rig.start;
+      const mob = makeMob(sx, sy, sz, rig.yaw, mulberry32(11), "pig");
+      mob.stepRng = () => 0.999;
+      assert.equal(maybeTakeStair(mob, () => 0.999, { heading: rig.yaw }), true,
+        `bare-matrix yellow d=${dx},${dz} ${dir}: take`);
+      const trace = run(mob, rig.target, 2400);
+      const label = `bare-matrix yellow d=${dx},${dz} ${dir}`;
+      assertMatrixTreads(trace, rig, dx, dz, down, label);
+      assert.ok(reachedFar(trace, down, rig.farLevel), `${label}: far level reached`);
+    }
+  }
+  // Long 1-wide tread runs (L=5) and off-axis starts (lateral platform
+  // edge, facing sideways) under nav — the flight head is reached
+  // however the mob walks onto it.
+  for (const [dx, dz] of [[1, 0], [1, 1]]) {
+    for (const down of [true, false]) {
+      const dir = down ? "down" : "up";
+      const rigL = flightRigMatrix({ dx, dz, down, W: 1, L: 5, N: 3, bare: true });
+      const [lsx, lsy, lsz] = rigL.start;
+      // Yellow oracle first on the same bare long-run rig.
+      const mobY = makeMob(lsx, lsy, lsz, rigL.yaw, mulberry32(11), "pig");
+      mobY.stepRng = () => 0.999;
+      assert.equal(maybeTakeStair(mobY, () => 0.999, { heading: rigL.yaw }), true,
+        `bare-long yellow d=${dx},${dz} ${dir}: take`);
+      const traceY = run(mobY, rigL.target, 3000);
+      assertMatrixTreads(traceY, rigL, dx, dz, down, `bare-long yellow d=${dx},${dz} ${dir}`);
+      assert.ok(reachedFar(traceY, down, rigL.farLevel), `bare-long yellow d=${dx},${dz} ${dir}: far level reached`);
+      runNavBare(rigL, dx, dz, down, makeMob(lsx, lsy, lsz, rigL.yaw, mulberry32(11), "pig"),
+        `bare-long nav d=${dx},${dz} ${dir}`);
+      const rig = flightRigMatrix({ dx, dz, down, W: 1, L: 1, N: 6, bare: true });
+      const [ox, oz] = rig.cell(-2, 2);
+      const mob = makeMob(ox + 0.5, rig.startLevel, oz + 0.5, rig.yaw + Math.PI / 2, mulberry32(11), "pig");
+      runNavBare(rig, dx, dz, down, mob, `bare-offset nav d=${dx},${dz} ${dir}`, false);
+    }
+  }
+  // Bare zigzag (no floor under the single treads), both senses, both
+  // executors: the down walk and its exact reverse up.
+  for (const down of [true, false]) {
+    const dir = down ? "down" : "up";
+    const pathDown = zigzagRig(true);
+    const path = down ? pathDown : [...pathDown].reverse();
+    // Up starts on the first tread (6,1): from mid-platform no straight
+    // scan ray reaches it — a roamer walks onto that tread at grade
+    // first, then the flight is taken from there.
+    const start = down ? { x: -1.5, y: 12, z: 0.5, yaw: Math.PI / 2 } : { x: 6.5, y: 6, z: 1.5, yaw: -Math.PI / 2 };
+    const tgt = down ? { x: 9, y: 5, z: 0 } : { x: -3, y: 11, z: 0 };
+    const farY = down ? 6 : 12;
+    {
+      zigzagRig(true);
+      const mob = makeMob(start.x, start.y, start.z, start.yaw, mulberry32(11), "pig");
+      mob.stepRng = () => 0;
+      assert.equal(maybeTakeStair(mob, () => 0, { heading: start.yaw }), true, `bare-zigzag ${dir} yellow: take`);
+      const trace = run(mob, { x: down ? 9.5 : -3.5, z: 0.5 }, 3000);
+      assert.ok(trace.some((p) => down ? p.y <= farY + 1e-3 : p.y >= farY - 1e-3), `bare-zigzag ${dir} yellow: reaches far level`);
+      assertNoUTurn(trace.slice(0, trace.findIndex((p) => down ? p.y <= farY + 1e-3 : p.y >= farY - 1e-3) + 1), path, `bare-zigzag ${dir} yellow`);
+    }
+    {
+      zigzagRig(true);
+      const mob = makeMob(start.x, start.y, start.z, start.yaw, mulberry32(11), "pig");
+      const plan = assignNav(mob, createTarget("block", tgt));
+      assert.ok(plan != null, `bare-zigzag ${dir} nav: plan exists`);
+      const trace = run(mob, { x: down ? 9.5 : -3.5, z: 0.5 }, 3000);
+      assert.ok(trace.some((p) => down ? p.y <= farY + 1e-3 : p.y >= farY - 1e-3), `bare-zigzag ${dir} nav: reaches far level`);
+      assertNoUTurn(trace.slice(0, trace.findIndex((p) => down ? p.y <= farY + 1e-3 : p.y >= farY - 1e-3) + 1), path, `bare-zigzag ${dir} nav`);
+    }
+  }
+  // Bare turning flight (one 90° turn, single treads, void on both
+  // sides of the corner), both senses, both executors.
+  {
+    const turningBare = () => {
+      const h = {};
+      for (let x = -6; x <= 0; x++) for (let z = -1; z <= 2; z++) h[`${x},${z}`] = 12;
+      const path = [[1, 0], [2, 0], [3, 0], [3, -1], [3, -2], [3, -3]]
+        .map(([x, z], i) => ({ x, z, y: 11 - i }));
+      for (const c of path) h[`${c.x},${c.z}`] = c.y;
+      for (let x = 2; x <= 5; x++) for (let z = -6; z <= -3; z++) h[`${x},${z}`] = 6;
+      buildColumns(h);
+      return path;
+    };
+    for (const down of [true, false]) {
+      const dir = down ? "down" : "up";
+      const pathDown = turningBare();
+      const path = down ? pathDown : [...pathDown].reverse();
+      const start = down ? { x: -1.5, y: 12, z: 0.5, yaw: Math.PI / 2 } : { x: 3.5, y: 6, z: -4.5, yaw: 0 };
+      const farY = down ? 6 : 12;
+      const done = (p) => down ? p.y <= farY + 1e-3 : p.y >= farY - 1e-3;
+      {
+        turningBare();
+        const mob = makeMob(start.x, start.y, start.z, start.yaw, mulberry32(11), "pig");
+        mob.stepRng = () => 0;
+        assert.equal(maybeTakeStair(mob, () => 0, { heading: start.yaw }), true, `bare-turn ${dir} yellow: take`);
+        const trace = run(mob, { x: down ? 3.5 : -3.5, z: down ? -5.5 : 0.5 }, 3000);
+        assert.ok(trace.some(done), `bare-turn ${dir} yellow: reaches far level`);
+        assertNoUTurn(trace.slice(0, trace.findIndex(done) + 1), path, `bare-turn ${dir} yellow`);
+      }
+      {
+        turningBare();
+        const mob = makeMob(start.x, start.y, start.z, start.yaw, mulberry32(11), "pig");
+        const tgt = down ? { x: 3, y: 5, z: -5 } : { x: -3, y: 11, z: 0 };
+        const plan = assignNav(mob, createTarget("block", tgt));
+        assert.ok(plan != null, `bare-turn ${dir} nav: plan exists`);
+        const trace = run(mob, { x: down ? 3.5 : -3.5, z: down ? -5.5 : 0.5 }, 3000);
+        assert.ok(trace.some(done), `bare-turn ${dir} nav: reaches far level`);
+        assertNoUTurn(trace.slice(0, trace.findIndex(done) + 1), path, `bare-turn ${dir} nav`);
+      }
+    }
+  }
+  // Walled 1-wide trench (bare): the lane servo must not capture the
+  // mob away from a latched plan at the flight head, either sense.
+  for (const down of [true, false]) {
+    const dir = down ? "down" : "up";
+    const rig = flightRigMatrix({ dx: 1, dz: 0, down, W: 1, L: 1, N: 6, bare: true });
+    const topWall = Math.max(rig.startLevel, rig.farLevel) + 2;
+    for (let u = -2; u <= rig.N * rig.L + 2; u++) {
+      for (const v of [-1, 1]) {
+        const [x, z] = rig.cell(u, v);
+        for (let y = 0; y <= topWall; y++) setBlock(x, y, z, STONE);
+      }
+    }
+    const [sx, sy, sz] = rig.start;
+    const mob = makeMob(sx, sy, sz, rig.yaw, mulberry32(11), "pig");
+    const [tx, tz] = rig.cell(rig.N * rig.L + 6, 0);
+    const plan = assignNav(mob, createTarget("block", { x: tx, y: rig.farLevel - 1, z: tz }));
+    assert.ok(plan != null, `bare-trench ${dir} nav: plan exists`);
+    const trace = run(mob, rig.target, 2400);
+    const label = `bare-trench ${dir} nav`;
+    assertMatrixTreads(trace, rig, 1, 0, down, label);
+    assert.ok(reachedFar(trace, down, rig.farLevel), `${label}: far level reached`);
+    assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)), `${label}: never buried`);
+  }
+}
+console.log("PASS bare-matrix");
+
+// --- foot block: a sawtooth flight in full columns (terrain profile)
+// with ONE darker block standing proud at its foot — the first step
+// the plan meets is that block, then the diagonal marches. Nav must
+// take it without hesitating (no hold-freeze at the foot, no
+// stall-replan loop, no segment-boundary freeze on the way down), in
+// both senses and from off-axis starts; yellow is the oracle.
+{
+  const footRig = (foot) => {
+    const h = {};
+    for (let x = -10; x <= 14; x++) for (let z = -10; z <= 14; z++) {
+      const s = x + z;
+      h[`${x},${z}`] = s <= -4 ? 8 : s >= 12 ? 16 : 8 + Math.floor((s + 4) / 2);
+    }
+    buildRig(h, { floor: 1 });
+    if (foot === "diag") setBlock(-2, 8, -1, STONE);
+    else setBlock(-2, 8, -2, STONE);
+  };
+  const D = Math.PI / 4;
+  for (const foot of ["diag", "front"]) {
+    for (const down of [true, false]) {
+      const dir = down ? "down" : "up";
+      const yaw = down ? -3 * D : D;
+      const farY = down ? 8 : 16;
+      const done = (p) => down ? p.y <= farY + 0.1 : p.y >= farY - 0.1;
+      const tgt = down ? { x: -8, y: 7, z: -8 } : { x: 8, y: 15, z: 8 };
+      const farPt = down ? { x: -8.5, z: -8.5 } : { x: 8.5, z: 8.5 };
+      const starts = down
+        ? [["centred", 8.5, 16, 8.5], ["lateral", 5.5, 16, 8.5]]
+        : [["centred", -3.5, 8, -3.5], ["lateral", -0.5, 8, -3.5]];
+      for (const [name, sx, sy, sz] of starts) {
+        footRig(foot);
+        const mob = makeMob(sx, sy, sz, yaw, mulberry32(11), "pig");
+        const plan = assignNav(mob, createTarget("block", tgt));
+        assert.ok(plan != null, `foot-block ${foot} ${dir}/${name} nav: plan exists`);
+        const trace = run(mob, farPt, 1200);
+        const at = trace.findIndex(done);
+        assert.ok(at >= 0 && at < 700,
+          `foot-block ${foot} ${dir}/${name} nav: far level reached without hesitation (at=${at})`);
+        assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+          `foot-block ${foot} ${dir}/${name} nav: never buried`);
+        if (down) {
+          // The descent flies one straight diagonal line (iso yellow):
+          // from the first drop to the far level the yaw never swings
+          // onto a cardinal plan jog — the lateral start's plan weaves
+          // (diag/cardinal/flat cells), so this pins the flight latch.
+          let worst = 0;
+          for (let i = 0; i <= at; i++) {
+            if (trace[i].y >= 16 - 0.05) continue;
+            let d = Math.abs(trace[i].yaw - yaw);
+            if (d > Math.PI) d = 2 * Math.PI - d;
+            if (d > worst) worst = d;
+          }
+          assert.ok(worst < 0.35,
+            `foot-block ${foot} down/${name} nav: straight diagonal descent (worstYawDev=${worst.toFixed(3)})`);
+        }
+      }
+      footRig(foot);
+      const mobY = makeMob(...(down ? [8.5, 16, 8.5] : [-3.5, 8, -3.5]), yaw, mulberry32(11), "pig");
+      mobY.stepRng = () => 0;
+      assert.equal(maybeTakeStair(mobY, () => 0, { heading: yaw }), true,
+        `foot-block ${foot} ${dir} yellow: take`);
+      const traceY = run(mobY, farPt, 1200);
+      assert.ok(traceY.some(done), `foot-block ${foot} ${dir} yellow: reaches far level`);
+    }
+  }
+}
+console.log("PASS foot-block");
+
+// --- nav off-path drift: mid-climb the mob is shifted one column
+// sideways (off the planned column, onto the parallel tread) — the
+// climb must still go through from the live stance, like yellow.
+{
+  const rig = flightRigMatrix({ dx: 1, dz: 0, down: false, W: 2, L: 1, N: 3 });
+  const [sx, sy, sz] = rig.start;
+  const mob = makeMob(sx, sy, sz, rig.yaw, mulberry32(11), "pig");
+  const plan = assignNav(mob, createTarget("block", { x: 8, y: rig.farLevel - 1, z: 0 }));
+  assert.ok(plan != null, "nav-drift: plan exists");
+  const trace = [];
+  let shifted = false;
+  for (let t = 0; t < 2400; t++) {
+    tickFarmMob(mob, DT, () => rig.target, mob.rand);
+    trace.push({ x: mob.pos.x, y: mob.pos.y, z: mob.pos.z, yaw: mob.yaw, step: mob.roam?.step === true });
+    if (!shifted && mob.pos.y >= rig.startLevel + 1) { mob.pos.z += 1; shifted = true; }
+  }
+  assert.ok(shifted, "nav-drift: the sideways shift happened mid-climb");
+  assert.ok(trace.some((p) => p.y >= rig.farLevel - 1e-3),
+    `nav-drift: climbs out from the off-path column (maxY=${Math.max(...trace.map((p) => p.y))} far=${rig.farLevel})`);
+}
+console.log("PASS nav-drift");
+
+// --- nav descent of the walled spiral (the down twin of the up rig).
+{
+  const ring = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+  const path = ring.map(([x, z], i) => ({ x, z, y: 16 - i }));
+  const h = {};
+  for (const c of path) h[`${c.x},${c.z}`] = c.y;
+  for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
+    if (Math.max(Math.abs(x), Math.abs(z)) !== 2) continue;
+    if (x === 2 && z === -1) { h[`${x},${z}`] = 9; continue; }
+    if (x === 2 && z === 0) { h[`${x},${z}`] = 16; continue; }
+    h[`${x},${z}`] = 19;
+  }
+  buildRig(h, { floor: 8 });
+  for (let y = 0; y <= 19; y++) setBlock(0, y, 0, STONE);
+  const mob = makeMob(2.5, 16, 0.5, -Math.PI / 2, mulberry32(11), "pig");
+  const plan = assignNav(mob, createTarget("block", { x: 2, y: 8, z: -1 }));
+  assert.ok(plan != null, "nav-wall-descent: the plan routes the walled spiral down");
+  const trace = run(mob, { x: 2.5, z: -0.5 }, 3000);
+  assert.ok(trace.some((p) => p.y <= 9 + 1e-3),
+    `nav-wall-descent: reaches the bottom exit (minY=${Math.min(...trace.map((p) => p.y))})`);
+  assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+    "nav-wall-descent: never buried");
+}
+console.log("PASS nav-wall-descent");
+
+// --- single staging cell: exactly ONE cell at the foot level to mount
+// the first tread of a diagonal flight. The staging cell (0,0) touches
+// tread (1,1) only at a corner (both orthogonal neighbours are void),
+// so the first step must be the oblique hop onto (1,1) — from wherever
+// in the staging cell the mob stands, facing whatever way. Both farm
+// kinds, both senses (the descent must also exit cleanly onto the
+// single staging cell, never past it into the void).
+{
+  const singleRig = () => {
+    const h = {};
+    for (let x = -6; x <= 0; x++) for (let z = -6; z <= 0; z++) h[`${x},${z}`] = 8;
+    for (let i = 1; i <= 5; i++) h[`${i},${i}`] = 8 + i;
+    for (let x = 5; x <= 10; x++) for (let z = 5; z <= 10; z++) h[`${x},${z}`] = 13;
+    buildColumns(h);
+  };
+  const yawDevWindow = (trace, yaw, from, to) => {
+    let worst = 0;
+    for (let i = from; i <= to; i++) {
+      let d = Math.abs(trace[i].yaw - yaw);
+      if (d > Math.PI) d = 2 * Math.PI - d;
+      if (d > worst) worst = d;
+    }
+    return worst;
+  };
+  for (const kind of ["pig", "cow"]) {
+    for (const [name, sx, sz, yaw] of [
+      ["centre", 0.5, 0.5, Math.PI / 4],
+      ["west-edge", 0.15, 0.5, Math.PI / 4],
+      ["south-edge", 0.5, 0.85, Math.PI / 4],
+      ["corner", 0.15, 0.15, Math.PI / 4],
+      ["perp", 0.5, 0.5, 0],
+      ["back", 0.5, 0.5, -3 * Math.PI / 4],
+    ]) {
+      singleRig();
+      const mob = makeMob(sx, 8, sz, yaw, mulberry32(11), kind);
+      const plan = assignNav(mob, createTarget("block", { x: 7, y: 12, z: 7 }));
+      assert.ok(plan != null, `single-cell ${kind} ${name}: plan exists`);
+      let firstLvl = null;
+      for (let i = 1; i < plan.cells.length; i++) {
+        const a = plan.cells[i - 1], b = plan.cells[i];
+        if (b.y !== a.y) { firstLvl = [a, b]; break; }
+      }
+      assert.ok(firstLvl && firstLvl[0].x === 0 && firstLvl[0].z === 0 && firstLvl[1].x === 1 && firstLvl[1].z === 1,
+        `single-cell ${kind} ${name}: first rise is the oblique corner step onto tread 1 (${JSON.stringify(firstLvl)})`);
+      const trace = run(mob, { x: 7.5, z: 7.5 }, 600);
+      const at = trace.findIndex((p) => p.y >= 13 - 0.05);
+      assert.ok(at >= 0 && at < 400,
+        `single-cell ${kind} ${name} up: climbs from the one staging cell (at=${at})`);
+      const firstRise = trace.findIndex((p) => p.y > 8.05);
+      assert.ok(yawDevWindow(trace, Math.PI / 4, Math.max(0, firstRise), at) < 0.5,
+        `single-cell ${kind} ${name} up: straight diagonal climb`);
+      assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+        `single-cell ${kind} ${name} up: never buried`);
+    }
+  }
+  for (const [name, sx, sz] of [["centre", 5.5, 5.5], ["off", 5.85, 5.15]]) {
+    singleRig();
+    const mob = makeMob(sx, 13, sz, -3 * Math.PI / 4, mulberry32(11), "pig");
+    const plan = assignNav(mob, createTarget("block", { x: -3, y: 7, z: -3 }));
+    assert.ok(plan != null, `single-cell down/${name}: plan exists`);
+    const trace = run(mob, { x: -3.5, z: -3.5 }, 700);
+    const stageAt = trace.findIndex((p) => Math.floor(p.x) === 0 && Math.floor(p.z) === 0 && p.y <= 8.05);
+    assert.ok(stageAt >= 0 && stageAt < 500,
+      `single-cell down/${name}: exits onto the one staging cell (at=${stageAt} final=${mob.pos.x.toFixed(1)},${mob.pos.y.toFixed(1)},${mob.pos.z.toFixed(1)} nav=${!!mob.nav} replans=${mob.nav?.replans} traceTail=${JSON.stringify(trace.slice(-3))})`);
+    const firstDrop = trace.findIndex((p) => p.y < 13 - 0.05);
+    const farAt = trace.findIndex((p) => p.y <= 8.05);
+    assert.ok(yawDevWindow(trace, -3 * Math.PI / 4, Math.max(0, firstDrop), farAt) < 0.35,
+      `single-cell down/${name}: straight diagonal descent`);
+    assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+      `single-cell down/${name}: never buried`);
+  }
+}
+console.log("PASS single-cell-staging");
+
+// --- leaf-column flights: single-block treads stacked on a flat floor
+// (the pen staircase of s.png), in LEAVES — the lip landing's foliage
+// veto must read the same graze as the landing fit, or every axial
+// tread refuses its hop in BOTH executors and the mob stands at the
+// foot. Axial, diagonal and mixed (diagonal foot block into axial
+// treads) flights, pig and cow, yellow and nav, up and down.
+{
+  const leafRig = (geo) => {
+    const h = {};
+    const put = (x, z, top) => { h[`${x},${z}`] = top; };
+    if (geo === "axial") {
+      for (let i = 1; i <= 6; i++) put(i, 0, 8 + i);
+      for (let x = 6; x <= 14; x++) for (let z = -4; z <= 4; z++) put(x, z, 14);
+    } else if (geo === "diag") {
+      for (let i = 1; i <= 6; i++) put(i, i, 8 + i);
+      for (let x = 6; x <= 14; x++) for (let z = 6; z <= 14; z++) put(x, z, 14);
+    } else { // mixed
+      put(1, 1, 9);
+      for (let i = 2; i <= 6; i++) put(i, 1, 8 + i);
+      for (let x = 6; x <= 14; x++) for (let z = 0; z <= 3; z++) put(x, z, 14);
+    }
+    buildRig(h, { floor: 8 });
+    const cells = geo === "axial"
+      ? [[1, 0], [2, 0], [3, 0], [4, 0], [5, 0], [6, 0]]
+      : geo === "diag"
+        ? [[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6]]
+        : [[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1]];
+    for (const [x, z] of cells) {
+      const top = h[`${x},${z}`];
+      for (let y = 8; y < top; y++) setBlock(x, y, z, LEAVES);
+    }
+    return cells;
+  };
+  const tread1At = (trace, cell, lvl) =>
+    trace.findIndex((p) => Math.floor(p.x) === cell[0] && Math.floor(p.z) === cell[1] && Math.abs(p.y - lvl) <= 0.6);
+  for (const kind of ["pig", "cow"]) {
+    for (const [geo, sx, sz, yaw, tgtBlk, farPt] of [
+      ["axial", 0.5, 0.5, Math.PI / 2, { x: 8, y: 13, z: 0 }, { x: 8.5, z: 0.5 }],
+      ["axial", 0.5, 0.5, Math.PI / 4, { x: 8, y: 13, z: 0 }, { x: 8.5, z: 0.5 }],
+      ["diag", 0.5, 0.5, Math.PI / 4, { x: 8, y: 13, z: 8 }, { x: 8.5, z: 8.5 }],
+      ["diag", 0.5, 1.5, Math.PI / 2, { x: 8, y: 13, z: 8 }, { x: 8.5, z: 8.5 }],
+      ["mixed", 0.5, 0.5, Math.PI / 4, { x: 8, y: 13, z: 1 }, { x: 8.5, z: 1.5 }],
+    ]) {
+      let cells = leafRig(geo);
+      let mob = makeMob(sx, 8, sz, yaw, mulberry32(11), kind);
+      mob.stepRng = () => 0;
+      assert.equal(maybeTakeStair(mob, () => 0, { heading: yaw }), true,
+        `leaf ${geo} ${kind} up yellow: take from the foot`);
+      let trace = run(mob, farPt, 600);
+      let at = trace.findIndex((p) => p.y >= 14 - 0.05);
+      assert.ok(at >= 0 && at < 400 && tread1At(trace, cells[0], 9) >= 0 && tread1At(trace, cells[0], 9) < at,
+        `leaf ${geo} ${kind} up yellow: tread 1 then the top (at=${at})`);
+      assert.ok(trace.slice(0, at + 30).every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+        `leaf ${geo} ${kind} up yellow: never buried`);
+      cells = leafRig(geo);
+      mob = makeMob(sx, 8, sz, yaw, mulberry32(11), kind);
+      const plan = assignNav(mob, createTarget("block", tgtBlk));
+      assert.ok(plan != null, `leaf ${geo} ${kind} up nav: plan exists`);
+      trace = run(mob, farPt, 600);
+      at = trace.findIndex((p) => p.y >= 14 - 0.05);
+      assert.ok(at >= 0 && at < 400 && tread1At(trace, cells[0], 9) >= 0 && tread1At(trace, cells[0], 9) < at,
+        `leaf ${geo} ${kind} up nav: tread 1 then the top (at=${at})`);
+      assert.ok(trace.slice(0, at + 30).every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+        `leaf ${geo} ${kind} up nav: never buried`);
+      if (geo === "diag" && sx === 0.5 && sz === 1.5) {
+        // Side approach onto tread 1 (arrived facing cardinal): the
+        // turn onto the diagonal axis is a pivot in place on the
+        // tread — no translation while misaligned by more than
+        // ALIGN_T, or the body walks itself off the 1-wide tread.
+        const t1 = trace.findIndex((p) => Math.floor(p.x) === cells[0][0] && Math.floor(p.z) === cells[0][1] && Math.abs(p.y - 9) <= 0.02);
+        const t2 = tread1At(trace, cells[1], 10);
+        assert.ok(t1 >= 0 && t2 > t1, `leaf diag ${kind} up nav side: tread1 then tread2 (t1=${t1} t2=${t2})`);
+        let drift = 0;
+        for (let i = t1 + 1; i < t2; i++) {
+          let d = Math.abs(trace[i].yaw - Math.PI / 4);
+          if (d > Math.PI) d = 2 * Math.PI - d;
+          if (d <= 0.35) continue;
+          drift += Math.hypot(trace[i].x - trace[i - 1].x, trace[i].z - trace[i - 1].z);
+        }
+        assert.ok(drift < 0.08,
+          `leaf diag ${kind} up nav side: pivot in place on tread 1 while misaligned (drift=${drift.toFixed(3)})`);
+      }
+    }
+    // Descent, axial and mixed, both executors.
+    for (const [geo, sz, yaw, tgtBlk, farPt] of [
+      ["axial", 0.5, -Math.PI / 2, { x: -3, y: 7, z: 0 }, { x: -3.5, z: 0.5 }],
+      ["mixed", 1.5, -Math.PI / 2, { x: -3, y: 7, z: 1 }, { x: -3.5, z: 1.5 }],
+    ]) {
+      let cells = leafRig(geo);
+      let mob = makeMob(6.5, 14, sz, yaw, mulberry32(11), kind);
+      mob.stepRng = () => 0;
+      assert.equal(maybeTakeStair(mob, () => 0, { heading: yaw }), true,
+        `leaf ${geo} ${kind} down yellow: take at the top`);
+      let trace = run(mob, farPt, 700);
+      let at = trace.findIndex((p) => p.y <= 8.05);
+      assert.ok(at >= 0 && at < 500, `leaf ${geo} ${kind} down yellow: reaches the foot (at=${at})`);
+      cells = leafRig(geo);
+      mob = makeMob(6.5, 14, sz, yaw, mulberry32(11), kind);
+      const plan = assignNav(mob, createTarget("block", tgtBlk));
+      assert.ok(plan != null, `leaf ${geo} ${kind} down nav: plan exists`);
+      trace = run(mob, farPt, 700);
+      at = trace.findIndex((p) => p.y <= 8.05);
+      assert.ok(at >= 0 && at < 500, `leaf ${geo} ${kind} down nav: reaches the foot (at=${at})`);
+      assert.ok(trace.slice(0, at + 30).every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+        `leaf ${geo} ${kind} down nav: never buried`);
+    }
+  }
+}
+console.log("PASS leaf-column-flights");
+
+// --- between-treads straightness (axial leaf flight, south-lane
+// approach): after joining the flight, the yaw deviation from the
+// flight axis stays bounded tread to tread — no per-tread parasite
+// wiggle from the dock's bearing-to-centre steering (the dock faces
+// the edge axis once on the line, the roam heading lock owns the run).
+{
+  for (const kind of ["pig", "cow"]) {
+    const h = {};
+    for (let i = 1; i <= 6; i++) h[`${i},0`] = 8 + i;
+    for (let x = 6; x <= 14; x++) for (let z = -4; z <= 4; z++) h[`${x},${z}`] = 14;
+    buildRig(h, { floor: 8 });
+    for (let i = 1; i <= 6; i++) for (let y = 8; y < 8 + i; y++) setBlock(i, y, 0, LEAVES);
+    const mob = makeMob(0.5, 8, 2.5, Math.PI / 2, mulberry32(11), kind);
+    const plan = assignNav(mob, createTarget("block", { x: 8, y: 13, z: 0 }));
+    assert.ok(plan != null, `axial-straight ${kind}: plan exists`);
+    const trace = run(mob, { x: 8.5, z: 0.5 }, 900);
+    const cells = [[1, 0], [2, 0], [3, 0], [4, 0], [5, 0], [6, 0]];
+    const touches = [];
+    let from = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const at = trace.findIndex((p, t) => t >= from && Math.floor(p.x) === cells[i][0] && Math.floor(p.z) === cells[i][1] && Math.abs(p.y - (9 + i)) <= 0.6);
+      touches.push(at);
+      if (at >= 0) from = at + 1;
+    }
+    assert.ok(touches.every((t) => t >= 0), `axial-straight ${kind}: every tread reached (${JSON.stringify(touches)})`);
+    // Once joined (tread 2 onward — tread 1→2 carries the join turn
+    // itself), every between-treads interval stays on the flight axis.
+    for (let i = 2; i < touches.length; i++) {
+      let worst = 0;
+      for (let t = touches[i - 1]; t <= touches[i]; t++) {
+        let d = Math.abs(trace[t].yaw - Math.PI / 2);
+        if (d > Math.PI) d = 2 * Math.PI - d;
+        if (d > worst) worst = d;
+      }
+      assert.ok(worst <= 0.22,
+        `axial-straight ${kind}: tread ${i}->${i + 1} stays on axis (worstYawDev=${worst.toFixed(2)})`);
+    }
+  }
+}
+console.log("PASS axial-straightness");
+
+// --- oblique straightness (diagonal leaf flight, west-cell side
+// approach): same pin on the diagonal — once joined, per-interval
+// yaw deviation bounded AND no sign flip of the yaw error (the
+// left/right flicker between 1-deep treads), pig and cow.
+{
+  const yawErr = (yaw, axis) => {
+    let d = yaw - axis;
+    while (d > Math.PI) d -= 2 * Math.PI;
+    while (d < -Math.PI) d += 2 * Math.PI;
+    return d;
+  };
+  for (const kind of ["pig", "cow"]) {
+    const h = {};
+    for (let i = 1; i <= 6; i++) h[`${i},${i}`] = 8 + i;
+    for (let x = 6; x <= 14; x++) for (let z = 6; z <= 14; z++) h[`${x},${z}`] = 14;
+    buildRig(h, { floor: 8 });
+    for (let i = 1; i <= 6; i++) for (let y = 8; y < 8 + i; y++) setBlock(i, y, i, LEAVES);
+    const mob = makeMob(0.5, 8, 1.5, Math.PI / 2, mulberry32(11), kind);
+    const plan = assignNav(mob, createTarget("block", { x: 8, y: 13, z: 8 }));
+    assert.ok(plan != null, `diag-straight ${kind}: plan exists`);
+    const trace = run(mob, { x: 8.5, z: 8.5 }, 900);
+    const cells = [[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6]];
+    const touches = [];
+    let from = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const at = trace.findIndex((p, t) => t >= from && Math.floor(p.x) === cells[i][0] && Math.floor(p.z) === cells[i][1] && Math.abs(p.y - (9 + i)) <= 0.6);
+      touches.push(at);
+      if (at >= 0) from = at + 1;
+    }
+    assert.ok(touches.every((t) => t >= 0), `diag-straight ${kind}: every tread reached (${JSON.stringify(touches)})`);
+    for (let i = 2; i < touches.length; i++) {
+      let worst = 0, flips = 0, prevSign = 0;
+      for (let t = touches[i - 1]; t <= touches[i]; t++) {
+        const e = yawErr(trace[t].yaw, Math.PI / 4);
+        if (Math.abs(e) > worst) worst = Math.abs(e);
+        const s = Math.abs(e) > 0.06 ? Math.sign(e) : 0;
+        if (s && prevSign && s !== prevSign) flips++;
+        if (s) prevSign = s;
+      }
+      assert.ok(worst <= 0.22 && flips === 0,
+        `diag-straight ${kind}: tread ${i}->${i + 1} straight, no flicker (worstYawDev=${worst.toFixed(2)} flips=${flips})`);
+    }
+    assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+      `diag-straight ${kind}: never buried`);
+  }
+}
+console.log("PASS diag-straightness");
+
+// --- isolated diagonal foot, descent (pig and cow): the flight's
+// last tread is ONE cell touching the flight only at a corner (both
+// orthogonal neighbours void). The descent must land ON it straight
+// (the pre-flight drive lost the segment there: the 1-wide census
+// engaged a cardinal rail as the centre crossed the void corner and
+// the mob turned 0.79 rad onto the foot), the rail must never engage
+// during the flight, and the nav must still be latched when the foot
+// is touched (no fall past it, no replan away).
+{
+  const isoRig = () => {
+    const h = {};
+    for (let x = -6; x <= 0; x++) for (let z = -6; z <= 0; z++) h[`${x},${z}`] = 8;
+    for (let i = 1; i <= 5; i++) h[`${i},${i}`] = 8 + i;
+    for (let x = 5; x <= 10; x++) for (let z = 5; z <= 10; z++) h[`${x},${z}`] = 13;
+    buildColumns(h);
+  };
+  for (const kind of ["pig", "cow"]) {
+    for (const [name, sx, sz] of [["centre", 5.5, 5.5], ["off", 5.85, 5.15]]) {
+      isoRig();
+      const mob = makeMob(sx, 13, sz, -3 * Math.PI / 4, mulberry32(11), kind);
+      const plan = assignNav(mob, createTarget("block", { x: -3, y: 7, z: -3 }));
+      assert.ok(plan != null, `iso-foot ${kind} down/${name}: plan exists`);
+      const trace = [];
+      let footAt = -1, navAtFoot = false, laneTicks = 0;
+      for (let t = 0; t < 900 && footAt < 0; t++) {
+        tickFarmMob(mob, DT, () => ({ x: -3.5, z: -3.5 }), mob.rand, null);
+        trace.push({ x: mob.pos.x, y: mob.pos.y, z: mob.pos.z, yaw: mob.yaw });
+        if (mob.lane != null) laneTicks++;
+        if (Math.floor(mob.pos.x) === 0 && Math.floor(mob.pos.z) === 0 && mob.pos.y <= 8.05) {
+          footAt = t;
+          navAtFoot = mob.nav != null;
+        }
+      }
+      assert.ok(footAt >= 0, `iso-foot ${kind} down/${name}: lands on the one foot cell (final=${mob.pos.x.toFixed(1)},${mob.pos.y.toFixed(1)},${mob.pos.z.toFixed(1)})`);
+      assert.equal(navAtFoot, true, `iso-foot ${kind} down/${name}: nav still latched at the foot`);
+      assert.equal(laneTicks, 0, `iso-foot ${kind} down/${name}: no rail engages during the flight`);
+      // Straight onto the foot: from the first drop to the touch, and
+      // specifically across the last tread→foot interval, the yaw
+      // never swings cardinal (the old rail capture read 0.79).
+      const t1At = trace.findIndex((p) => Math.floor(p.x) === 1 && Math.floor(p.z) === 1 && Math.abs(p.y - 9) <= 0.6);
+      assert.ok(t1At >= 0 && t1At < footAt, `iso-foot ${kind} down/${name}: tread 1 then the foot`);
+      let worst = 0;
+      for (let t = t1At; t <= footAt; t++) {
+        let d = Math.abs(trace[t].yaw - (-3 * Math.PI / 4));
+        if (d > Math.PI) d = 2 * Math.PI - d;
+        if (d > worst) worst = d;
+      }
+      assert.ok(worst <= 0.35,
+        `iso-foot ${kind} down/${name}: straight tread1->foot (worstYawDev=${worst.toFixed(2)})`);
+      assert.ok(trace.slice(0, footAt).every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+        `iso-foot ${kind} down/${name}: never buried`);
+    }
+  }
+}
+console.log("PASS iso-foot-descent");
+// --- bottom-block descent (leaf diagonal flight on a flat floor,
+// the c.png pen stairs): the last tread is ONE leaf block on the
+// floor. Yellow: a mob lane-cruising the platform edge stops
+// snout-short of the head corner — the lip flight must still read
+// (its distance gate measures to the tread EDGE, not the centre
+// √2 past the corner) and descend. Nav: no stall at the shared
+// corners tread-to-tread (the march point is the projected tread
+// centre; a point sampled just past the corner left the body
+// "arrived" for the drive but never touchdown, deadlocking until
+// the replan net). Pig and cow, both executors.
+{
+  const bottomRig = () => {
+    const h = {};
+    for (let i = 1; i <= 6; i++) h[`${i},${i}`] = 8 + i;
+    for (let x = 6; x <= 14; x++) for (let z = 6; z <= 14; z++) h[`${x},${z}`] = 14;
+    buildRig(h, { floor: 8 });
+    for (let i = 1; i <= 6; i++) for (let y = 8; y < 8 + i; y++) setBlock(i, y, i, LEAVES);
+  };
+  for (const kind of ["pig", "cow"]) {
+    bottomRig();
+    const mobY = makeMob(6.85, 14, 6.5, -Math.PI / 2, mulberry32(11), kind);
+    mobY.lane = { axis: -Math.PI / 2, entry: Math.PI / 2, lockX: -1, lockZ: -1 };
+    assert.ok(lipFlight(mobY, -Math.PI / 2) != null,
+      `bottom-block ${kind} yellow: lip flight reads at the lane head`);
+    const traceY = run(mobY, { x: -3.5, z: -3.5 }, 1200);
+    assert.ok(traceY.some((p) => p.step), `bottom-block ${kind} yellow: step commit takes`);
+    assert.ok(traceY.some((p) => p.y <= 8.05 && Math.floor(p.x) <= 0 && Math.floor(p.z) <= 0),
+      `bottom-block ${kind} yellow: descends past the one bottom block to the floor`);
+    assert.ok(traceY.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mobY.hw, mobY.h)),
+      `bottom-block ${kind} yellow: never buried`);
+    for (const [name, sx, sz, yaw] of [
+      ["centre", 6.5, 6.5, -3 * Math.PI / 4],
+      ["side", 6.5, 8.5, -Math.PI / 2],
+    ]) {
+      bottomRig();
+      const mob = makeMob(sx, 14, sz, yaw, mulberry32(11), kind);
+      const plan = assignNav(mob, createTarget("block", { x: -3, y: 7, z: -3 }));
+      assert.ok(plan != null, `bottom-block ${kind} nav/${name}: plan exists`);
+      const trace = run(mob, { x: -3.5, z: -3.5 }, 900);
+      const at = trace.findIndex((p) => p.y <= 8.05 && Math.floor(p.x) <= 0 && Math.floor(p.z) <= 0);
+      assert.ok(at >= 0, `bottom-block ${kind} nav/${name}: reaches the floor past the bottom block`);
+      const dropAt = trace.findIndex((p) => p.y < 14 - 0.05);
+      let stall = 0;
+      for (let t = Math.max(1, dropAt); t <= at; t++) {
+        if (Math.hypot(trace[t].x - trace[t - 1].x, trace[t].z - trace[t - 1].z) < 0.002) stall++;
+      }
+      assert.ok(stall <= 2,
+        `bottom-block ${kind} nav/${name}: no corner stall in the descent (stall=${stall})`);
+      assert.ok(trace.slice(0, at).every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
+        `bottom-block ${kind} nav/${name}: never buried`);
+    }
+  }
+}
+console.log("PASS bottom-block-descent");
+
 

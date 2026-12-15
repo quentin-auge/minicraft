@@ -313,7 +313,10 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
   tickN([a, b], 3600, () => {
     for (const m of [a, b]) {
       maxOff = Math.max(maxOff, Math.abs(m.pos.z - 0.5));
-      if (m.roam?.step === true && Math.abs(m.pos.z - 0.5) > 0.9) sawStepOut = true;
+      // Off-row while the step commit owns the mob: past the row
+      // edge, or up on the flank top (the glide crosses in a few
+      // ticks now, so either sighting counts).
+      if (m.roam?.step === true && (Math.abs(m.pos.z - 0.5) > 0.9 || m.pos.y >= 1.9)) sawStepOut = true;
       assert.ok(Number.isFinite(m.pos.x) && m.pos.y >= 1 - 1e-3 && m.pos.y <= 2.6,
         `rail-exit: mob stays on the built levels (y=${m.pos.y.toFixed(2)})`);
     }
@@ -1189,5 +1192,26 @@ function seamCrossRun(mobSeed = 31) {
     assert.ok(st[i].reversals <= 3, `herd nav mob${i}: no U-turn loops (${st[i].reversals} reversals)`);
   });
   console.log("PASS onewide-herd-nav");
+}
+{
+  // Cross-feature herd: two nav mobs meet head-on on a diagonal stair
+  // flight of floating pads (corner-touching treads, alternating
+  // heights) — the 1-wide meeting rules and the locked stair segments
+  // must let both pass and arrive at opposite ends.
+  resetWorld("over"); setDimension("over");
+  const tops = [];
+  for (let i = 0; i <= 7; i++) { const top = i % 2 === 0 ? 2 : 3; tops.push(top); setBlock(i, top - 1, i, STONE); }
+  const a = makeFarmMob("pig", 0.5, tops[0], 0.5, Math.PI / 4, 201);
+  const b = makeFarmMob("cow", 7.5, tops[7], 7.5, -3 * Math.PI / 4, 202);
+  assert.ok(assignNav(a, createTarget("block", { x: 7, y: tops[7] - 1, z: 7 })), "stair-cross: plan A exists");
+  assert.ok(assignNav(b, createTarget("block", { x: 0, y: tops[0] - 1, z: 0 })), "stair-cross: plan B exists");
+  let arrA = -1, arrB = -1;
+  tickN([a, b], 3600, (t) => {
+    if (arrA < 0 && Math.hypot(a.pos.x - 7.5, a.pos.z - 7.5) < 0.8 && Math.abs(a.pos.y - tops[7]) < 0.5) arrA = t;
+    if (arrB < 0 && Math.hypot(b.pos.x - 0.5, b.pos.z - 0.5) < 0.8 && Math.abs(b.pos.y - tops[0]) < 0.5) arrB = t;
+  });
+  assert.ok(arrA >= 0, `stair-cross: mob A reaches the far pad (A at ${a.pos.x.toFixed(1)},${a.pos.y.toFixed(1)},${a.pos.z.toFixed(1)})`);
+  assert.ok(arrB >= 0, `stair-cross: mob B reaches the far pad (B at ${b.pos.x.toFixed(1)},${b.pos.y.toFixed(1)},${b.pos.z.toFixed(1)})`);
+  console.log("PASS onewide-nav-stair-cross");
 }
 console.log("onewide.test.mjs: ALL PASS");

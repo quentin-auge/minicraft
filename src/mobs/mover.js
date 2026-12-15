@@ -30,8 +30,8 @@ import { mobCanFloat } from "./registry.js";
 import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
-import { navTick, navShadow, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, nextNavRiseCell, plannedFallLanding, navAheadCell, navEntryCell, navGoalPoint, navCurrentCell } from "./nav.js";
-import { offerLevelChange, isStepCommit, updateStepVia, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, STEP_ENCOUNTER_TURN } from "./stairs.js";
+import { navTick, navShadow, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, plannedFallLanding, navAheadCell, navEntryCell, navGoalPoint, navCurrentCell } from "./nav.js";
+import { offerLevelChange, isStepCommit, driveLockedStair, updateStepVia, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, STEP_ENCOUNTER_TURN } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
 import {
   aabbIntersectsSolid, noseHitsSolid, noseOverDrop, hasSupport,
@@ -43,7 +43,7 @@ import {
   outerCornerPass,
 } from "./step.js";
 import {
-  upkeepFollowLine, roamStep, roamSpan, ARRIVE_D, FOLLOW_COOL,
+  upkeepFollowLine, roamStep, roamSpan, ARRIVE_D, FOLLOW_COOL, ALIGN_T, STAIR_AXIS_TOL, stairLat,
   latchTouchWall, latchFlankTouch, measureWallTake, cornerTurn,
   sameWallFace, connectedTake, tipOuterCorner, wallGone, wallQuitHeading, wallQuitCommit,
   exitMouth, tryGuidedErect, guidedDock, entryStallLatch, faceIsLiquid,
@@ -201,6 +201,35 @@ export const SERVO_STALL_T = 0.1;
 // mob out of the one-cell corridor (and churn the rail on the spot).
 function stallReleaseArmed(mob) {
   return mob.servoStall > SERVO_STALL_T && !passSlideActive(mob) && !mob._yieldHold && !onewideOwns(mob);
+}
+// Nav rise lookup: one rise edge per tick, in path order from the
+// occupied cell. Sequential first (the next tread after the cell the
+// mob stands on; a straight palier may span one extra cell), live
+// stance (datum cell ahead of the nose) only when drifted off-path.
+function occupiedPathIndex(mob) {
+  const path = mob.nav?.path ?? [];
+  const mcx = Math.floor(mob.pos.x), mcz = Math.floor(mob.pos.z);
+  let mi = -1, best = Infinity;
+  for (let i = 0; i < path.length; i++) {
+    const c = path[i];
+    if (c.x !== mcx || c.z !== mcz || !Number.isInteger(c.y)) continue;
+    const d = Math.abs(c.y - mob.pos.y);
+    if (d < best) { best = d; mi = i; }
+  }
+  return mi;
+}
+function sequentialRiseCell(mob, mi) {
+  const path = mob.nav?.path ?? [];
+  if (mi < 0) return null;
+  const isRise = (c) => c != null && Number.isInteger(c.y)
+    && c.y > path[mi].y && c.y - path[mi].y <= effStepUp(mob);
+  const c1 = path[mi + 1];
+  if (isRise(c1)) return c1;
+  if (c1 != null && c1.y === path[mi].y) {
+    const c2 = path[mi + 2];
+    if (isRise(c2) && (c2.x - c1.x) === (c1.x - path[mi].x) && (c2.z - c1.z) === (c1.z - path[mi].z)) return c2;
+  }
+  return null;
 }
 // How long a dead-end seek may turn the mob in place against a rail end it
 // cannot pass (sim-seconds). After that the rail is released: the seek is
@@ -1392,10 +1421,12 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // An unstick escape flies lane-less for its span too (unstick.js): a
   // rail or touch latch would re-capture the mob into the trap it leaves.
   if (mob._escapeT > 0 && !mob.lane) return false;
-  // The step commit (stairs.js) owns a lane-less mob that walks a drop:
-  // the stairs read as a 1-wide passage (the drop edges are walls), so a
-  // rail would engage there and take the drive over the step commit.
-  if (!mob.lane && isStepCommit(mob)) return false;
+  // The step commit (stairs.js) owns a lane-less mob that walks a drop,
+  // and so does a planned stair flight (driveLockedStair): the stairs
+  // read as a 1-wide passage (the drop edges are walls), so a rail
+  // would engage there — cardinally, around the void corner — and take
+  // the drive over the locked segment.
+  if (!mob.lane && driveLockedStair(mob)) return false;
   // Pending guided slide: an entry commit riding its touch line erects the
   // hole-ward touch as soon as the nose meets the wall — no drop to a free
   // commit, no pivot toward the mouth.
@@ -2681,7 +2712,7 @@ function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
   // motion outright. The lottery and the contact latches below only fire on
   // incidental contact — a mob going somewhere with no other intention.
   if (mob.roam?.entry || mob.roam?.smooth || mob.roam?.noRide || mob.liquid ||
-    mob.passage != null || isStepCommit(mob)) return undefined;
+    mob.passage != null || driveLockedStair(mob)) return undefined;
   if (!mob.lane && (mob.followCool ?? 0) <= 0) {
     // Frontal gate (going where it looks): a head-on contact draws, an
     // oblique graze keeps the legacy line with no draw.
@@ -4091,19 +4122,21 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // at the first hold tick and closes with cooldown at the leave
   // (passageTick owns it; lane owners and entry commits are exempt).
   if (!frozen && !escaping && (supported || mob.passage)) passageTick(mob, dt, supported, floating, rand, pickTarget);
-  // Step-up dock-and-hop: any commit (violet entry, yellow step, nav) whose
-  // slot sits above the datum (bank top, stair tread, up to stepUp) docks
-  // head-on inside dock range and hops: the commit survives the hop and
-  // arrival hands off as usual — one rule 1-wide and 2-wide alike, wet or
-  // dry, bank +0.5 or stair +1. Level and step-down slots walk or fall in
-  // with no hop. A held exit veto still blocks the hop until stuck re-picks
+  // Step-up dock: any commit (violet entry, yellow step, green nav)
+  // whose slot sits above the datum (bank top, stair tread, up to
+  // stepUp) docks head-on inside dock range and hops the arc onto it
+  // (the commit survives the hop and arrival hands off as usual, one
+  // rule 1-wide and 2-wide alike, wet or dry, bank +0.5 or stair +1).
+  // Level and step-down slots walk or fall in with no hop.
+  // A held exit veto still blocks the hop until stuck re-picks
   // the mob away (an entry veto never blocks a dry landing).
   // Face the slot first: a ride parading past it must turn in before the
   // hop reads valid (the hop validator checks the nose along the facing —
   // a sideways hop would land nose-first in a jamb). The dock steals the
   // mob from any ride first (short latch cool, no instant re-capture),
   // then hops once head-on; the commit itself never drops.
-  const dockCommit = mob.roam?.entry === true || isStepCommit(mob)
+  const stepUp = isStepCommit(mob) && mob.roam?.stepSign === 1;
+  const dockCommit = mob.roam?.entry === true || stepUp
     || (mob.nav != null && mob.roam?.mode === "commit");
   // Dock facing for nav climbs: while a stepped slot waits on alignment,
   // the drive below steers to this bearing instead of the plan heading,
@@ -4112,45 +4145,126 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // riser, then hops once head-on. Crossings and holds keep their own
   // facing; entries and steps already face their slots.
   let dockFace = null;
-  if (dockCommit && mob.roam?.target && !mob.hop && (mob.hopCd ?? 0) <= 0
-    && !frozen && !escaping && mob.liquid == null) {
+  const navClimb = mob.nav != null && mob.roam?.entry !== true && !isStepCommit(mob);
+  mob._climbDock = false;
+  updateStepVia(mob);
+  if (dockCommit && mob.roam?.target && !mob.hop && (navClimb || stepUp || (mob.hopCd ?? 0) <= 0)
+    && !frozen && !escaping && (mob.liquid == null || stepUp)) {
     const curCell = commitStanceCellY(mob);
     // Entry and step commits aim at their slot (a real stance); nav
     // commits aim at the next planned rise instead of the carrot.
     let sx = mob.roam.target.x, sz = mob.roam.target.z, tgtCell = null;
-    if (mob.nav != null && mob.roam?.entry !== true && !isStepCommit(mob)) {
-      const nc = nextNavRiseCell(mob, curCell);
-      if (nc != null) { sx = nc.x + 0.5; sz = nc.z + 0.5; tgtCell = nc.y; }
+    let riseBase = curCell;
+    let dockReady = true;
+    // Fixed edge axis for step/nav climbs: the hop only fires once the
+    // mob is laterally on the axis line through the landing centre, so
+    // the arc never cuts the corner beside the tread (the drive keeps
+    // correcting toward the centre while the riser blocks the advance).
+    let axisYaw = stepUp ? (mob.roam.stepYaw ?? null) : null;
+    if (navClimb) {
+      // Sequential edge by OCCUPIED cell, then the first rise after it.
+      // The projected index alone can overshoot whole treads.
+      const path = mob.nav.path ?? [];
+      const mi = occupiedPathIndex(mob);
+      const seqCell = sequentialRiseCell(mob, mi);
+      if (seqCell != null) {
+        sx = seqCell.x + 0.5; sz = seqCell.z + 0.5; tgtCell = seqCell.y; riseBase = path[mi].y;
+        if (mob.roam?.cross !== true) axisYaw = Math.atan2(seqCell.x - path[mi].x, seqCell.z - path[mi].z);
+      } else if (mi < 0) {
+        // Drifted off-path: hop the live datum rise ahead of the nose.
+        const dl = Math.hypot(sx - mob.pos.x, sz - mob.pos.z) || 1;
+        const reach = (mob.nose?.along ?? 0.8) + (mob.nose?.r ?? 0.2) + 0.25;
+        const acx = Math.floor(mob.pos.x + ((sx - mob.pos.x) / dl) * reach);
+        const acz = Math.floor(mob.pos.z + ((sz - mob.pos.z) / dl) * reach);
+        const dc = datumCellAt(mob, acx + 0.5, acz + 0.5);
+        if (dc != null && dc > curCell && dc - curCell <= effStepUp(mob)) {
+          sx = acx + 0.5; sz = acz + 0.5; tgtCell = dc;
+        }
+      } else {
+        // No imminent sequential rise (the next rise bends away past a
+        // flat palier): the plan drive walks the mob to the edge first,
+        // the dock only engages on the sequential/off-path rise.
+        dockReady = false;
+      }
     } else {
       tgtCell = datumCellAt(mob, sx, sz);
     }
-    if (tgtCell != null && tgtCell > curCell && tgtCell - curCell <= effStepUp(mob)) {
+    if (dockReady && tgtCell != null && tgtCell > riseBase && tgtCell - riseBase <= effStepUp(mob)) {
       const dx = sx - mob.pos.x, dz = sz - mob.pos.z;
       const dist = Math.hypot(dx, dz);
       if (dist < ENTRY_DOCK_R && dist > 1e-6) {
+        mob._climbDock = true;
         const want = Math.atan2(dx / dist, dz / dist);
-        mob.yawTarget = want;
-        // A nav climb still turning toward its slot steers the drive to
-        // this bearing (instead of the plan heading) so both agree — no
-        // grind while turning, then a head-on hop. Crossings and holds
-        // keep their own facing.
-        if (mob.nav != null && mob.roam?.entry !== true && !isStepCommit(mob)
-          && mob.roam?.cross !== true && mob.roam?.hold !== true
-          && Math.abs(normYaw(want - mob.yaw)) > INTENT_ALIGN_TOL) dockFace = want;
+        // A nav climb faces its edge AXIS once on the axis line or
+        // already facing it (the roam heading lock's own condition,
+        // shared tolerances): the bearing to the slot centre pivots
+        // left/right per tread as lip landings alternate sides — the
+        // between-treads parasite wiggle. Off-axis and facing off-axis
+        // the bearing still converges the approach (a side pass must
+        // not walk parallel past the slot). The hop aims at the centre.
+        const latAxis0 = axisYaw == null ? 0 : stairLat(mob, axisYaw, { x: sx, z: sz });
+        const face = navClimb && axisYaw != null &&
+          (Math.abs(latAxis0) <= STAIR_AXIS_TOL || Math.abs(normYaw(axisYaw - mob.yaw)) <= ALIGN_T)
+          ? axisYaw : want;
+        mob.yawTarget = face;
         if (mob.lane != null || mob.followLine != null) {
           mob.lane = null; mob.followLine = null;
           mob.followCool = Math.max(mob.followCool ?? 0, 0.5);
         }
-        if (Math.abs(normYaw(want - mob.yaw)) <= INTENT_ALIGN_TOL) {
-          if (installShoreHop(mob, dx / dist, dz / dist)) {
-            if (Math.hypot(mob.hop.toX - sx, mob.hop.toZ - sz) > ENTRY_DOCK_R) mob.hop = null;
-            else {
-              mob._transPrev = null; mob._transDecision = null;
-              // Climb hop (this dock only fires step-up slots): the
-              // landing skips the re-arm cool so flights chain tread to
-              // tread — one hop rule for every stepped commit.
-              mob.hop.stepClimb = true;
-            }
+        // Cardinal axes only: on a diagonal the riser face slide moves
+        // the mob away from the axis line, so gating there stalls the
+        // climb (the arc validator owns diagonal clearance).
+        const cardinalAxis = axisYaw != null
+          && (Math.abs(Math.sin(axisYaw)) < 1e-6 || Math.abs(Math.cos(axisYaw)) < 1e-6);
+        const lat = axisYaw == null ? 0
+          : (mob.pos.x - sx) * Math.cos(axisYaw) - (mob.pos.z - sz) * Math.sin(axisYaw);
+        const latOk = !cardinalAxis || Math.abs(lat) <= 0.15;
+        // A corner crossing hops only once the walk to the crossing
+        // point is done (the target has switched from via to land).
+        const viaPending = mob.roam?.via
+          && mob.roam.target?.x === mob.roam.via.x && mob.roam.target?.z === mob.roam.via.z;
+        // Direct XZ shuffle under a graze fit check at the current
+        // level: with the nose already at the riser the ordinary drives
+        // refuse every stride (nose probe) or fight over the heading,
+        // so the dock positions the mob itself — toward the crossing
+        // point on a via approach, sideways onto the axis line on a
+        // cardinal climb.
+        const shuffleXZ = (nx, nz) => {
+          if (!aabbIntersectsSolid(nx, mob.pos.y, nz, Math.max(0.05, mob.hw - WALL_ALLOW), mob.h)) {
+            mob.pos.x = nx; mob.pos.z = nz;
+          }
+        };
+        if (viaPending) {
+          const vx = mob.roam.via.x - mob.pos.x, vz = mob.roam.via.z - mob.pos.z;
+          const vl = Math.hypot(vx, vz);
+          if (vl > 1e-6) {
+            const st = Math.min(vl, (mob.speed ?? 1) * dt);
+            shuffleXZ(mob.pos.x + (vx / vl) * st, mob.pos.z + (vz / vl) * st);
+          }
+        }
+        if (cardinalAxis && Math.abs(lat) > 0.15) {
+          const perpX = Math.cos(axisYaw), perpZ = -Math.sin(axisYaw);
+          const st = Math.min(Math.abs(lat), (mob.speed ?? 1) * dt * 0.6) * Math.sign(lat);
+          shuffleXZ(mob.pos.x - perpX * st, mob.pos.z - perpZ * st);
+        }
+        const aligned = Math.abs(normYaw(face - mob.yaw)) <= INTENT_ALIGN_TOL;
+        // A nav climb not yet hop-aligned steers the drive to this
+        // bearing instead of the plan heading so both agree — no grind
+        // while turning, and no oscillation at the tolerance edge where
+        // the plan heading would pull the mob back off the bearing.
+        // Crossings and holds keep their own facing.
+        if (mob.nav != null && mob.roam?.entry !== true && !isStepCommit(mob)
+          && mob.roam?.cross !== true && mob.roam?.hold !== true
+          && !(aligned && latOk)) dockFace = face;
+        if (latOk && aligned && !viaPending
+          && installShoreHop(mob, dx / dist, dz / dist)) {
+          if (Math.floor(mob.hop.toX) !== Math.floor(sx) || Math.floor(mob.hop.toZ) !== Math.floor(sz)) mob.hop = null;
+          else {
+            mob._transPrev = null; mob._transDecision = null;
+            // Climb hop (this dock only fires step-up slots): the
+            // landing skips the re-arm cool so flights chain tread to
+            // tread — one hop rule for every stepped commit.
+            mob.hop.stepClimb = true;
           }
         }
       }
@@ -4363,7 +4477,11 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // the lane cases the exposure/ordinary doors need; the clear-flight
   // check below needs only the base guards (a lip exit is never a stall
   // proof — geometry decides, stairs.js).
-  const baseStepGuards = supported && !floating && !frozen && !escaping &&
+  // A float drive counts as held exactly like decide's offer: a mob at
+  // the surface takes the same lip flight as a walker (wet rises and
+  // sunken descents alike; a dry-bank jump afloat stays shore-exit
+  // business, refused inside maybeTakeStair itself).
+  const baseStepGuards = supported && (!floating || floatDrive) && !frozen && !escaping &&
     !mob.liquid && !mob.hop &&
     mob.roam?.entry !== true && !passageCommit(mob) && !mob._detour &&
     (mob._turnAway ?? 0) <= 0 && mob.roam?.escape !== true && mob.roam?.hold !== true &&
@@ -4487,25 +4605,19 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     // Forced headings cruise open-loop (plan or detour alike); free
     // wander keeps the raw heading. Last-resort chase slides along walls
     // instead of grinding into them (same deflection as roam commits,
-    // full stride while turning). A step commit falling between treads
-    // keeps its locked heading instead of homing the landing centre —
-    // homing would S-turn the fall (the body overshoots the target
-    // mid-air, then the drive yanks it back), while a straight glide
-    // lands it on the tread it walked off toward.
-    // A corner crossing aims at its landing: the mob has left the tread
-    // and must drift onto the tread beyond while it falls. Every other
-    // step commit keeps its locked heading instead of homing the landing
-    // centre — homing would S-turn the fall (the body overshoots the
-    // target mid-air, then the drive yanks it back), while a straight
-    // glide lands it on the tread it walked off toward.
-    const goal = mob.roam?.land ? Math.atan2(mob.roam.land.x - mob.pos.x, mob.roam.land.z - mob.pos.z) :
-      isStepCommit(mob) ? mob.roam.heading :
+    // full stride while turning). A stair-owned segment falling between
+    // treads keeps its locked heading instead of homing the landing
+    // centre — homing would S-turn the fall; a corner crossing (land
+    // with a via) is the exception: it aims at its landing and drifts
+    // onto the tread while it falls.
+    const goal = mob.roam?.land && mob.roam?.via ? Math.atan2(mob.roam.land.x - mob.pos.x, mob.roam.land.z - mob.pos.z) :
+      driveLockedStair(mob) ? mob.roam.heading :
       plan ? plan.heading : cruise ?? Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z);
     // Outer-corner diagonal pass: a nose-blocked diagonal past a wall tip
     // threads the tip instead of deflecting along the wall. Precision
     // commits (violet, smooth, steps) keep their own lines.
     let chaseGoal = goal, chaseMove = moveClamped, chaseStep = makeWander;
-    if (mob.roam?.entry !== true && mob.roam?.smooth !== true && !isStepCommit(mob)) {
+    if (mob.roam?.entry !== true && mob.roam?.smooth !== true && !driveLockedStair(mob)) {
       const stride = Math.max(1e-4, (mob.speed ?? 1) * dt);
       const peerOk = blockedByMob ? (nx, nz) => !blockedByMob(nx, nz) : null;
       if (outerCornerPass(mob, goal, supported, floating, stride, peerOk, wallShrink(mob))) {
@@ -4520,15 +4632,22 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
       } else {
         chaseGoal = slideDeflect(mob, dt, goal, supported, floating);
       }
-    } else {
+    } else if (!driveLockedStair(mob)) {
+      // Entries/smooth keep the deflection; precision commits keep
+      // their locked heading (above).
       chaseGoal = slideDeflect(mob, dt, goal, supported, floating);
     }
     // Airborne on a planned fall leg: gate the chase stride (cos fade,
     // zero past the spin threshold) so the body settles over the landing
     // centre instead of sailing through it at full stride while falling.
+    // A step commit gets the same gate while unsupported (a falling
+    // descent between treads): the roam drive it
+    // replaces pivots in place past the spin threshold, and striding
+    // at full pace mid-pivot — especially through a 90° flight turn —
+    // walks the body sideways into the corner beside the tread.
     const fallAir = !!mob.nav && plannedFallLanding(mob, supported) != null && !supported && !floating;
     const chaseRes = driveToward(mob, dt, chaseGoal,
-      chaseStep, chaseMove, { gated: fallAir, turnOk: turnGiveGate });
+      chaseStep, chaseMove, { gated: fallAir || isStepCommit(mob) || mob.roam?.nav === true, turnOk: turnGiveGate });
     if (chaseGroundHit?.refused && chaseRes.dist <= 1e-9) mob.target = null;
   }
   // Floating shore exit: a float-capable mob facing straight into a

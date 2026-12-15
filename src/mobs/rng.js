@@ -5,10 +5,11 @@
 //   mob.jrng      junction exits in 1-wide lanes (corridor.updateLane
 //                 draw via mover.servoTick) — seeded once from the
 //                 ambient rand on first use, then stable.
-//   mob.stepRng   oblique stair-flight takes (stairs.offerLevelChange,
-//                 one draw per approach episode) — seeded once on the
-//                 first oblique offer, so step rolls never shift the
-//                 ambient stream either.
+//   mob.stepRng   legacy field only: stair takes are deterministic
+//                 since the flight-queue rework (stairs.maybeTakeStair
+//                 draws nothing), but the field itself is kept — the
+//                 carry reset inventory pins it as a survivor, and
+//                 rigs may still preset it.
 //
 // Everything else draws from the ambient per-mob rand injected by
 // farm.js (mulberry32 seeded per mob): roam wind shuffle + stride

@@ -15,7 +15,7 @@ import { getBlock } from "../core/store.js";
 import { isLiquid } from "../core/blocks.js";
 import {
   groundBelow, centerHeadroom, aabbIntersectsSolid, supportCellAt,
-  liquidSurface, diagonalSweepFree, diagSweepSupportOk,
+  liquidSurface, diagonalSweepFree, diagSweepSupportOk, stairStepEdge,
 } from "./step.js";
 import {
   liquidLandingBelow, liquidRideLevelFor, liquidSurfaceTopAt,
@@ -31,13 +31,13 @@ export const DIRS8 = [
   [1, 0], [-1, 0], [0, 1], [0, -1],
   [1, 1], [1, -1], [-1, 1], [-1, -1],
 ];
-// A corner crossing is a detour: the mob walks wide around the core,
-// so it costs more than the straight diagonal and the planner prefers
-// the cardinal way whenever one exists.
-export const STAIR_DETOUR_COST = 0.6;
-// Edge costs are purely geometric (see neighborEdges): the one
-// non-geometric cost in the system is the deep-entry penalty in nav.js,
-// a planner preference — never an eligibility rule.
+// Edge costs are the executed walk length (neighborEdges): a clear
+// stair diagonal crosses the shared corner straight at √2, a corner
+// crossing walks centre -> via -> landing centre around the core and
+// costs exactly that. No detour surcharge — pricing a clear diagonal
+// above the cardinal pair made the planner zigzag a diagonal flight.
+// The one non-geometric cost in the system is the deep-entry penalty
+// in nav.js, a planner preference — never an eligibility rule.
 
 // The datum stance cell a stance decides from (step.js commit datum):
 // dry = its support top, wet = the float cell under the surface.
@@ -112,6 +112,11 @@ export function stanceEdge(ctx, from, x, z) {
   const sup = supportCellAt(smob, cx, cz, fromCell, up);
   if (sup) {
     if (sup.dry) {
+      // The one stair edge (step.js): the datum support above must
+      // also read as a legal stair edge in the shared window — the
+      // same predicate the yellow scan walks, so plan and commit
+      // agree on every dry step up or down.
+      if (!stairStepEdge(smob, fromCell, x, z, sup.cell, { up })) return null;
       if (ctx.walkable && !ctx.walkable(x, sup.cell, z)) return null;
       return { y: sup.cell, wet: false, surface: null, kind: "support" };
     }
@@ -178,8 +183,9 @@ export function stanceEdge(ctx, from, x, z) {
 // slide, so a wet corner never needs the sweep). One exception: a flat
 // dry diagonal whose BOTH corners fail the datum stance is a SEAM edge
 // (two surfaces touching at the corner point — onewide.js seamAt): the
-// orthogonal stances need not exist at all, the sweep alone gates it,
-// exactly the passage the seam lane executes.
+// orthogonal stances need not exist at all, sampled support at the
+// shared corner point (diagSweepSupportOk) gates it instead, exactly
+// the passage the seam lane executes.
 export function neighborEdges(ctx, node) {
   const out = [];
   for (const [dx, dz] of DIRS8) {
@@ -190,32 +196,53 @@ export function neighborEdges(ctx, node) {
     if (dx && dz) {
       const dryPair = !node.wet && !to.wet;
       // Dry level-changing diagonals: the ground walk reads the step
-      // scan's stairDiagonal (core crossing included); float legs keep
-      // the existence rule — their drive resolves corners by contact
-      // slide at the ride level, not by the dry crossing point.
-      const floatLegs = ctx.canFloat ?? mobCanFloat(ctx.mob);
-      if (dryPair && to.y !== node.y && !floatLegs) {
+      // scan's stairDiagonal (core crossing included) — for EVERY
+      // mover, float-capable included: both nodes are dry, and the
+      // ground drive (the yellow/nav hop arc) executes the same
+      // crossing point the scan validates. Wet level-changing
+      // diagonals keep the existence rule below — their drive
+      // resolves corners by contact slide at the ride level.
+      if (dryPair && to.y !== node.y) {
         stair = stairDiagonal(ctx.mob, node.x, node.z, dx, dz, node.y);
         if (!stair) continue;
       } else {
         const ox = stanceEdge(ctx, node, node.x + dx, node.z);
         const oz = stanceEdge(ctx, node, node.x, node.z + dz);
-        // Seam edge: dry, flat, and BOTH corner cells fail the datum
-        // stance (missing, or a dry stance off the datum — a wet corner
-        // keeps the existence rule below). The sweep is the only gate,
-        // mirroring onewide.js seamAt / diagFreeAt.
-        const cornerOffDatum = (c) => !c || (!c.wet && c.y !== node.y);
-        seam = dryPair && to.y === node.y
-          && cornerOffDatum(ox) && cornerOffDatum(oz)
-          && diagSweepSupportOk(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz);
-        if (!seam) {
-          if (!ox || !oz) continue;
-          if (dryPair && to.y === node.y
-            && !(ox.y === node.y && oz.y === node.y && !ox.wet && !oz.wet)
+        // Wet diagonals keep the orthogonal-existence rule (contact
+        // slide). A dry FLAT diagonal walks under any of three gates:
+        // both corners walk dry AT the takeoff level (axis-separated),
+        // the body sweeps the shared corner clear (diagonalSweepFree —
+        // a missing orthogonal defers to the sweep, the passage the
+        // yellow commit walks on a corner-touching flat run), or it is
+        // a SEAM edge: BOTH corners fail the datum stance (missing, or
+        // a dry stance off the datum — a wet corner keeps the existence
+        // rule) and the shared corner point carries sampled support
+        // (diagSweepSupportOk, mirroring onewide.js seamAt/diagFreeAt,
+        // the passage the seam lane executes).
+        if (dryPair && to.y === node.y) {
+          const cornerOffDatum = (c) => !c || (!c.wet && c.y !== node.y);
+          seam = cornerOffDatum(ox) && cornerOffDatum(oz)
+            && diagSweepSupportOk(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz);
+          const cornersGood = ox && oz && ox.y === node.y && oz.y === node.y && !ox.wet && !oz.wet;
+          if (!seam && !cornersGood
             && !diagonalSweepFree(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz, to.y)) {
             continue;
           }
+        } else {
+          if (!ox || !oz) continue;
         }
+      }
+    }
+    // Executed length: a via crossing walks centre -> via -> landing
+    // centre (≥ √2 by the triangle inequality, so the octile heuristic
+    // stays admissible); every other diagonal walks straight at √2.
+    let segLen = 1;
+    if (dx && dz) {
+      segLen = Math.SQRT2;
+      if (stair?.via) {
+        const fx = node.x + 0.5, fz = node.z + 0.5;
+        segLen = Math.hypot(stair.via.x - fx, stair.via.z - fz)
+          + Math.hypot(node.x + dx + 0.5 - stair.via.x, node.z + dz + 0.5 - stair.via.z);
       }
     }
     out.push({
@@ -226,7 +253,7 @@ export function neighborEdges(ctx, node) {
       // beats the drop-and-climb route the lane executor cannot run.
       ...(seam ? { seam: true } : {}),
       kind: to.kind,
-      cost: dx && dz ? Math.SQRT2 + (stair ? STAIR_DETOUR_COST : 0) : 1,
+      cost: segLen,
     });
   }
   return out;

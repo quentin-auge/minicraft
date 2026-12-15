@@ -28,7 +28,7 @@ import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
 import { onewidePeers } from "./onewide.js";
 import { WALL_ALLOW } from "./collide.js";
-import { offerLevelChange, chainStepCommit, updateStepVia, isStepCommit, noteLedgeFailure, STEP_STALL_T, VIA_LEAVE_DROP } from "./stairs.js";
+import { offerLevelChange, chainStepCommit, updateStepVia, isStepCommit, driveLockedStair, noteLedgeFailure, STEP_STALL_T, VIA_LEAVE_DROP } from "./stairs.js";
 
 // Whether the followed face is liquid: touch rides latched on a water
 // edge break at the first corner instead of rounding it, so the corner
@@ -55,6 +55,38 @@ export const FOLLOW_COOL = 2.0;
 // the hole; the pivot itself is contact-free (rotation is never vetoed)
 // and happens out of nose reach at the approach.
 export const ALIGN_T = 0.35;
+// Lateral tolerance (m) to a stair segment's axis line, behind the
+// mover dock's axis-facing choice (mover.js). The drive itself never
+// switches on it — see stairAimYaw.
+export const STAIR_AXIS_TOL = 0.35;
+// The yaw a stair segment drives: pure pursuit on the edge axis line
+// (the line through the landing centre along the grid heading). The
+// aim point is the body's projection on that line, pushed ahead by a
+// bounded lookahead — so an off-axis body converges onto the line
+// smoothly, an on-axis body drives the exact heading, and straight
+// flight edges (collinear centres, one shared line) can never swing
+// the aim between treads. The lookahead floor keeps the bearing from
+// blowing up as the landing centre is approached (the bearing's
+// left/right flicker this replaces), and the cap keeps a long edge's
+// approach gentle. One formula behind the roam drive and nav's
+// align-to-take goal, so the pivot and the walk can never disagree.
+// Signed lateral offset (m) of the body from the axis line through
+// `land` along `heading` — the one read behind the dock's axis-facing
+// choice and nav's align goal, so the two can never disagree about
+// which side of the line the body is on.
+export function stairLat(mob, heading, land) {
+  return (mob.pos.x - land.x) * Math.cos(heading) - (mob.pos.z - land.z) * Math.sin(heading);
+}
+export function stairAimYaw(mob, heading, land) {
+  const dirX = Math.sin(heading), dirZ = Math.cos(heading);
+  const perpX = Math.cos(heading), perpZ = -Math.sin(heading);
+  const lat = (mob.pos.x - land.x) * perpX + (mob.pos.z - land.z) * perpZ;
+  const along = (land.x - mob.pos.x) * dirX + (land.z - mob.pos.z) * dirZ;
+  const look = Math.max(0.9, Math.min(along, 1.6));
+  const aimX = mob.pos.x - perpX * lat + dirX * look;
+  const aimZ = mob.pos.z - perpZ * lat + dirZ * look;
+  return Math.atan2(aimX - mob.pos.x, aimZ - mob.pos.z);
+}
 // Wall-follow entry: half of all wall contacts (frontal or flank) latch
 // a ride; the rest keep roaming. A refusal holds the next latch off for
 // FOLLOW_COOL, so each wall visit is one coin flip, not a per-tick flip.
@@ -1062,7 +1094,14 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     // keeps the exact nose.
     // A corner crossing additionally passes over the void it steps off
     // into: that void is the way down, not a wall.
-    const edge = c.via != null && mob.pos.y >= c.viaY - VIA_LEAVE_DROP;
+    // A planned stair segment (diag) drives in edge mode for its whole
+    // run: the void corner between corner-touching treads is the way
+    // down, not a wall — without it the stride gate refuses the exact
+    // corner point tread-to-tread and the body stalls there until the
+    // replan net fires (the bottom-block stutter). The landing fit
+    // (scan/planner) already validated every tread ahead.
+    const edge = c.diag === true
+      || (c.via != null && mob.pos.y >= c.viaY - VIA_LEAVE_DROP);
     const base = makeStepOk(mob, supported, floating, mob.nose.along, mob.yaw, 0, shrink,
       isStepCommit(mob) || latched === true, edge, c.entry === true ? SOFT_NOSE_GRACE : null);
     const inner = blocked ? (nx, nz) => base(nx, nz) && !blocked(nx, nz) : base;
@@ -1088,7 +1127,7 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   if (c.detour) {
     const [fax, faz] = dirVec(c.axis);
     yawGoal = Math.atan2(c.target.x - fax - mob.pos.x, c.target.z - faz - mob.pos.z);
-  } else if (forceHeading != null && !c.smooth && !c.entry && !c.escape && !isStepCommit(mob) && !(mob._turnAway > 0)) {
+  } else if (forceHeading != null && !c.smooth && !c.entry && !c.escape && !driveLockedStair(mob) && !(mob._turnAway > 0)) {
     // Group-plan override (forecast.js): the latched evasion heading wins
     // over the point re-aim for the tick. Entries never steer (slow-only):
     // a violet walks straight at its slot whatever the crowd does, the
@@ -1100,6 +1139,13 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     // tick, or the planner would yank the mob straight back into the peer
     // the maneuver is leaving.
     yawGoal = forceHeading;
+  } else if (c.diag === true && c.heading != null) {
+    // A planned stair segment drives pure pursuit on its edge axis
+    // (stairAimYaw): the locked heading alone walks parallel forever
+    // from an off-axis landing and drifts into the flank wall, the
+    // bearing to the centre swings left/right as it is approached —
+    // the aim point on the shared flight line does neither.
+    yawGoal = stairAimYaw(mob, c.heading, c.target);
   } else {
     yawGoal = Math.atan2(c.target.x - mob.pos.x, c.target.z - mob.pos.z);
   }
@@ -1110,7 +1156,7 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   // headings keep their own lines.
   let cornerCut = false;
   let makeCutStep = null;
-  if (!c.entry && !isStepCommit(mob) && !c.soak && forceHeading == null) {
+  if (!c.entry && !driveLockedStair(mob) && !c.soak && forceHeading == null) {
     const stride = Math.max(1e-4, (mob.speed ?? 1) * dt);
     const peerOk = blocked ? (nx, nz) => !blocked(nx, nz) : null;
     if (outerCornerPass(mob, yawGoal, supported, floating, stride, peerOk, shrink)) {
@@ -1128,11 +1174,17 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   // A violet walks straight at its slot in every phase (approach, stall,
   // detour): no lateral deflection ever — a wedge holds facing and accrues
   // the stall (axial re-approach, then give-up) instead of sliding along
-  // the jamb. A step commit never deflects: the staircase owns the segment
-  // (stairs.js). A soak dwell pin never deflects either: it faces the block
-  // dead-on and the blocked step clamps, so the mob stops instead of
-  // sliding along it.
-  if (!cornerCut && !c.entry && !isStepCommit(mob) && !c.soak) {
+  // the jamb. A stair-owned segment never deflects — a step commit or a
+  // plan's stair diagonal/crossing (driveLockedStair): the staircase owns
+  // the segment (stairs.js). A soak dwell pin never deflects either: it
+  // faces the block dead-on and the blocked step clamps, so the mob stops instead of
+  // sliding along it. A nav commit inside the step-up dock never
+  // deflects either (_climbDock, set by the mover): slideDeflect probes
+  // the forced dock heading, refuses it at the riser, and re-aims along
+  // the free axis — flipping the pivot bearing every tick so the mob
+  // can never turn head-on for the hop.
+  if (!cornerCut && !c.entry && !driveLockedStair(mob) && !c.soak
+    && !(mob._climbDock && c.nav === true)) {
     yawGoal = slideDeflect(mob, dt, yawGoal, supported, floating);
   }
   // Startle turn: a turn-away maneuver snaps at quintuple rate — a
@@ -1165,7 +1217,7 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   // continuous turn curve: no halt mid-motion for a turn. Precision commits
   // keep the legacy gate (entries into mouths, staircases, locked
   // crossings, soak pins, holds, the startle snap).
-  const curve = !c.entry && !isStepCommit(mob) && !c.smooth && !c.soak && !c.hold && !maneuver;
+  const curve = !c.entry && !driveLockedStair(mob) && !c.smooth && !c.soak && !c.hold && !maneuver;
   // Align-then-push: a violet slot push pivots in place until it faces the
   // slot (within ALIGN_T) before taking a step — turning while walking
   // sweeps the long nose through the jambs beside the hole, while the
@@ -1199,6 +1251,23 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     ({ err, dist } = driveToward(mob, dt, yawGoal, cornerCut ? makeCutStep : makeCommit, move,
       { turnOk: turnGate, rate: maneuver ? TURN_RATE * 5 : undefined, curve }));
   }
+  // A locked nav stair DESCENT still swinging round to its heading
+  // (a dead-end reversal pivots a full half-turn on one pad, and the
+  // align branch above holds translation until aligned) must not
+  // freeze for the whole pivot: no hop waits on a descent, so stride
+  // vectorially toward the march point while the yaw catches up —
+  // poses stay gated by the same commit predicate.
+  if (dist <= 1e-9 && err > ALIGN_T && c.nav === true && driveLockedStair(mob)
+    && c.landY != null && c.viaY != null && c.landY < c.viaY && c.target) {
+    const dx = c.target.x - mob.pos.x, dz = c.target.z - mob.pos.z;
+    const dl = Math.hypot(dx, dz);
+    if (dl > 1e-6) {
+      const stride = (mob.speed ?? 1) * dt;
+      const bx = mob.pos.x, bz = mob.pos.z;
+      move(mob, bx + (dx / dl) * stride, bz + (dz / dl) * stride, makeCommit());
+      dist = Math.hypot(mob.pos.x - bx, mob.pos.z - bz);
+    }
+  }
   // Datum refusal release: an ordinary commit faced the lip and every
   // stride was refused by the datum gate (not by a peer or a wall) — the
   // descent is refused, so the commit ends NOW and decide re-aims on a
@@ -1215,10 +1284,12 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   }
   // Step stall release: faced but going nowhere means the drop is blocked
   // (a peer parked on the tread) — drop the commit so decide re-aims
-  // (a fresh 50/50 may re-commit once the tread clears). Turning in place
-  // never counts (err excludes the spin).
+  // (a fresh take may re-commit once the tread clears). Turning in place
+  // never counts: err excludes the spin, and an actively turning yaw
+  // (a 90° flight turn spent aligning for the hop) pauses the clock.
   if (isStepCommit(mob)) {
-    const stalled = dist <= (mob.speed ?? 0) * dt * 0.5 && err < SPIN;
+    const turning = Math.abs(normYaw(mob.yaw - yawBefore)) > 1e-9;
+    const stalled = !turning && dist <= (mob.speed ?? 0) * dt * 0.5 && err < SPIN;
     c.stallT = stalled ? (c.stallT ?? 0) + dt : 0;
     if ((c.stallT ?? 0) > STEP_STALL_T) { mob.roam = null; return true; }
   }

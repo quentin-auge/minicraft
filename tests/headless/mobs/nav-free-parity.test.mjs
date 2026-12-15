@@ -380,7 +380,62 @@ const scenes = [
     },
     start: [2.5, 2, 3.5], block: { x: 9, y: 11, z: 3 }, goal: { x: 9, y: 12, z: 3 }, reachable: true,
   },
+  {
+    // Sawtooth pads: heights alternate every tread (run 1 between
+    // flips) — free drive walks tread to tread, the plan routes it.
+    name: "sawtooth-straight",
+    build() {
+      for (const [x, z, top] of [[0, 0, 2], [1, 0, 3], [2, 0, 2], [3, 0, 3], [4, 0, 2], [5, 0, 3], [6, 0, 2]])
+        setBlock(x, top - 1, z, STONE);
+    },
+    start: [0.5, 2, 0.5], block: { x: 6, y: 1, z: 0 }, goal: { x: 6, y: 2, z: 0 }, reachable: true,
+    waypoints: [[0, 2, 0], [1, 3, 0], [2, 2, 0], [3, 3, 0], [4, 2, 0], [5, 3, 0], [6, 2, 0]],
+  },
+  {
+    // Boss: diagonal zigzag in plan (NE/NW) with alternating heights
+    // on floating pads — corner-touching diagonal steps, both the
+    // planner graph and the free drive must walk every tread.
+    name: "boss-diagonal",
+    build() {
+      const cells = [[-4, 0, 2], [-3, 1, 3], [-2, 0, 2], [-1, 1, 3], [0, 0, 2], [1, 1, 3], [2, 0, 2], [3, 1, 3], [4, 0, 2]];
+      for (const [x, z, top] of cells) setBlock(x, top - 1, z, STONE);
+    },
+    start: [-3.5, 2, 0.5], block: { x: 4, y: 1, z: 0 }, goal: { x: 4, y: 2, z: 0 }, reachable: true,
+    waypoints: [[-4, 2, 0], [-3, 3, 1], [-2, 2, 0], [-1, 3, 1], [0, 2, 0], [1, 3, 1], [2, 2, 0], [3, 3, 1], [4, 2, 0]],
+  },
+  {
+    // Cross-feature route: a flat SEAM crossing between two 2x2
+    // platforms (the onewide lane passage), then a diagonal stair
+    // flight up/down/up on floating pads off the far platform's
+    // corner — one sealed route needing both edge kinds, the seam
+    // membership drive, and the locked stair segments in sequence.
+    name: "seam-then-stair", farmTick: true,
+    build() {
+      for (let x = 0; x <= 1; x++) for (let z = 2; z <= 3; z++) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
+      for (let x = 2; x <= 3; x++) for (let z = 0; z <= 1; z++) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
+      for (const [x, z, top] of [[4, 2, 3], [5, 3, 2], [6, 4, 3]]) setBlock(x, top - 1, z, STONE);
+    },
+    start: [0.5, 2, 2.5], block: { x: 6, y: 2, z: 4 }, goal: { x: 6, y: 3, z: 4 }, reachable: true,
+  },
 ];
+
+// Free verdict over a tread path: pin a roam commit to each tread
+// centre in turn (the generic drive, no nav) — every edge must walk.
+function driveFreeWaypoints(mob, waypoints, maxTicksEach = 1500) {
+  for (const cell of waypoints.slice(1)) {
+    const [cx, cy, cz] = cell;
+    const heading = Math.atan2((cx + 0.5) - mob.pos.x, (cz + 0.5) - mob.pos.z);
+    pinCommit(mob, heading, { x: cx + 0.5, z: cz + 0.5 });
+    let ok = false;
+    for (let t = 0; t < maxTicksEach; t++) {
+      tickFarmMob(mob, DT, (m) => m.target, mob.rand);
+      if (Math.floor(mob.pos.x) === cx && Math.floor(mob.pos.z) === cz
+        && Math.abs(mob.pos.y - cy) < 0.6) { ok = true; break; }
+    }
+    if (!ok) return false;
+  }
+  return true;
+}
 
 for (const sc of scenes) {
   resetWorld("over");
@@ -394,7 +449,9 @@ for (const sc of scenes) {
   assert.equal(planned, sc.reachable, `${sc.name}: planner verdict`);
   // Free verdict: a pinned roam commit (no nav) to the goal stance.
   const freeMob = makeMob(...sc.start, Math.PI / 2, rng(43));
-  const freeReached = driveFree(freeMob, sc.goal, sc.name === "tall-column" ? 6000 : 3000, sc.farmTick === true);
+  const freeReached = sc.waypoints
+    ? driveFreeWaypoints(freeMob, sc.waypoints)
+    : driveFree(freeMob, sc.goal, sc.name === "tall-column" ? 6000 : 3000, sc.farmTick === true);
   assert.equal(freeReached, sc.reachable,
     `${sc.name}: free drive ${sc.reachable ? "reaches" : "cannot reach"} the goal stance (end ${freeMob.pos.x.toFixed(1)},${freeMob.pos.y.toFixed(1)},${freeMob.pos.z.toFixed(1)})`);
   // Nav verdict: the latched plan drives there (or refuses, like free).

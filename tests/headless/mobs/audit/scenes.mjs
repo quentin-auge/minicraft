@@ -626,6 +626,35 @@ export const SCENES = [
       return shuttle(mobs, goals, (g) => g.x < 4 ? { x: 6.5, y: 1, z: 0.5 } : { x: 2.5, y: 8, z: -0.5 });
     },
   },
+  {
+    name: "zigzag-stairs",
+    note: "1-block sawtooth flights (straight + diagonal zigzag pads, heights 2/3 alternating) between west/east fields, herd shuttling across",
+    build(seed) {
+      fresh();
+      field(-14, -10, 14, 10, 0, false);
+      // Diagonal zigzag boss at z 0..1: NE/NW pads, tops alternate 2/3.
+      const bossHeights = [2, 3, 2, 3, 2, 3, 2, 3, 2];
+      let bx = -4, bz = 0;
+      bossHeights.forEach((top, i) => {
+        fill(bx, 0, bz, bx, top - 1, bz, STONE);
+        if (i % 2 === 0) bz += 1; else bz -= 1;
+        bx += 1;
+      });
+      // Straight sawtooth at z = 6: tops alternate 2/3 along +x.
+      for (let i = 0; i < 8; i++) {
+        const top = i % 2 ? 3 : 2;
+        fill(-4 + i, 0, 6, -4 + i, top - 1, 6, STONE);
+      }
+      const mobs = scatter(6, standCells(-13, -9, -7, 9), seed);
+      scatter(12, standCells(7, -9, 13, 9), seed + 3, mobs);
+      const goals = mobs.map((m, i) => (m.pos.x < 0
+        ? { x: 10.5, y: 1, z: -4 + (i % 5) * 2 }
+        : { x: -10.5, y: 1, z: -4 + (i % 5) * 2 }));
+      return shuttle(mobs, goals, (g) => g.x < 0
+        ? { x: 10.5, y: 1, z: g.z }
+        : { x: -10.5, y: 1, z: g.z });
+    },
+  },
 ];
 
 // Real worldgen village: pen herd plus extra wanderers around the houses.

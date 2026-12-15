@@ -1,26 +1,25 @@
-// Step commits: single drops (or registry-gated jumps) taken straight,
-// chained while the stairs continue. A step commit is an ordinary roam
-// commit with the `step` marker — no waypoint file, no flight arming, no
-// sidestep machinery, no timeout: the mob faces the drop, walks straight
-// at it, falls it with gravity, and on landing re-scans for a continuation
-// within ±90° of its facing. Chained straight/diagonal stairs therefore
-// walk with no repositioning and no parasite rotation (the heading only
-// changes where the stairs turn); a spiral turns continuously, one ≤90°
-// re-commit per tread. When nothing continues, the commit drops and the
-// mob is back to regular movement (roam / wall follow / rails) via decide.
+// Step commits: a detected flight (≥2 marches, see detectStairFlight)
+// taken straight, walked from its queued cells. A step commit is an
+// ordinary roam commit with the `step` marker — no waypoint file, no
+// flight arming, no sidestep machinery, no timeout: the mob faces the
+// flight, walks it tread by tread (falling with gravity on the way
+// down, hopping tread to tread on the way up), turning only where the
+// flight itself turns within ±90° — straight and diagonal stairs walk
+// with no repositioning, a spiral turns one ≤90° re-commit per tread.
+// When the queue runs out and no further flight continues, the commit
+// drops back to regular movement via decide.
 //
 // Trigger points (the mob is "free to choose"): the roam decide branch,
-// the wall-ride budget exit, and the rail/mouth exit commit — never a
-// latched plan, never an entry commit. The draw is 50/50 per scan, off
-// the mob's own rand stream (deterministic in headless rigs) — except
-// for a drop straight ahead: the descent direction is clear, so the mob
-// walks it without a coin (the standing offer, made before the servo,
-// takes over a 1-wide rail so the flight is walked instead of ridden).
+// the wall-ride budget exit, the rail/mouth exit commit, and the lip
+// standing offer (a flight at a rail head is walked instead of ridden)
+// — never a latched plan, never an entry commit. A flight inside the
+// ±45° trajectory cone is taken deterministically.
 //
 // Three-free: plain cell math over the voxel store.
 import {
   groundBelow, groundWindowAt, centerHeadroom, aabbIntersectsSolid, hasSupport, NO_EXPIRY,
   cellFitsLevel, floatLevelAt, commitStanceCellY, mobFloatDrive, effStepUp, stepWindowDepth,
+  stairStepEdge,
 } from "./step.js";
 import { isLiquid } from "../core/blocks.js";
 import { getBlock, worldRevision } from "../core/store.js";
@@ -28,7 +27,6 @@ import { mobCanFloat } from "./registry.js";
 import { dropAllowed } from "./livestock.js";
 import { canStepDraw } from "./arbiter.js";
 import { onewideMeetingLive } from "./onewide.js";
-import { mobStream } from "./rng.js";
 import { normYaw } from "./corridor.js";
 
 // The 8 directions a step may take: cardinals first, then diagonals, so
@@ -39,28 +37,28 @@ export const STEP_DIRS = [
 ];
 // How far ahead the mob looks for an eligible drop/jump (cells).
 export const STEP_SCAN = 3;
-// Chain window (radians): a continuation must lie within ±90° of the
-// facing the last step was walked with — stairs turn, never reverse.
-// Straight-ahead window: a flight keeps its heading while the stairs
-// continue straight — a nearer side pocket never hijacks it mid-flight.
-// Encounter window: an incidental draw only fires strictly ahead — a
-// side pocket at exactly ±90° sits beside the mob, not ahead of it,
-// and stays the decide's business (a fresh draw on arrival, never a
-// mid-stride hijack).
+// Flight scan range (cells): a flight's tread runs — the flat walk to
+// the first landing and between successive landings — may be up to
+// this long. Flight detection/extension/lip reads use it; the
+// incidental exposure scans stay at STEP_SCAN.
+export const FLIGHT_SCAN = 5;
+// Chain window (radians): a continuation lies within ±90° of the last
+// walked facing — stairs turn, never reverse. Straight-ahead window:
+// a flight keeps its heading while the stairs continue straight.
+// Encounter window: an incidental take fires strictly ahead.
 export const STEP_TURN_MAX = Math.PI / 2;
 export const STEP_STRAIGHT = 0.15;
 export const STEP_ENCOUNTER_TURN = Math.PI / 2 - 0.05;
 // A stalled step drive (blocked target, e.g. a peer parked on the tread)
-// releases instead of grinding: the next decide re-scans (maybe a fresh
-// 50/50 commit) or walks on.
+// releases instead of grinding: the next decide re-scans or walks on.
 export const STEP_STALL_T = 1.0;
-// A drop straight ahead (radians): the descent direction is clear, so the
-// mob takes it without a coin flip — the staircase is walked, not turned
-// away from. An oblique drop keeps the 50/50 draw (the mob may prefer to
-// walk on).
+// A drop straight ahead (radians): the descent direction is clear, so
+// the flight is walked, not turned away from (the lip/clear case).
 export const STEP_CLEAR_TURN = 0.35;
-// How close the landing of a clear drop must be (metres): the mob is at
-// the head of the flight, not merely somewhere down the room.
+// How close the landing tread's EDGE must be for a lip flight
+// (metres): the mob is at the head of the flight, body at its lip —
+// a diagonal landing's centre sits √2 past the shared corner, so the
+// lip gate measures to the tread edge, never the centre.
 export const STEP_CLEAR_DIST = 1.5;
 // How far below the takeoff level the mob must have fallen to count as
 // having left the tread: the shared threshold behind the corner-crossing
@@ -202,22 +200,47 @@ function landingHolds(mob, cx, cy, cz) {
 // level change itself is checked by the caller.
 //
 // `allowEnd` releases the trap rule: the bottom of a flight is a dead end
-// by nature (nothing continues below it), and a mob already walking the
-// flight must be able to step onto it. The caller only allows it for a
-// continuation straight ahead, so a mob never turns onto a side pocket.
+// A dedicated pad tread at (cx, cz, g): no fitting same-level neighbour
+// escapes it (the excluded cells aside — a platform landing, where the
+// mob could simply walk on, is ground, not a tread) and it steps onward
+// to a further holding cell in the window. The one pad read behind
+// flightContinues' opposite neighbour and immediateSawtooth's reversal
+// landing: what separates a zigzag stair (pads all the way) from a
+// mound crossed diagonally onto its floor.
+function padStepsOnward(mob, cx, cz, g, backA, backB) {
+  const wet = isLiquid(getBlock(cx, Math.floor(g), cz));
+  let onward = false;
+  for (const [dx, dz] of STEP_DIRS) {
+    const nx = cx + dx, nz = cz + dz;
+    if ((backA && nx === backA[0] && nz === backA[1])
+      || (backB && nx === backB[0] && nz === backB[1])) continue;
+    const ng = surfaceAt(nx, nz, g);
+    if (ng == null) continue;
+    if (Math.abs(ng - g) <= 1e-3) {
+      if (!wet && landingHolds(mob, nx, ng, nz)) return false;
+      continue;
+    }
+    const inWin = ng > g
+      ? ng - g <= effStepUp(mob) + 1e-3
+      : g - ng <= (mob.maxDrop ?? 1) + 1e-3;
+    if (inWin && landingHolds(mob, nx, ng, nz)) onward = true;
+  }
+  return onward;
+}
+
 // Whether the landing continues the flight: a fitting same-level neighbour
-// walks on, or another eligible drop/jump lies within scan range of it.
-// The level change itself is checked by the caller. The takeoff cell never
-// counts (walking back out is not a flight going on): a lone drop stays a
-// dead end and never draws, even though the mob could climb back out. A +1
-// step counts as continuation only for a flight that arrived climbing (an
-// ascending flight keeps climbing; a drop landing with a +1 way out is a
-// pit, not a staircase — the mob walks on instead of turning into it).
-function flightContinues(mob, cx, cz, g, climbs, exX = null, exZ = null, dlArrival = -1) {
-  // A wet landing continues only downward (a real submerged flight), never
-  // sideways: flat water is a swim, not a stair — the pool entry stays a
-  // roam/lottery affair, never a yellow commit.
+// walks on, another same-sign step lies within the window, or an
+// immediate opposite step (this landing is its takeoff) itself steps
+// onward — the sawtooth tread of a zigzag flight. The takeoff cell never
+// counts: a lone drop stays a dead end, and a pit rim that only walks
+// flat onward does not rescue the pit bottom (the opposite neighbour
+// must step again, not merely stand on a platform). A wet landing never
+// continues sideways: flat water is a swim, not a stair.
+function flightContinues(mob, cx, cz, g, sign, exX = null, exZ = null) {
   const landingWet = isLiquid(getBlock(cx, Math.floor(g), cz));
+  const inWindow = (from, to) => to > from
+    ? to - from <= effStepUp(mob) + 1e-3
+    : from - to <= (mob.maxDrop ?? 1) + 1e-3;
   for (const [dx, dz] of STEP_DIRS) {
     const nx = cx + dx, nz = cz + dz;
     if (nx === exX && nz === exZ) continue;
@@ -227,21 +250,20 @@ function flightContinues(mob, cx, cz, g, climbs, exX = null, exZ = null, dlArriv
       if (!landingWet && landingHolds(mob, nx, ng, nz)) return true;
       continue;
     }
-    if (ng < g - 1e-3 && g - ng <= (mob.maxDrop ?? 1) + 1e-3) {
-      if (landingHolds(mob, nx, ng, nz)) return true;
-      continue;
-    }
-    if (climbs && dlArrival > -1e-3 && ng > g + 1e-3
-      && ng - g <= effStepUp(mob) + 1e-3) {
-      if (landingHolds(mob, nx, ng, nz)) return true;
-    }
+    if (!inWindow(g, ng) || !landingHolds(mob, nx, ng, nz)) continue;
+    const sameSign = sign < 0 ? ng < g : ng > g;
+    if (sameSign) return true;
+    // Immediate reversal: counts only when the neighbour is a pad
+    // tread stepping onward (padStepsOnward — never back here or to
+    // the excluded takeoff).
+    if (padStepsOnward(mob, nx, nz, ng, [cx, cz], exX != null ? [exX, exZ] : null)) return true;
   }
   return false;
 }
 
-function landingOk(mob, cx, cz, g, climbs, allowEnd = false, exX = null, exZ = null, dlArrival = -1) {
+function landingOk(mob, cx, cz, g, sign, allowEnd = false, exX = null, exZ = null) {
   if (!landingHolds(mob, cx, g, cz)) return false;
-  if (flightContinues(mob, cx, cz, g, climbs, exX, exZ, dlArrival)) return true;
+  if (flightContinues(mob, cx, cz, g, sign, exX, exZ)) return true;
   return allowEnd;
 }
 
@@ -286,26 +308,20 @@ function flightAxisBlocked(mob, cx0, cz0, yaw, L) {
     landingHolds(mob, cx0 + ahead[0], L, cz0 + ahead[1]));
 }
 
-// The flight may end on a dead-end landing: the bottom of a flight is a
-// dead end by nature, and a mob already walking the flight must be able
-// to step onto its last tread — even where the flight TURNED to reach it
-// (a spiral's last tread is a lone block). Only when the flight cannot
-// continue straight ahead, so a side pocket off the flight stays refused.
+// The flight may end on a dead-end landing (the flight's own last tread),
+// but only when it cannot continue straight ahead.
 function mayEndFlight(turn, via, aheadBlocked, allowEnd) {
   if (!allowEnd) return false;
   return turn <= STEP_CLEAR_TURN || via != null || (turn <= STEP_TURN_MAX && aheadBlocked);
 }
 
-// One commit install behind the opportunistic draw and the chain: a step
-// commit owns a lane-less mob (a rail would otherwise keep the servo
-// driving and starve the commit). The mob-level trail remembers where it
-// stepped lately (takeoffs and landings, flight after flight, stamped
-// on the ledge clock and expiring after STEP_TRAIL_T): neither a
-// chain nor a fresh draw steps back onto it while fresh, so a wall top
-// surrounded by drops walks through instead of orbiting them, and a
-// fresh draw right after a flight never reverses straight back into
-// it — but the ban lapses, so a sole exit can be re-taken later.
-function installStepCommit(mob, found, heading) {
+// One commit install behind the take and the chain: a step commit owns a
+// lane-less mob and carries the rest of its detected flight (`flight`)
+// so the chain walks the queue cell by cell. The step trail (takeoffs
+// and landings, expiring after STEP_TRAIL_T) keeps chains and fresh
+// takes from stepping back onto ground stood on lately.
+function installStepCommit(mob, found, heading, flightCells = null) {
+  // Both directions aim at the landing centre — one aim, one edge.
   const target = { x: found.x, z: found.z };
   mob.target = target;
   mob.wanderT = NO_EXPIRY;
@@ -321,9 +337,20 @@ function installStepCommit(mob, found, heading) {
   mob.stepTrail = trail.slice(-8);
   mob.roam = {
     mode: "commit", heading, target, tgt: target, stepY: found.y,
+    stepSign: found.sign ?? 0, stepYaw: found.yaw ?? null,
     t: 0, span: NO_EXPIRY, runT: 0, step: true, stallT: 0,
+    flight: flightCells ? [...flightCells] : null,
   };
   applyVia(mob, found);
+}
+
+// Recency ban: ground stood on lately (takeoffs and landings, expiring
+// after STEP_TRAIL_T) refuses a fresh take — chains keep direction,
+// a fresh take never reverses straight back into its flight.
+function onStepTrail(mob, x, z) {
+  const now = mob._ledgeClock ?? 0;
+  return (mob.stepTrail ?? []).some((t) => t.t != null && now - t.t < STEP_TRAIL_T &&
+    Math.hypot(x - t.x, z - t.z) < 0.6);
 }
 
 // The best eligible drop/jump from (cx0, cz0, level L): nearest first,
@@ -348,7 +375,6 @@ function scanRaw(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, al
   // datum onto wet landings only (buoyancy executes the rise), while dry
   // banks stay violet/hop business for it.
   const afloat = mobFloatDrive(mob);
-  const climbs = (mob.stepUp ?? 0) >= 1 || afloat;
   const aheadBlocked = flightAxisBlocked(mob, cx0, cz0, yaw, L);
   const list = [];
   for (const [dx, dz] of STEP_DIRS) {
@@ -366,29 +392,25 @@ function scanRaw(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, al
       if (g == null) break;
       if (Math.abs(g - L) <= 1e-3) continue;
       const dl = g - L;
-      const inWindow = dropAllowed(L, g, mob.maxDrop ?? 1, mob.stepUp ?? 0);
+      const sign = dl > 0 ? 1 : -1;
+      // One datum window both signs (step.js stairStepEdge): the change
+      // must sit in [-maxDrop, +effStepUp] and the landing must hold
+      // the body at its stance level, dry or wet. Direction enters
+      // only through the two capability facts below, not the window.
+      const edge = stairStepEdge(mob, L, cx, cz, g, { yaw: dirYaw });
+      if (!edge) break;
       // A drop must land below the feet, never just below the datum: a rim
       // graze lifts the float datum a cell over ground the mob already
       // stands on, and the flat field around it would read as -1 drops —
       // no-op commits that own the mob and steer it off its line (e.g. past
       // a liquid mouth instead of grazing into it). Real descents land
       // below the feet wet or dry.
-      const isDrop = dl < -1e-3 && inWindow && g < mob.pos.y - 1e-3;
+      if (sign < 0 && !(g < mob.pos.y - 1e-3)) break;
       // A floating step up without registry climb only rises onto wet
       // (dry banks stay violet + hop business for such a mob).
-      const wetTarget = isLiquid(getBlock(cx, Math.floor(g), cz));
       const solidClimbs = (mob.stepUp ?? 0) >= 1;
-      const isJump = dl > 1e-3 && inWindow
-        && (solidClimbs || (afloat && wetTarget));
-      if (!isDrop && !isJump) break;
-      // Step trail: never step back onto ground stood on lately — chains
-      // keep their direction instead of orbiting, and a fresh draw right
-      // after a flight never reverses straight back into it. Entries
-      // expire (STEP_TRAIL_T on the ledge clock): recency, not a ban.
-      const trailNow = mob._ledgeClock ?? 0;
-      const stepped = mob.stepTrail ?? [];
-      if (!ignoreTrail && stepped.some((t) => t.t != null && trailNow - t.t < STEP_TRAIL_T &&
-        Math.hypot(cx + 0.5 - t.x, cz + 0.5 - t.z) < 0.6)) break;
+      if (sign > 0 && !(solidClimbs || (afloat && edge.wet))) break;
+      if (!ignoreTrail && onStepTrail(mob, cx + 0.5, cz + 0.5)) break;
       // A diagonal around a core: the body cannot sweep the corner, so the
       // mob takes it wide (the crossing point clear of the core) and drops
       // onto the tread beyond. The planner reads the same rule.
@@ -402,12 +424,12 @@ function scanRaw(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, al
       // First draws never walk back out: the takeoff cell is not a
       // continuation (a chain owns onward flight, with allowEnd for bottoms).
       const ex = allowEnd ? null : { x: cx0, z: cz0 };
-      if (!landingOk(mob, cx, cz, g, climbs, endOk, ex?.x ?? null, ex?.z ?? null, dl)) break;
+      if (!landingOk(mob, cx, cz, g, sign, endOk, ex?.x ?? null, ex?.z ?? null)) break;
       if (via && !cornerLegFree(mob, via, cx, cz, L)) break;
       const d = Math.hypot(cx + 0.5 - mob.pos.x, cz + 0.5 - mob.pos.z);
       list.push({
-        x: cx + 0.5, z: cz + 0.5, y: g, yaw: dirYaw, d, turn, via,
-        sign: dl > 0 ? 1 : -1, cx, cz, fromX: cx0, fromZ: cz0,
+        x: cx + 0.5, z: cz + 0.5, y: edge.cell, yaw: dirYaw, d, turn, via,
+        sign, cx, cz, fromX: cx0, fromZ: cz0,
         lipX: cx0 + dx * (k - 1), lipZ: cz0 + dz * (k - 1),
       });
       break;
@@ -449,25 +471,36 @@ function onwardRun(mob, cx, cz, g, exX, exZ, fwdX = 1, fwdZ = 0) {
   return { count, exit };
 }
 
+// An immediate reversal (s takes off from prev's landing, lip == that
+// cell) counts as a sawtooth continuation only when s's landing is a
+// dedicated pad tread stepping onward (padStepsOnward, prev landing
+// and takeoff excluded).
+function immediateSawtooth(mob, prev, s) {
+  if (s.lipX !== prev.cx || s.lipZ !== prev.cz) return false;
+  return padStepsOnward(mob, s.cx, s.cz, s.y, [prev.cx, prev.cz], [prev.fromX, prev.fromZ]);
+}
+
 // Classify one raw candidate (the single vocabulary for both signs).
-// An escalier is marches in the same direction: this step plus
-// another same-sign step within the scan run (<= STEP_SCAN cells from
-// the landing, turn <= 90°) — a basin (down, run, up) or a mound (up,
-// run, down) is NOT one, however wide its landing. Quality:
-// 'flight' (escalier: >= 2 marches same sign), 'basin'/'mound' (the
-// next level change in scan is opposite-sign, takeoff excluded),
-// 'ledge' (walks on briefly, no onward change), 'trap' (no onward).
+// An escalier continues from its landing: another same-sign step
+// within the scan run (<= STEP_SCAN cells from the landing, turn
+// <= 90°), or an IMMEDIATE reversal (the next step takes off from
+// this very landing, tread run 0 — the sawtooth tread of a zigzag
+// flight). A reversal after a flat run is NOT a flight, however wide
+// its landing: basin (down, run, up) or mound (up, run, down).
+// Quality: 'flight' (escalier: >= 2 marches), 'basin'/'mound' (the
+// next level change in scan is a run-separated opposite-sign step,
+// takeoff excluded), 'ledge' (walks on briefly, no onward change),
+// 'trap' (no onward).
 function classifyStep(mob, found, opts = {}) {
   if (!found) return null;
   const { count: onward } = onwardRun(mob, found.cx, found.cz, found.y, found.fromX, found.fromZ,
     Math.round(Math.sin(found.yaw)), Math.round(Math.cos(found.yaw)));
-  const ghost = {
-    ...mob, pos: { x: found.x, y: found.y, z: found.z },
-    yaw: found.yaw, yawTarget: found.yaw,
-  };
-  const second = scanRaw(ghost, STEP_SCAN, STEP_TURN_MAX, found.yaw, true, opts);
-  const marches = 1 + (second.some((s) => s.sign === found.sign) ? 1 : 0);
-  const reversal = second.some((s) => s.sign !== found.sign &&
+  // Classification horizon stays STEP_SCAN; complete flights with tread
+  // runs up to FLIGHT_SCAN are read by detectStairFlights.
+  const second = scanRaw(ghostAt(mob, found), STEP_SCAN, STEP_TURN_MAX, found.yaw, true, opts);
+  const immediate = (s) => immediateSawtooth(mob, found, s);
+  const marches = 1 + (second.some((s) => s.sign === found.sign || immediate(s)) ? 1 : 0);
+  const reversal = second.some((s) => s.sign !== found.sign && !immediate(s) &&
     !(s.cx === found.fromX && s.cz === found.fromZ));
   const quality = marches >= 2 ? "flight"
     : reversal ? (found.sign < 0 ? "basin" : "mound")
@@ -508,38 +541,130 @@ export function scanFlight(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw 
   return null;
 }
 
-// The lip flight from here: a classified flight that is CLEAR (within
-// the clear cone of the reference heading — or, with anyDir, in any
-// direction) at dock distance whose continuation is the level change
-// itself (no same-level cell ahead in the flight's direction). ONE
-// geometry read behind every lip exit: the witness clear case
-// (offerLevelChange clearOnly below — all flights ranked, so a nearer
-// diagonal never masks the cardinal flight along the intended heading),
-// the lane dead-end seek (anyDir: the lane axis may point along a pocket
-// while the only way out is the flight sideways), and the 2-wide
-// passage yield (entry.js). Scans trail-free; the trail rule itself
-// lives at the install in offerLevelChange.
+// A flight is more than one marche: at least FLIGHT_MIN_CELLS level
+// changes, each tread run 1..STEP_SCAN cells (the scan's flat walk to
+// the next landing) capped at FLIGHT_MAX_CELLS per detection — a
+// longer flight continues by deterministic re-detection on arrival
+// (chainStepCommit), never by a fresh draw.
+export const FLIGHT_MIN_CELLS = 2;
+export const FLIGHT_MAX_CELLS = 6;
+
+function ghostAt(mob, found) {
+  return {
+    ...mob,
+    pos: { x: found.x, y: found.y, z: found.z },
+    yaw: found.yaw, yawTarget: found.yaw,
+  };
+}
+
+// Extend one candidate into its flight greedily: straight ahead first
+// (a side pocket never hijacks a flight that continues straight), a
+// candidate that itself continues beats a straight dead end, then
+// smallest turn, then nearest. Continuation landings may be dead ends
+// (the flight's own last tread); cells never repeat.
+function extendFlight(mob, first, opts = {}) {
+  const maxCells = opts.maxCells ?? FLIGHT_MAX_CELLS;
+  const ignoreTrail = opts.ignoreTrail ?? true;
+  const path = [first];
+  const visited = new Set([`${first.cx},${first.cz}`, `${first.fromX},${first.fromZ}`]);
+  // One continuation law (classifyStep's): same sign within the scan
+  // run, or an immediate reversal taking off from the landing itself.
+  // A run-separated reversal ends the path — a mound/basin crossing is
+  // never assembled into a flight here.
+  const continues = (prev, s) => s.sign === prev.sign
+    || immediateSawtooth(mob, prev, s);
+  while (path.length < maxCells) {
+    const last = path[path.length - 1];
+    const ghost = ghostAt(mob, last);
+    const cands = scanRaw(ghost, FLIGHT_SCAN, STEP_TURN_MAX, last.yaw, true, { ignoreTrail })
+      .filter((s) => continues(last, s) && !visited.has(`${s.cx},${s.cz}`));
+    if (!cands.length) break;
+    const scored = cands.map((s) => {
+      const ahead = scanRaw(ghostAt(mob, s), FLIGHT_SCAN, STEP_TURN_MAX, s.yaw, true, { ignoreTrail })
+        .some((n) => continues(s, n) && !visited.has(`${n.cx},${n.cz}`));
+      return { s, ahead };
+    }).sort((a, b) =>
+      ((a.ahead ? 0 : 1) - (b.ahead ? 0 : 1)) ||
+      ((a.s.turn > STEP_STRAIGHT ? 1 : 0) - (b.s.turn > STEP_STRAIGHT ? 1 : 0)) ||
+      (a.s.turn - b.s.turn) || (a.s.d - b.s.d));
+    const next = scored[0].s;
+    path.push(next);
+    visited.add(`${next.cx},${next.cz}`);
+  }
+  return path;
+}
+
+// The best complete flight from here: first candidates in the shared
+// ranking (nearest, then smallest turn from the reference heading),
+// extended greedily; the first that reaches FLIGHT_MIN_CELLS marches
+// wins. Returns the first candidate spread with its whole cell queue
+// (`cells`, `flightCells` = cells after the first), or null. This is
+// the one flight read behind the opportunistic take and the chain.
+export function detectStairFlights(mob, opts = {}) {
+  const {
+    maxDist = FLIGHT_SCAN, maxTurn = Infinity, refYaw = null,
+    allowEnd = false, ignoreTrail = true,
+    minCells = FLIGHT_MIN_CELLS, maxCells = FLIGHT_MAX_CELLS,
+  } = opts;
+  const scanOpts = { ignoreTrail };
+  const out = [];
+  for (const first of rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd, scanOpts))) {
+    const cells = extendFlight(mob, first, { maxCells, ignoreTrail });
+    if (cells.length >= minCells) {
+      out.push({ ...first, cells, flightCells: cells.slice(1), marches: cells.length, quality: "flight" });
+    }
+  }
+  return out;
+}
+
+export function detectStairFlight(mob, opts = {}) {
+  return detectStairFlights(mob, opts)[0] ?? null;
+}
+
+// The lip flight from here: a flight at dock distance whose continuation
+// is the level change itself (no same-level cell ahead in its direction).
+// One geometry read behind the witness clear case, the lane dead-end
+// seek (anyDir) and the 2-wide passage yield. Scans trail-free.
 export function lipFlight(mob, heading = null, anyDir = false) {
   const cx0 = Math.floor(mob.pos.x), cz0 = Math.floor(mob.pos.z);
   const L = commitStanceCellY(mob);
-  // Misses memoize per cell+datum+heading+world revision: the classified
-  // scan is the expensive part and the geometry cannot change inside one
-  // cell without an edit bumping the revision. Hits are never memoized —
-  // callers re-derive them through offerLevelChange's own install rules.
+  // Misses memoize per cell+datum+heading+world revision. Hits are never
+  // memoized — callers re-derive them through the take rules.
   const missKey = `${cx0},${cz0}@${L}|${heading ?? ""}|${anyDir ? 1 : 0}|${worldRevision}`;
   if (mob._lipMissKey === missKey) return null;
   const refs = heading == null ? [null] : [heading, mob.yaw];
   for (const ref of refs) {
-    const list = scanStepAll(mob, STEP_SCAN, anyDir ? Infinity : STEP_TURN_MAX, ref, false, { ignoreTrail: true })
-      .filter((f) => f.quality === "flight");
-    const hit = list.find((f) => f.d <= STEP_CLEAR_DIST &&
-      (anyDir || f.turn <= STEP_CLEAR_TURN || f.via != null) &&
-      flightAxisBlocked(mob, cx0, cz0, f.yaw, L));
+    const hit = findLipOnRef(mob, cx0, cz0, L, ref, anyDir);
     if (hit) return hit;
     if (anyDir) break;
   }
   mob._lipMissKey = missKey;
   return null;
+}
+
+// One lip read on a single reference heading.
+function findLipOnRef(mob, cx0, cz0, L, ref, anyDir) {
+  const list = detectStairFlights(mob, {
+    maxTurn: anyDir ? Infinity : STEP_TURN_MAX, refYaw: ref, ignoreTrail: true,
+  });
+  // Orthogonal lip: no flat cell ahead on the reference axis, so the
+  // flight is the only onward way even at a 90° turn.
+  const axisBlocked = flightAxisBlocked(mob, cx0, cz0, ref ?? mob.yaw, L);
+  // At the lip = body near the landing tread's EDGE, not its centre:
+  // a diagonal landing's centre sits √2 past the corner, and a body
+  // stopped snout-short of a dead end (lane nose guard) never gets
+  // within centre-distance of it — the flight was refused at every
+  // lane head it was meant to exit by. The rect distance keeps the
+  // gate honest (a flight across the room still misses).
+  const edgeDist = (f) => {
+    const dx = Math.max(f.cx - mob.pos.x, 0, mob.pos.x - (f.cx + 1));
+    const dz = Math.max(f.cz - mob.pos.z, 0, mob.pos.z - (f.cz + 1));
+    return Math.hypot(dx, dz);
+  };
+  return list.find((f) => edgeDist(f) <= STEP_CLEAR_DIST &&
+    (anyDir || f.turn <= STEP_CLEAR_TURN || f.via != null ||
+      (f.turn <= STEP_TURN_MAX && axisBlocked)) &&
+    flightAxisBlocked(mob, cx0, cz0, f.yaw, L)) ?? null;
 }
 
 // Directed level-change edge (lip cell -> landing cell @ level). The
@@ -576,94 +701,63 @@ export const STEP_TRAIL_T = 20;
 // STEP_CLEAR_TURN inside it).
 export const TRAJECTORY_TURN = Math.PI / 4;
 
-// Opportunistic draw at a free-choice point (the witness door): only a
-// classified *flight* (escalier) qualifies — ledges and traps are taken
-// only through the exposure door below or a route commit. A flight
-// straight ahead within dock range is clear: taken with no draw (the
-// general law — a mob headed straight at a continuation takes it
-// rather than turning away in front of it). An oblique flight draws
-// 50/50 off the mob's own step stream, ONCE per approach episode
-// (per directed edge, LEDGE_DRAW_COOL window): a refusal is cached so
-// repeated offers in the same approach never re-roll. `clearOnly`
-// restricts the offer to the clear case (frontal contact). Installing
-// drops any held lane/line: a step commit owns a lane-less mob. The step
-// trail filters takes below (geometry scanned trail-free), except a
-// clear flight at the lip with no same-level cell ahead — the only
-// onward way, taken immediately (see the trail rule at the install).
-export function offerLevelChange(mob, rand = Math.random, ctx = {}) {
+// The one stair take at a free-choice point (also the lip take in
+// `clearOnly` mode): a detected flight (≥2 marches) within the
+// trajectory cone (±45° of the chosen heading) is taken
+// deterministically. `clearOnly` restricts the take to the lip case.
+export function maybeTakeStair(mob, rand = Math.random, ctx = {}) {
   const heading = ctx.heading ?? mob.yaw;
   const turnMax = ctx.turnMax ?? STEP_TURN_MAX;
   const clearOnly = ctx.clearOnly === true;
-  // Yellow yields to every other commit: violet entries, commit-bearing
-  // 2-wide crossings and latched plans own the mob — a step only draws
-  // with no other reason to walk somewhere (arbiter.js canStepDraw; a
-  // systematic geometry note owns nothing and never blocks the draw).
+  // Yellow yields to every other commit (arbiter.js canStepDraw).
   if (!canStepDraw(mob)) return false;
-  // Datum stance holds wet or dry: floating counts as supported, so a mob
-  // at the surface draws the same yellow steps as a walker (drops, wet
-  // rises, sunken descents) instead of staying step-blind afloat.
+  // Datum stance holds wet or dry: floating counts as supported.
   const held = hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw) || mobFloatDrive(mob);
   if (!held) return false;
-  // Trajectory door: the scan is referenced on the chosen heading, and
-  // the flight must lie within the trajectory cone of it. A staircase
-  // merely visible to the side is remembered (exposure below), never
-  // taken opportunistically — ground travel wins by default. The
-  // facing is a second reference: a flight straight ahead of the body
-  // is taken even when the ground heading had to turn away around it
-  // (a raycast heading reads a multi-tread flight as blocked at the
-  // second tread, so the chosen heading alone would never see it).
-  // Geometry first, trail policy after: the scan sees every flight, and
-  // the fresh-trail ban is applied below as a taking rule — with one
-  // geometric exception (the lip exit) that needs no stall proof.
-  const scanOpts = { ignoreTrail: true };
+  // Detection on the chosen heading, with the facing as second reference
+  // (a raycast heading reads a multi-tread flight as blocked at its
+  // second tread). Geometry first, trail policy after.
   let found;
   if (clearOnly) {
-    // Clear case = the lip flight (lipFlight above): every flight
-    // ranked, so a nearer diagonal landing never masks the cardinal
-    // flight along the intended heading.
-    found = lipFlight(mob, heading);
+    const lip = lipFlight(mob, heading);
+    if (lip) {
+      const cells = extendFlight(mob, lip, { ignoreTrail: true });
+      found = { ...lip, cells, flightCells: cells.slice(1) };
+    }
   } else {
-    found = scanFlight(mob, STEP_SCAN, turnMax, heading, false, scanOpts);
+    found = detectStairFlight(mob, { maxTurn: turnMax, refYaw: heading, ignoreTrail: true });
     if ((!found || found.turn > TRAJECTORY_TURN + 1e-9) &&
       Math.abs(normYaw(mob.yaw - heading)) > 1e-9) {
-      const alt = scanFlight(mob, STEP_SCAN, turnMax, mob.yaw, false, scanOpts);
+      const alt = detectStairFlight(mob, { maxTurn: turnMax, refYaw: mob.yaw, ignoreTrail: true });
       if (alt && alt.turn <= TRAJECTORY_TURN + 1e-9) found = alt;
     }
   }
   if (!found) return false;
-  if (found.turn > TRAJECTORY_TURN + 1e-9) return false;
-  // Afloat, a dry-bank jump is shore-exit business (lottery/entry
-  // dock), never a witness take: the water exit owns its hops.
+  // Only-onward: no flat cell ahead on this axis, so the flight — even
+  // at a 90° turn — is the way on, taken like the clear case.
+  const L = commitStanceCellY(mob);
+  const onlyOnward = flightAxisBlocked(mob, Math.floor(mob.pos.x), Math.floor(mob.pos.z), heading, L);
+  if (found.turn > TRAJECTORY_TURN + 1e-9 && !(clearOnly && onlyOnward)) return false;
+  // Afloat, a dry-bank jump is shore-exit business, never a take.
   if (mobFloatDrive(mob) && found.sign > 0 &&
     !isLiquid(getBlock(found.cx, Math.floor(found.y), found.cz))) return false;
   const clear = found.turn <= STEP_CLEAR_TURN && found.d <= STEP_CLEAR_DIST;
   const head = found.via != null && found.d <= STEP_CLEAR_DIST;
-  if (clearOnly && !clear && !head) return false;
-  // Anti-orbit trail, as a taking rule: a landing stamped by a flight
-  // taken this episode refuses a fresh draw — EXCEPT at the lip, where
-  // the way ahead is the level change itself (no same-level cell ahead
-  // in the flight's direction): there the flight is the only onward
-  // way, so the take is immediate, stall or no stall. A flat run-up to
-  // the same flight (the cell ahead still walks on at this level) keeps
-  // the ban, so approaching a just-climbed flight never reverses onto it.
-  const trailNow = mob._ledgeClock ?? 0;
-  const onTrail = (mob.stepTrail ?? []).some((t) => t.t != null && trailNow - t.t < STEP_TRAIL_T &&
-    Math.hypot(found.x - t.x, found.z - t.z) < 0.6);
-  if (onTrail && !((clear || head) &&
-    flightAxisBlocked(mob, Math.floor(mob.pos.x), Math.floor(mob.pos.z), found.yaw, commitStanceCellY(mob)))) return false;
-  if (!clear && !head) {
-    const draws = mob._ledgeDraws ??= new Map();
-    const key = ledgeKey(found);
-    const rec = draws.get(key);
-    if (rec != null && (mob._ledgeClock ?? 0) - rec.t < LEDGE_DRAW_COOL) return false;
-    const srng = mobStream(mob, "stepRng", rand);
-    if (srng() >= 0.5) {
-      draws.set(key, { t: mob._ledgeClock ?? 0 });
-      return false;
-    }
-  }
-  installStepCommit(mob, found, found.yaw);
+  if (clearOnly && !clear && !head && !onlyOnward) return false;
+  // Anti-orbit trail as a taking rule, except at the lip where the level
+  // change is the only onward way (no same-level cell ahead in the
+  // flight's direction): the take is then immediate.
+  const onTrail = onStepTrail(mob, found.x, found.z);
+  if (onTrail && !((clear || head || onlyOnward) &&
+    flightAxisBlocked(mob, Math.floor(mob.pos.x), Math.floor(mob.pos.z), found.yaw, L))) return false;
+  installStepCommit(mob, found, found.yaw, found.flightCells ?? null);
   return true;
+}
+
+// Historical name kept for every existing caller; the draw is gone —
+// the take above is the one rule (rand is accepted and unused).
+export function offerLevelChange(mob, rand = Math.random, ctx = {}) {
+  return maybeTakeStair(mob, rand, ctx);
 }
 
 // Same-level pocket test behind the basin door: the mob's own level
@@ -971,45 +1065,55 @@ export function noteLedgeFailure(mob) {
   return true;
 }
 
-// Chain on arrival: another eligible drop/jump within scan range and the
-// ±90° window re-commits (deterministic — the stairs own the walk until
-// they run out). Straight first: a flight keeps its heading while the
-// stairs continue straight ahead, and only turns where the flight itself
-// turns (nothing straight to walk on) — a side pocket off the flight
-// never hijacks the chain, exactly like the nav plan never leaves its
-// line for one. A continuation straight ahead keeps the heading: no
-// re-facing, no parasite rotation — straight and diagonal stairs walk
-// without ever turning. Returns false when nothing continues (the caller
-// drops the commit back to regular movement).
+// Chain on arrival: queued cells first, then same-sign re-detection
+// (≥1 marche, ±90° of the locked heading). Ends when no same-sign
+// edge continues. Straight continuations keep the heading.
 export function chainStepCommit(mob) {
-  // Same priority as the draw: a violet, commit-bearing crossing or plan
+  // Same priority as the take: a violet, commit-bearing crossing or plan
   // that arrived mid-flight aborts the flight instead of chaining it.
   if (!canStepDraw(mob)) return false;
-  const straight = scanStep(mob, STEP_SCAN, STEP_STRAIGHT, mob.yaw, true);
-  const found = straight ?? scanStep(mob, STEP_SCAN, STEP_TURN_MAX, mob.yaw, true);
-  if (!found) return false;
-  // Ground exit: a tread that already walks on at this level leaves
-  // the flight to ordinary ground travel — the chain keeps only the
-  // straight continuation (the flight's own axis) and turns where the
-  // flight itself turns with nothing straight to walk on.
-  if (!straight) {
-    const cx0 = Math.floor(mob.pos.x), cz0 = Math.floor(mob.pos.z);
-    const lvl = commitStanceCellY(mob);
-    const run = onwardRun(mob, cx0, cz0, lvl, found.cx, found.cz,
-      Math.round(Math.sin(found.yaw)), Math.round(Math.cos(found.yaw)));
-    if (run.count >= 2) return false;
+  // Locked heading, not the live yaw: a hop approach can leave the yaw
+  // a few degrees behind, killing orthogonal continuations.
+  const refYaw = mob.roam?.heading ?? mob.yaw;
+  const queue = mob.roam?.flight;
+  if (Array.isArray(queue) && queue.length) {
+    const next = queue[0];
+    const keepQ = next.turn <= STEP_STRAIGHT;
+    installStepCommit(mob, next, keepQ ? refYaw : next.yaw, queue.slice(1));
+    return true;
   }
-  // Same profile straight ahead: keep walking the line we are on. A face
-  // change here would read as a stutter step mid-flight. (Back-tracks are
-  // already filtered by the step trail inside the scan.)
+  // Queue exhausted: re-detect from this tread (≥1 marche, any sign —
+  // a sawtooth flight reverses on the tread it stands on — trail-free,
+  // no ground-exit veto; visited cells in the queue rule keep the
+  // chain from ping-ponging back onto a tread it just left).
+  const flight = detectStairFlight(mob, {
+    maxTurn: STEP_TURN_MAX, refYaw, allowEnd: true, ignoreTrail: true, minCells: 1,
+  });
+  if (flight) {
+    installStepCommit(mob, flight, flight.turn <= STEP_STRAIGHT ? refYaw : flight.yaw, flight.flightCells);
+    return true;
+  }
+  // Fallback: a single continuing step (straight first).
+  const cands = scanStepAll(mob, FLIGHT_SCAN, STEP_TURN_MAX, refYaw, true, { ignoreTrail: true })
+    .sort((a, b) =>
+      ((a.turn > STEP_STRAIGHT ? 1 : 0) - (b.turn > STEP_STRAIGHT ? 1 : 0)) ||
+      (a.turn - b.turn) || (a.d - b.d));
+  const found = cands[0];
+  if (!found) return false;
   const keep = found.turn <= STEP_STRAIGHT;
-  installStepCommit(mob, found, keep ? mob.yaw : found.yaw);
+  installStepCommit(mob, found, keep ? refYaw : found.yaw);
   return true;
 }
 
-// One predicate behind every step guard (mover, roam): a step commit owns
-// the mob until the stairs run out, and nobody yanks it off them.
+// A step commit owns the mob until the stairs run out.
 export const isStepCommit = (mob) => mob.roam?.step === true;
+
+// Drive lock for a stair segment already owned by a commit: a step
+// commit, or a plan's stair diagonal (`diag`) / core crossing (`cross`).
+// Drive only — the label, colour and chaining stay with isStepCommit,
+// so a planned diagonal reads nav, never step.
+export const driveLockedStair = (mob) => isStepCommit(mob)
+  || mob.roam?.diag === true || mob.roam?.cross === true;
 
 // A corner crossing walks the crossing point clear of the core, then the
 // mob leaves the tread and drops onto the landing beyond — from there it

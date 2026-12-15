@@ -336,6 +336,11 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
   // A true corridor lane (non-touch) never re-draws: the mob is already
   // inside, and its own mouth behind stays in range for the whole walk.
   if (mob.lane && mob.followLine?.touch !== true) return false;
+  // A step commit owns its flight outright (the mirror of canStepDraw,
+  // which already bars a yellow take under a live violet): no mouth
+  // draw mid-flight — the flight walks the stepped geometry first and
+  // the mouth draws normally once it releases at the far tread.
+  if (isStepCommit(mob)) return false;
   // No fresh draws while the liquid regime owns motion: the in-flight
   // commit above is the only entry business afloat (a draw mid-column
   // would hijack the crossing toward a new mouth).

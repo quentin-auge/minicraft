@@ -30,11 +30,11 @@ import { isLiquid } from "../core/blocks.js";
 import { mobXZLimit } from "../world/level.js";
 import {
   groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, liquidSurface,
-  NO_EXPIRY, commitStanceCellY, effStepUp, diagSweepSupportOk,
+  NO_EXPIRY, commitStanceCellY, effStepUp, segmentWalkable, dropLane, diagSweepSupportOk,
 } from "./step.js";
 import { dirVec, normYaw } from "./corridor.js";
-import { cornerCrossing, VIA_LEAVE_DROP } from "./stairs.js";
-import { ARRIVE_D } from "./roam.js";
+import { cornerCrossing, VIA_LEAVE_DROP, VIA_REACH_DIST } from "./stairs.js";
+import { ARRIVE_D, ALIGN_T, INTENT_ALIGN_TOL, STAIR_AXIS_TOL, stairAimYaw, stairLat } from "./roam.js";
 import { mobType } from "./registry.js";
 import { neighborEdges, stanceEdge, floatStartStance } from "./moves.js";
 import { liquidColumnSurfaceAt, liquidRideLevelFor, LIQUID_VERT_SCAN } from "./liquidcolumn.js";
@@ -43,10 +43,11 @@ import { navEntryRefY, NAV_LEVEL_EPS } from "./nav-debug.js";
 import { contactGoalTiers, targetCells, targetKind, registerTargetKind, createTarget } from "./targets.js";
 
 // Traversal strategy registry (stable keys). Cost law for every spec: an
-// edge's cost is its geometric step (1 cardinal, √2 diagonal, plus any
-// strategy surcharge such as STAIR_DETOUR_COST). The one non-geometric
-// term is the deep-entry penalty in the search core (nav.js), stripped
-// on its one capped-tier retry (see stepSearch).
+// edge's cost is its executed geometric length (1 cardinal, √2
+// diagonal — a corner crossing costs centre->via->centre; see
+// moves.js). The one non-geometric term is the deep-entry penalty
+// in the search core (nav.js), stripped on its one capped-tier
+// retry (see stepSearch).
 const TRAVERSAL_STRATEGIES = [];
 const stratByKey = new Map();
 
@@ -436,25 +437,6 @@ export function searchStatus(search) {
   return (search.capped || search.timedOut) ? "unknown" : "proven";
 }
 
-// Next planned stance above the datum: a nav commit chases a pursuit
-// carrot, not a stance — a mob held back (peers) parks its carrot
-// against the riser face where no body fits (null datum) and the dock
-// starves while the mob grinds. The next rise cell is a real stance
-// the planner guaranteed walkable, whatever holds the mob back.
-// Integer levels only (dry ground walk): fractional float-ride nodes
-// are not steps — steering at one would pull a floater off its plan.
-export function nextNavRiseCell(mob, curCell) {
-  const cells = mob.nav?.path;
-  if (!cells) return null;
-  const up = effStepUp(mob);
-  const from = Math.max(0, mob.nav.index ?? 0);
-  for (let j = from; j < cells.length; j++) {
-    const c = cells[j];
-    if (!Number.isInteger(c.y)) continue;
-    if (c.y > curCell + 1e-3 && c.y - curCell <= up + 1e-3) return c;
-  }
-  return null;
-}
 
 
 // The surface a goal cell can be reached floating on, or null for a dry
@@ -1619,52 +1601,116 @@ export function navOnPath(mob, x, z, radius = 1.2) {
   return false;
 }
 
-// The stair diagonal the plan takes at the mob's position: the next
-// planned cell is a diagonal step. The body must cross that corner
-// OBLIQUELY — an axis-separated move would put the core over the void
-// corner and stall there (down) or grind the riser face nose-first
-// (up) — so the commit targets the landing tread and drives diagonally,
-// exactly as the step commit does.
-//
-// The step is the one the mob is STANDING on: a spiral's legs share a
-// footprint one floor apart, so the nearest diagonal is not always the
-// mob's own (it straddles a corner, both are equally near). The takeoff
-// the mob's feet rest on decides it; the nearest one is the fallback.
-//
-// Rises stay dry-only (integer levels): wet fractional nodes keep the
-// legacy float reads, never the stair crossing. Drops keep their exact
-// legacy behaviour, wet or dry.
-//
-// When a solid core stands in the corner (a newel post), the mob walks
-// the crossing point clear of it and steps onto the tread beyond.
-function planStair(nav, mob) {
-  const cells = nav.path;
-  if (!cells || cells.length < 2) return null;
-  // Ranked single pass: rank 0 is the takeoff the feet rest on (its own
-  // step, never the next leg's — a spiral's legs share a footprint one
-  // floor apart, so the nearest diagonal is not always the mob's own),
-  // rank 1 the nearest fallback.
-  let step = null;
-  for (let j = 0; j < cells.length - 1; j++) {
-    const from = cells[j], to = cells[j + 1];
-    const dx = to.x - from.x, dz = to.z - from.z;
-    if (!dx || !dz) continue;
-    // Only a level change is a staircase: a flat diagonal is walked as
-    // a plain diagonal, its body never leaves the level.
-    if (to.y === from.y) continue;
-    // Rises read integer levels only (dry ground walk — see above).
-    if (to.y > from.y && (!Number.isInteger(from.y) || !Number.isInteger(to.y))) continue;
-    // Only the step the mob is at (or just before it).
-    const d = Math.hypot((from.x + 0.5) - mob.pos.x, (from.z + 0.5) - mob.pos.z);
-    if (d > 1.6) continue;
-    const rank = Math.abs(from.y - mob.pos.y) <= 0.5 ? 0 : 1;
-    const cand = { from, to, d, rank, land: { x: to.x + 0.5, z: to.z + 0.5 } };
-    if (!step || rank < step.rank || (rank === step.rank && d < step.d)) step = cand;
+// Planned flight edges: one level-changing plan edge, dry integer
+// levels only (wet edges keep the planned-fall / float reads), one
+// cell step, cardinal or diagonal. A diagonal carrying a solid core
+// reports its crossing `via`. Flat edges are never flight edges: a
+// flight's marches (nextMarch) absorb the plan's flat jogs between
+// level landings, and a flat-only leg keeps the ordinary pursuit.
+// One level edge of the plan at index j, or null.
+function flightEdgeAt(nav, mob, j) {
+  const a = nav.path[j], b = nav.path[j + 1];
+  if (!a || !b || a.wet || b.wet) return null;
+  if (!Number.isInteger(a.y) || !Number.isInteger(b.y)) return null;
+  const dx = b.x - a.x, dz = b.z - a.z;
+  if (Math.abs(dx) > 1 || Math.abs(dz) > 1 || (!dx && !dz)) return null;
+  if (b.y === a.y) return null;
+  const via = dx && dz ? cornerCrossing(mob, a.x, a.z, dx, dz, a.y, b.x, b.z) : null;
+  return {
+    j, from: a, to: b, sign: Math.sign(b.y - a.y),
+    heading: Math.atan2(dx, dz),
+    land: { x: b.x + 0.5, z: b.z + 0.5 }, landY: b.y, viaY: a.y, via,
+  };
+}
+
+// A latched planned flight (the yellow step commit's queue over plan
+// cells): an axis (the exact grid heading of the issuing edge), a
+// sign, the takeoff level, and the axis line anchored on the first
+// landing's centre. Its marches are points ON that line where the
+// ground steps to the next plan level — the yellow scan's landings
+// along its heading, not the plan cells: a plan may weave flat and
+// cardinal jogs (and drift a cell) around the flight line, and
+// following those cells or their headings is the between-treads
+// flicker. The plan only bounds the flight: a march exists while the
+// plan ahead holds the next level within lateral reach of the line.
+// The flight ends there (a turn, a sign change, the foot) and the
+// next flight latches with its own axis, like the yellow chain
+// re-detects. A march whose plan cell is entered by a consecutive
+// diagonal edge carrying a core crossing walks its `via` first.
+function nextMarch(nav, mob, fl) {
+  const dirX = Math.sin(fl.axisYaw), dirZ = Math.cos(fl.axisYaw);
+  const perpX = Math.cos(fl.axisYaw), perpZ = -Math.sin(fl.axisYaw);
+  const want = fl.level + fl.sign;
+  let cell = null, cellJ = -1, cellAlong = 0;
+  for (let j = fl.planJ + 1; j < nav.path.length; j++) {
+    const c = nav.path[j];
+    if (c.wet || !Number.isInteger(c.y)) continue;
+    if (c.y !== want) continue;
+    const lat = (c.x + 0.5 - fl.ref.x) * perpX + (c.z + 0.5 - fl.ref.z) * perpZ;
+    const along = (c.x + 0.5 - fl.ref.x) * dirX + (c.z + 0.5 - fl.ref.z) * dirZ;
+    if (Math.abs(lat) > 1.75 || along <= fl.marchAlong + 0.3) continue;
+    cell = c; cellJ = j; cellAlong = along;
+    break;
   }
-  if (!step) return null;
-  const via = cornerCrossing(mob, step.from.x, step.from.z,
-    step.to.x - step.from.x, step.to.z - step.from.z, step.from.y, step.to.x, step.to.z);
-  return { from: step.from, to: step.to, via, land: step.land };
+  if (!cell) return null;
+  // The march point: the projection of the march cell's centre on
+  // the axis (the yellow scan aims at landing centres — a point just
+  // past the shared corner is within arrival radius of a body still
+  // standing on the takeoff tread, and the drive stops there waiting
+  // for a touchdown that needs the stance, deadlocking until the
+  // replan net fires). On a weaving plan the projection can land on
+  // a corner between cells: walk outward from the centre along the
+  // axis to the first point whose ground is the next level.
+  let point = null, pointAlong = 0;
+  for (let d = 0; d <= 0.6 && !point; d += 0.1) {
+    for (const a of d === 0 ? [cellAlong] : [cellAlong - d, cellAlong + d]) {
+      if (a <= fl.marchAlong + 0.3) continue;
+      const px = fl.ref.x + dirX * a, pz = fl.ref.z + dirZ * a;
+      if (groundBelow(px, want + 1, pz) === want) { point = { x: px, z: pz }; pointAlong = a; break; }
+    }
+  }
+  if (!point) return null;
+  const prev = nav.path[cellJ - 1];
+  const dx = cell.x - prev.x, dz = cell.z - prev.z;
+  const via = dx && dz ? cornerCrossing(mob, prev.x, prev.z, dx, dz, prev.y, cell.x, cell.z) : null;
+  fl.planJ = cellJ;
+  fl.marchAlong = pointAlong;
+  return { point, level: want, viaY: fl.level, via, cell };
+}
+
+// Build the flight issuing at plan index j0 (a level edge): axis and
+// sign from that edge, the axis line anchored on its landing centre,
+// first march is that landing itself.
+function buildFlight(nav, mob, j0) {
+  const first = flightEdgeAt(nav, mob, j0);
+  if (!first) return null;
+  const fl = {
+    sign: first.sign, axisYaw: first.heading,
+    ref: first.land, level: first.viaY, planJ: j0 + 1, marchAlong: 0,
+    march: null, fromCell: first.from, fresh: true,
+  };
+  fl.march = { point: first.land, level: first.landY, viaY: first.viaY, via: first.via, cell: first.to };
+  return fl;
+}
+
+// Touchdown on the head march: the yellow arrival read (roam.js step
+// arrival) transposed to the axis — the body has progressed to the
+// march point along the axis and stands at (or, on a hop landing that
+// overshoots the point, already past) the march level, feet on the
+// stance, supported. Mid-fall and mid-hop poses fail the feet
+// clause, so the segment keeps its locked line until the body truly
+// stands beyond; the along clause stops a straddle (feet already
+// reading the next tread at the lip) from skipping the march.
+function flightTouched(mob, fl) {
+  const m = fl.march;
+  if (!m) return false;
+  const lvl = commitStanceCellY(mob);
+  if (lvl == null || fl.sign * (lvl - m.level) < 0) return false;
+  if (mob.pos.y > lvl + 0.05) return false;
+  if (!hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw)) return false;
+  const dirX = Math.sin(fl.axisYaw), dirZ = Math.cos(fl.axisYaw);
+  const along = (mob.pos.x - fl.ref.x) * dirX + (mob.pos.z - fl.ref.z) * dirZ;
+  return along >= fl.marchAlong - 0.45;
 }
 
 // Publish the plan as the mob's commit: the existing roam commit drives
@@ -1802,26 +1848,6 @@ export function navCommit(mob) {
   const nav = mob.nav;
   if (!nav || !nav.steer) return false;
   if (mob.roam?.entry === true) return false;
-  // The stair diagonal the plan takes at the mob's position: the next
-  // planned cell is a diagonal step. The body must cross that corner
-  // OBLIQUELY — an axis-separated move would put the core over the void
-  // corner and stall there (down) or grind the riser face nose-first
-  // (up) — so the commit targets the landing tread and drives diagonally,
-  // exactly as the step commit does.
-  const stair = planStair(nav, mob);
-  // A core crossing in progress is kept until the mob lands on the tread
-  // beyond: the plan republishes its commit every tick, and the crossing
-  // point must survive those republications. Descents end the keep by
-  // falling below the takeoff; ascents would stay above it forever, so
-  // the keep also ends on arrival at the landing stance.
-  const cur = mob.roam;
-  const landed = cur && cur.cross === true && cur.land && cur.landY != null &&
-    Math.hypot(cur.land.x - mob.pos.x, cur.land.z - mob.pos.z) < ARRIVE_D + 0.35 &&
-    commitStanceCellY(mob) === cur.landY;
-  const crossing = cur && cur.cross === true && cur.via && cur.land &&
-    !landed && mob.pos.y > cur.viaY - VIA_LEAVE_DROP
-    ? { via: cur.via, land: cur.land, level: cur.viaY, landY: cur.landY }
-    : null;
   // On a planned fall leg the commit targets the landing centre, not
   // the pursuit point beyond it: the green fall column is borrowed
   // centred, at any height (the liquid regime does the same under its
@@ -1829,26 +1855,126 @@ export function navCommit(mob) {
   const fallLand = plannedFallLanding(mob);
   const tx = fallLand ? fallLand.x + 0.5 : nav.steer.x;
   const tz = fallLand ? fallLand.z + 0.5 : nav.steer.z;
-  if (crossing) {
-    // The crossing point first, the tread beyond after: the mob steps off
-    // the tread and onto it (down through gravity, up through the dock hop).
-    return publishNavCommit(mob, crossing.via.x, crossing.via.z,
-      { via: { x: crossing.via.x, z: crossing.via.z }, land: crossing.land, viaY: crossing.level, landY: crossing.landY, cross: true });
+
+  // Align-to-take: a flight edge issued while the body still faces off
+  // its drive goal pivots in place first (the roam align branch — the
+  // entry machinery's own pivot, reused): turning WHILE translating
+  // across a 1-wide tread walks the body off its side or grinds the
+  // next riser, which is exactly the side-approach failure at an
+  // isolated foot tread. The goal is the drive's own yawGoal
+  // (stairAimYaw, the one pursuit formula): comparing against the raw
+  // heading instead deadlocks off-axis, pivoting forever toward a
+  // bearing the body already holds. Straight continuations
+  // (err ≤ INTENT_ALIGN_TOL) never pause. Applied only while the body stands
+  // on the takeoff tread: once it leaves (fall/hop) the gated drive
+  // owns the segment and no pivot can re-aim it mid-flight.
+  const alignFor = (heading, land, sign = 1) => {
+    // Release on the AXIS error (the hop fires along the axis, and a
+    // pivot that stops at the aim's deviation from it lands the next
+    // tread already veering). Off the axis line the aim is the
+    // drive's target and facing it is enough — pivoting toward the
+    // axis from there would deadlock against the aim. Tolerance:
+    // tight on a climb (the hop's own alignment, and a pivot held
+    // past it keeps the body at the tread centre the arc was solved
+    // from), pivot-clear on a descent (no hop waits ahead, and
+    // pivoting at every tread landing only slows the fall line).
+    const lat = stairLat(mob, heading, land);
+    const axisErr = Math.abs(normYaw(heading - mob.yaw));
+    if (axisErr <= (sign < 0 ? ALIGN_T : 0.15)) return {};
+    if (Math.abs(lat) > STAIR_AXIS_TOL
+      && Math.abs(normYaw(stairAimYaw(mob, heading, land) - mob.yaw)) <= INTENT_ALIGN_TOL) return {};
+    return { align: true };
+  };
+  const standingAt = (cell, y) => commitStanceCellY(mob) === y
+    && hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw)
+    && Math.floor(mob.pos.x) === cell.x && Math.floor(mob.pos.z) === cell.z;
+
+  // The latched flight (if any) still matches the plan: advance it on
+  // touchdown, march by march, exactly as the yellow chain advances
+  // its queue. An exhausted flight releases to the issue scan below
+  // the same tick — a turn or a palier re-latches there with its own
+  // axis, standing on its takeoff.
+  let fl = nav._flight ?? null;
+  if (fl) {
+    const headCell = nav.path[fl.planJ];
+    if (!headCell || headCell.x !== fl.march.cell.x || headCell.z !== fl.march.cell.z
+      || headCell.y !== fl.march.level) { nav._flight = null; fl = null; }
   }
-  // Gated flat diagonal: the plan edge at the projection is a dry
-  // diagonal whose BOTH corner cells fail the datum stance (the seam
-  // class of moves.js — checkerboard lattice, surfaces touching at a
-  // point). Ordinary pursuit cannot walk it: the axis-separated
-  // stride is refused on both axes at the shared corner point (the
-  // flank cells are void), so the mob hangs there until the stall
-  // net loses the plan, and a 1-wide lane engaging instead traces
-  // its own route. Lock the segment like a planned stair diagonal —
-  // diag commit, oblique vector drive, servo stood down — centre to
-  // centre along the plan edge: first the current cell's centre
-  // (the segment lines meet there, so a turn onto the next edge
-  // starts on its axis), then the next cell's centre, align-pivoting
-  // on the takeoff centre when misaligned.
-  if (!stair) {
+  if (fl) {
+    while (fl && flightTouched(mob, fl)) {
+      fl.fresh = false;
+      fl.fromCell = fl.march.cell;
+      fl.level = fl.march.level;
+      fl.march = nextMarch(nav, mob, fl);
+      if (!fl.march) { nav._flight = null; fl = null; }
+    }
+    if (fl && standingAt(fl.fromCell, fl.level)
+      && mob.lane != null
+      && Math.abs(normYaw(mob.lane.axis - fl.axisYaw)) > 0.35) {
+      // A rail latched across the flight would drive the body
+      // cardinally off the flight line (the servo cascade in
+      // mover.js refuses to engage one; an older latch is dropped
+      // here, at issue, like installStepCommit clears the lane).
+      dropLane(mob);
+    }
+  }
+  if (!fl) {
+    // No flight latched: issue one when the body is AT its first edge —
+    // standing on the takeoff tread, or standing at the takeoff level
+    // within reach of it with the straight line to the landing (or to
+    // the crossing point) walkable (the scan's own validation). The
+    // route itself walks the mob onto the takeoff everywhere else:
+    // freezing or engaging early from a pursuit arc was what stalled
+    // flights at their boundaries and at isolated foot steps.
+    // Only the FIRST level edge ahead is a candidate: issuing a later
+    // edge would skip the march the body has not walked yet. Standing
+    // on the takeoff cell issues any edge; standing at its level
+    // beside it issues a diagonal only (a cardinal early issue cuts
+    // the corner tread-to-tread diagonally and clips the flank wall).
+    const start = navCellIndex(nav);
+    for (let j = start; j < nav.path.length - 1; j++) {
+      const e = flightEdgeAt(nav, mob, j);
+      if (!e) continue;
+      const dFrom = Math.hypot(e.from.x + 0.5 - mob.pos.x, e.from.z + 0.5 - mob.pos.z);
+      if (dFrom <= 1.6) {
+        const onTakeoff = standingAt(e.from, e.viaY);
+        const stanceY = commitStanceCellY(mob);
+        const supportedHere = hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw);
+        const viaPt = e.via ?? e.land;
+        const diagonal = e.from.x !== e.to.x && e.from.z !== e.to.z;
+        const early = !onTakeoff && diagonal && stanceY === e.viaY && supportedHere
+          && segmentWalkable(mob, mob.pos.x, mob.pos.z, viaPt.x, viaPt.z);
+        if (onTakeoff || early) {
+          fl = buildFlight(nav, mob, j);
+          nav._flight = fl;
+          if (mob.lane != null
+            && Math.abs(normYaw(mob.lane.axis - fl.axisYaw)) > 0.35) dropLane(mob);
+        } else if (e.via && stanceY === e.viaY && supportedHere) {
+          // A core crossing must start from its tread: hold in place at
+          // the takeoff level instead of letting pursuit walk the body
+          // into the corner beside it. Everywhere else the pursuit
+          // below owns the approach.
+          return publishNavCommit(mob, mob.pos.x, mob.pos.z, { heading: mob.yaw, hold: true });
+        }
+      }
+      break;
+    }
+  }
+  if (!fl) {
+    // Gated flat diagonal: the plan edge at the projection is a dry
+    // diagonal whose BOTH corner cells fail the datum stance (the seam
+    // class of moves.js — checkerboard lattice, surfaces touching at a
+    // point). Ordinary pursuit cannot walk it: the axis-separated
+    // stride is refused on both axes at the shared corner point (the
+    // flank cells are void), so the mob hangs there until the stall
+    // net loses the plan, and a 1-wide lane engaging instead traces
+    // its own route. Lock the segment like a flight march — diag
+    // commit, oblique vector drive, servo stood down — centre to
+    // centre along the plan edge: first the current cell's centre
+    // (the segment lines meet there, so a turn onto the next edge
+    // starts on its axis), then the next cell's centre, align-pivoting
+    // on the takeoff centre when misaligned, exactly as a flight
+    // issues from its tread.
     const hereY = commitStanceCellY(mob);
     if (hereY != null && hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw)) {
       const j = navCellIndex(nav);
@@ -1865,45 +1991,33 @@ export function navCommit(mob) {
           if (gated) {
             const heading = Math.atan2(dx, dz);
             const distA = Math.hypot(a.x + 0.5 - mob.pos.x, a.z + 0.5 - mob.pos.z);
-            const along = (mob.pos.x - (a.x + 0.5)) * Math.sin(heading)
-              + (mob.pos.z - (a.z + 0.5)) * Math.cos(heading);
-            if (distA > 0.4 && along < 0.2) {
+            if (distA > 0.4) {
               return publishNavCommit(mob, a.x + 0.5, a.z + 0.5, { heading, diag: true });
             }
             return publishNavCommit(mob, b.x + 0.5, b.z + 0.5,
-              { heading, diag: true,
-                ...(Math.abs(normYaw(heading - mob.yaw)) > 0.15 ? { align: true } : {}) });
+              { heading, diag: true, ...alignFor(heading, { x: b.x + 0.5, z: b.z + 0.5 }, 1) });
           }
         }
       }
     }
+    return publishNavCommit(mob, tx, tz);
   }
-  if (!stair) return publishNavCommit(mob, tx, tz);
-  // The mob must STAND on the takeoff tread before it crosses the
-  // corner: a mob still falling (or hovering over the void corner)
-  // would drift off the tread while it turns, and wedge in the gap. It
-  // holds its place until it is supported on the takeoff level.
-  // A wet takeoff stands on buoyancy, not ground: a float-capable body
-  // at ride level over its column is on the takeoff tread (hasSupport
-  // reads rock only and would hold a diagonal wet fall forever, creeping
-  // it along the rim instead of crossing).
-  const onTakeoff = Math.abs(mob.pos.y - stair.from.y) <= 0.5 &&
-    (hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw)
-      || (stair.from.wet === true
-        && liquidSurface(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h) != null));
-  if (!onTakeoff) {
-    return publishNavCommit(mob, mob.pos.x, mob.pos.z, { heading: mob.yaw, hold: true });
+
+  // Drive the head march, iso yellow: a via crossing walks its crossing
+  // point first (the switch to the landing is updateStepVia's read,
+  // shared), a clear march drives the flight axis to the march point
+  // in the oblique vector move (driveLockedStair).
+  const e = fl.march;
+  const viaDone = !e.via || mob.pos.y < e.viaY - VIA_LEAVE_DROP
+    || Math.hypot(e.via.x - mob.pos.x, e.via.z - mob.pos.z) < VIA_REACH_DIST;
+  if (e.via && !viaDone) {
+    return publishNavCommit(mob, e.via.x, e.via.z,
+      { via: { x: e.via.x, z: e.via.z }, land: e.point, viaY: e.viaY, landY: e.level, cross: true });
   }
-  if (stair.via) {
-    // A core stands in the corner: the mob walks the crossing point
-    // clear of it and steps onto the tread beyond.
-    return publishNavCommit(mob, stair.via.x, stair.via.z,
-      { via: { x: stair.via.x, z: stair.via.z }, land: stair.land, viaY: stair.from.y, landY: stair.to.y, cross: true });
-  }
-  // A clear corner: the body crosses it on the diagonal, and the void
-  // it passes over is the way down (not a wall).
-  return publishNavCommit(mob, stair.land.x, stair.land.z,
-    { diag: true, land: stair.land, viaY: stair.from.y });
+  const onTakeoffLevel = standingAt(fl.fromCell, fl.level);
+  return publishNavCommit(mob, e.point.x, e.point.z,
+    { heading: fl.axisYaw, ...(onTakeoffLevel ? alignFor(fl.axisYaw, e.point, fl.sign) : {}),
+      diag: true, land: e.point, viaY: e.viaY, landY: e.level });
 }
 
 // Shadow projection: arrival + projection onto the planned line + the
