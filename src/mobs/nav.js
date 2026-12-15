@@ -401,6 +401,16 @@ export function searchStatus(search) {
   return (search.capped || search.timedOut) ? "unknown" : "proven";
 }
 
+// A wet node matches a goal on XZ only when some goal in that column
+// sits at or below the node's surface (a submerged or surface goal the
+// float level legitimately covers). Dry goals above the water — a
+// tread over a pool — are never reached from underneath.
+function wetGoalMatch(node, goalsXZ) {
+  if (node.wet !== true || node.surface == null) return false;
+  const ys = goalsXZ.get(node.x + "," + node.z);
+  return ys != null && ys.some((y) => y <= node.surface + 1e-9);
+}
+
 // Prime the current tier (strategy, start cell, radius, heap). Tiers that
 // need no search (no strategy, no support under the mob) are skipped,
 // exactly like the single-shot planner skipping them. Returns false when
@@ -418,11 +428,17 @@ function primeTierSearch(search) {
     const goals = new Set(goalCells.map(cellKey));
     // Wet-node match: a floating node rides a fractional level, so its
     // exact key can never equal an integer goal — match those on XZ
-    // instead. Dry nodes keep the exact match.
-    const goalsXZ = new Set(goalCells.map((g) => g.x + "," + g.z));
+    // instead, but ONLY a goal at or below the node's surface: a dry
+    // goal high above the water (a tread over a pool) must never be
+    // "reached" by floating underneath it in the same column.
+    const goalsXZ = new Map();
+    for (const g of goalCells) {
+      const k = g.x + "," + g.z;
+      if (!goalsXZ.has(k)) goalsXZ.set(k, []);
+      goalsXZ.get(k).push(g.y);
+    }
     const moves3D = !!strategy.moves3D;
-    if (goals.has(cellKey(start)) ||
-        (start.wet === true && goalsXZ.has(start.x + "," + start.z))) {
+    if (goals.has(cellKey(start)) || wetGoalMatch(start, goalsXZ)) {
       search.plan = { cells: [planCell(start)], goalCells, goal: start, cost: 0, tier: search.tier, moves3D };
       search.timedOut = false;
       search.capped = false;
@@ -480,8 +496,7 @@ function stepTierSearch(search, sliceEnd) {
     const cur = open.pop();
     const curKey = cellKey(cur.node);
     if (cur.g > (gScore.get(curKey) ?? Infinity)) continue;
-    if (goals.has(curKey) ||
-        (cur.node.wet === true && goalsXZ.has(cur.node.x + "," + cur.node.z))) {
+    if (goals.has(curKey) || wetGoalMatch(cur.node, goalsXZ)) {
       const cells = [];
       let node = cur.node;
       while (node) {

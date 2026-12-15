@@ -319,4 +319,43 @@ for (const drop of [1, 3, 9, 24]) {
   console.log(`PASS diagonal-fall (dist=${r.touchdown.dist.toFixed(2)})`);
 }
 
+// --- dry goal above the pool: floating underneath never reaches it ---
+// A tread standing high out of the pool: its on-top goal is unclimbable
+// from the water, and its beside goals sit above the surface — a wet
+// node matches those goals on XZ only if the goal is at/below its
+// surface, so the plan refuses instead of ending in the pool beside
+// the column. The flush variant (top exactly at the surface) IS
+// reached on top, dry, from the water.
+{
+  const rig = (colTop, waterTop) => {
+    resetWorld("over"); setDimension("over"); clearEntryClaims();
+    for (let x = 0; x <= 16; x++) for (let z = 0; z <= 10; z++) {
+      setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); // deck top 2
+    }
+    for (let x = 4; x <= 8; x++) for (let z = 0; z <= 5; z++) {
+      for (let y = 2; y < waterTop; y++) setBlock(x, y, z, WATER);
+    }
+    for (let y = 2; y < colTop; y++) setBlock(5, y, 5, STONE); // dry column out of the pool
+  };
+  // High column: top 14 (target block y13) over a surface-12 pool.
+  rig(14, 12);
+  {
+    const mob = makeMob(2.5, 2, 2.5, { rand: mulberry32(3) });
+    const plan = planPath(mob, createTarget("block", { x: 5, y: 13, z: 5 }), { capabilities: CAPS });
+    assert.equal(plan, null, "above-pool: no plan ends in the pool under a dry goal above the surface");
+  }
+  // Flush column: top 5 exactly at the surface (target block y4):
+  // on-top is a dry stance at the surface level, reached from the water.
+  rig(5, 5);
+  {
+    const mob = makeMob(2.5, 2, 2.5, { rand: mulberry32(3) });
+    const plan = planPath(mob, createTarget("block", { x: 5, y: 4, z: 5 }), { capabilities: CAPS });
+    assert.ok(plan, "above-pool flush: a plan exists");
+    assert.equal(plan.tier, 0, "above-pool flush: reached on top (tier 0)");
+    const last = plan.cells[plan.cells.length - 1];
+    assert.deepEqual({ x: last.x, y: last.y, z: last.z, wet: !!last.wet }, { x: 5, y: 5, z: 5, wet: false },
+      "above-pool flush: the route ends dry on top of the selected block");
+  }
+}
+
 console.log("liquid-arrival.test.mjs: ALL PASS");
