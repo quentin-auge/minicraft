@@ -819,4 +819,47 @@ function climbMob(x, y, z, yaw, kind = "pig") {
   assertClean(mob, "exec peers up");
 }
 
+// --- checkerboard flat (top 2): every planned step is a gated flat
+// diagonal (both corner cells void). The mob must take the nav path
+// itself: every visited cell is a planned cell, deviation stays inside
+// the band, and it arrives — under the full farm tick (planGroup
+// first, so 1-wide lane membership engages on the lattice).
+for (const [gx, gz, label] of [[8, 8, "diag"], [8, 0, "zigzag"]]) {
+  resetWorld("over");
+  setDimension("over");
+  for (let x = 0; x <= 8; x++) for (let z = 0; z <= 8; z++) {
+    if (((x + z) % 2 + 2) % 2 === 0) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
+  }
+  const mob = makeMob(0.5, 2, 0.5, Math.atan2(gx - 0.5 + 0.5, gz - 0.5 + 0.5));
+  mob.rand = mulberry32(label === "diag" ? 71 : 72);
+  const plan = assignNav(mob, createTarget("block", { x: gx, y: 1, z: gz }), { capabilities: CAPS });
+  assert.ok(plan, `checker-${label}: a path exists`);
+  const plannedCells = new Set(plan.cells.map((c) => `${c.x},${c.z}`));
+  const visited = new Set();
+  let maxDev = 0, ticks = 0;
+  for (; ticks < 6000 && mob.nav; ticks++) {
+    mob._peerIdx = 0;
+    const grid = buildMobGrid([mob], 3);
+    planGroup([mob], DT, grid);
+    tickFarmMob(mob, DT, () => ({ x: gx + 0.5, z: gz + 0.5 }), mob.rand, [mob], grid);
+    // A cell counts as visited only when the centre is well inside it:
+    // at a lattice corner the centre passes within a stride of the
+    // corner point shared with the two void flank cells, and a
+    // boundary graze is not a path choice.
+    const fx = mob.pos.x - Math.floor(mob.pos.x), fz = mob.pos.z - Math.floor(mob.pos.z);
+    if (fx > 0.18 && fx < 0.82 && fz > 0.18 && fz < 0.82) {
+      visited.add(`${Math.floor(mob.pos.x)},${Math.floor(mob.pos.z)}`);
+    }
+    const d = pathDeviation(mob, plan);
+    if (d > maxDev) maxDev = d;
+  }
+  const arrived = Math.floor(mob.pos.x) === gx && Math.floor(mob.pos.z) === gz && Math.abs(mob.pos.y - 2) < 0.5;
+  assert.ok(arrived, `checker-${label}: arrives at the far corner (${mob.pos.x.toFixed(2)},${mob.pos.y.toFixed(2)},${mob.pos.z.toFixed(2)} after ${ticks} ticks)`);
+  const offPlan = [...visited].filter((k) => !plannedCells.has(k));
+  assert.deepEqual(offPlan, [], `checker-${label}: every visited cell is on the plan (off-plan: ${offPlan.join(" ") || "none"})`);
+  assert.ok(maxDev <= PATH_DEV, `checker-${label}: stays on the path (dev ${maxDev.toFixed(2)} > ${PATH_DEV})`);
+  assertClean(mob, `checker-${label}`);
+  console.log(`PASS checker-${label} fidelity (dev ${maxDev.toFixed(2)}, ${ticks} ticks)`);
+}
+
 console.log("nav-exec.test.mjs: ALL PASS");

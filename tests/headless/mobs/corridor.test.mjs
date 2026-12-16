@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import {
   normYaw, yawDiff, snapCardinal, oppositeYaw, dirVec,
-  rayDist, sideBranch, classifyExits, segmentTunneled, isTwoWideMouth, findEntries,
+  rayDist, sideBranch, classifyExits, segmentTunneled, laneTunneled, isTwoWideMouth, findEntries,
   ENTRY_R_1W, ENTRY_R_2W, ENTRY_P, MIN_FLANK,
   junctionOptions, pickExit, updateLane,
 } from "../../../src/mobs/corridor.js";
@@ -98,6 +98,31 @@ console.log("PASS no-pinball-2wide");
   assert.equal(segmentTunneled(0.5, 2.5, N, wide2Free), false);
 }
 console.log("PASS segmentTunneled");
+
+// --- segmentTunneled/laneTunneled diagonal: flanks are the 2x2 corners ---
+// A diagonal step's sides are its two corner cells, one per side: the
+// segment is tunneled iff neither corner stands free. (The cardinal
+// per-side pairs degenerate to the diagonal continuation cells, which
+// are flat on a checkerboard lattice — a false open side that dropped
+// every diagonal lane there.)
+{
+  const NE = Math.PI / 4, SE = 3 * Math.PI / 4;
+  // Checkerboard from (0,0) toward NE (1,1): corners (1,0),(0,1) void,
+  // continuation cells (-1,-1),(2,2) flat — still tunneled.
+  const voidCorners = (bx, bz) => ((bx + bz) % 2 + 2) % 2 === 0;
+  assert.equal(segmentTunneled(0.5, 0.5, NE, voidCorners), true);
+  assert.equal(segmentTunneled(0.5, 0.5, SE, voidCorners), true);
+  // Both events route diagonal axes through the corner rule (the cruise
+  // walled-laterals read is meaningless on a diagonal axis).
+  assert.equal(laneTunneled("cruise", NE, [], 0.5, 0.5, voidCorners), true);
+  assert.equal(laneTunneled("engage", NE, [], 0.5, 0.5, voidCorners), true);
+  // One corner free (cardinal way exists) or both free: not tunneled.
+  const oneFree = (bx, bz) => voidCorners(bx, bz) || (bx === 1 && bz === 0);
+  assert.equal(segmentTunneled(0.5, 0.5, NE, oneFree), false);
+  assert.equal(segmentTunneled(0.5, 0.5, NE, () => true), false);
+  assert.equal(laneTunneled("junction", NE, [], 0.5, 0.5, oneFree), false);
+}
+console.log("PASS segmentTunneled-diagonal");
 
 // --- isTwoWideMouth: exit row + 2 free rows ahead, 2+1 solid flanks ---
 // Example pattern, travel along N: exit row z=2 (pair x=0,1, west 2-run at

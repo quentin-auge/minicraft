@@ -1115,6 +1115,24 @@ export function diagonalSweepFree(mob, ax, az, levelA, bx, bz, levelB) {
   return true;
 }
 
+// The diagonal crossing law, one place: the body sweeps the shared corner
+// clear (above) AND the footprint finds support at the segment ends and
+// the corner point (the two diagonal quadrants carry it there —
+// any-column rule; a corner cell over void/drop contributes nothing).
+// Callers add their own datum-flat conditions (rail topology in
+// onewide.js, stance levels in moves.js); a float-driving body skips the
+// support samples (buoyancy is its support). segmentWalkable's seam
+// exemption is the t=0.5 sample of this same read at a single point.
+export function diagSweepSupportOk(mob, ax, az, level, bx, bz) {
+  if (!diagonalSweepFree(mob, ax, az, level, bx, bz, level)) return false;
+  if (mobFloatDrive(mob)) return true;
+  const dx = bx - ax, dz = bz - az;
+  for (const t of [0, 0.5, 1]) {
+    if (!hasSupport(ax + 0.5 + dx * t, level, az + 0.5 + dz * t, mob.hw)) return false;
+  }
+  return true;
+}
+
 // Whole-step water entry for a float-capable mover still on dry land: each
 // of the core and nose columns validates either dry (ground within drop,
 // headroom clear) or floating (surface at most a block above the feet and
@@ -1596,7 +1614,24 @@ export function segmentWalkable(mob, x0, z0, x1, z1, ground = false) {
     }
     if (aabbIntersectsSolid(x, prevY, z, mob.hw, mob.h)) return false;
     const g = groundBelow(x, prevY + 1, z);
-    if (g == null) return false;
+    if (g == null) {
+      // Seam corner sample: ONLY a sample landing (near-)exactly on the
+      // corner point of a gated diagonal seam — the sample floors into
+      // a lateral void corner cell there (for +x/−z headings) — passes,
+      // and only when the segment runs diagonal and BOTH diagonal
+      // quadrant cells stand at the datum (the footprint's support at
+      // the corner point, cf. diagSweepSupportOk's mid sample). Every
+      // other void sample refuses exactly as before.
+      const sdx = Math.sign(x - x0), sdz = Math.sign(z - z0);
+      const cxc = Math.round(x), czc = Math.round(z);
+      const onCorner = Math.abs(x - cxc) < 0.01 && Math.abs(z - czc) < 0.01;
+      const axq = sdx > 0 ? cxc - 1 : cxc, azq = sdz > 0 ? czc - 1 : czc;
+      const bxq = sdx > 0 ? cxc : cxc - 1, bzq = sdz > 0 ? czc : czc - 1;
+      if (prevWet || !sdx || !sdz || !onCorner
+        || groundBelow(axq + 0.5, prevG + 1, azq + 0.5) !== prevG
+        || groundBelow(bxq + 0.5, prevG + 1, bzq + 0.5) !== prevG) return false;
+      continue;
+    }
     if (prevWet) {
       // Water-to-dry exit: only a shore at most at the water surface level
       // is plannable; the executor performs the physical hop onto it.

@@ -54,6 +54,34 @@ export function dirVec(yaw) {
   return [0, -1];
 }
 
+// 8-wind headings: the cardinal axes plus the four diagonals (π/4 steps).
+// The 1-wide rail graph admits diagonal edges between corner-touching
+// cells (onewide.js diagEdgeOk), so a lane axis may be a diagonal wind;
+// every consumer that reads a lane axis must resolve it through stepVec,
+// never dirVec (which would snap the diagonal back to a cardinal).
+export const WINDS8 = [
+  0, Math.PI / 4, Math.PI / 2, (3 * Math.PI) / 4,
+  Math.PI, (-3 * Math.PI) / 4, -Math.PI / 2, -Math.PI / 4,
+];
+const WIND_STEPS = [
+  [0, 1], [1, 1], [1, 0], [1, -1], [0, -1], [-1, -1], [-1, 0], [-1, 1],
+];
+export function snapWind8(yaw) {
+  const k = Math.round(normYaw(yaw) / (Math.PI / 4));
+  return WINDS8[((k % 8) + 8) % 8];
+}
+// Exact integer step for any 8-wind yaw (never trig drift). Identical to
+// dirVec on the cardinals.
+export function stepVec(yaw) {
+  const k = Math.round(normYaw(yaw) / (Math.PI / 4));
+  return WIND_STEPS[((k % 8) + 8) % 8];
+}
+// Backward direction of an 8-wind heading (the way we came from). Identical
+// to oppositeYaw on the cardinals.
+export function oppositeWind(yaw) {
+  return normYaw(snapWind8(yaw) + Math.PI);
+}
+
 // Backward direction of a cardinal heading (the way we came from).
 export function oppositeYaw(yaw) {
   return normYaw(snapCardinal(yaw) + Math.PI);
@@ -80,12 +108,12 @@ export function classifyExits(px, pz, axis, pointFree, cellFree) {
   for (const dir of CARDINALS) {
     const [dx, dz] = dirVec(dir);
     if (pointFree(px + dx * PROBE_DIST, pz + dz * PROBE_DIST, dir)) {
-      if (yawDiff(dir, axis) < 1e-6 || yawDiff(dir, oppositeYaw(axis)) < 1e-6) {
+      if (yawDiff(dir, axis) < 1e-6 || yawDiff(dir, oppositeWind(axis)) < 1e-6) {
         opens.push(dir);
         continue;
       }
       const mx = Math.floor(px) + dx, mz = Math.floor(pz) + dz;
-      const [afx, afz] = dirVec(axis);
+      const [afx, afz] = stepVec(axis);
       const near = cellFree(mx, mz);
       const far = near && cellFree(mx + dx, mz + dz);
       const cont = near && cellFree(mx + afx, mz + afz) && cellFree(mx - afx, mz - afz);
@@ -382,8 +410,17 @@ export function findEntries(px, pz, cellFree, cellSolid, opts = {}) {
 // Solid and drop walls read alike through the injected cellFree.
 // Pure and headless-tested.
 export function segmentTunneled(px, pz, exitAxis, cellFree) {
-  const [fx, fz] = dirVec(exitAxis);
+  const [fx, fz] = stepVec(exitAxis);
   const cx = Math.floor(px), cz = Math.floor(pz);
+  if (fx && fz) {
+    // Diagonal segment: its flanks are the two corner cells of the 2x2
+    // (the cardinal formula's per-side cell pairs degenerate to the
+    // diagonal continuation cells, which are flat on a checkerboard
+    // lattice and read as a false open side). Each side's flank is its
+    // single corner cell: the segment is tunneled iff neither corner
+    // stands free — the same "no fully open side" law, one cell deep.
+    return !cellFree(cx + fx, cz) && !cellFree(cx, cz + fz);
+  }
   const nx = cx + fx, nz = cz + fz;
   for (const s of [1, -1]) {
     if (cellFree(cx + fz * s, cz - fx * s) && cellFree(nx + fz * s, nz - fx * s)) return false;
@@ -395,6 +432,10 @@ export function segmentTunneled(px, pz, exitAxis, cellFree) {
 // flanks walled here (block or drop, virtual wall included); junction and
 // lock-turn exits hold the first step's segment tunneled instead.
 export function laneTunneled(event, axis, walled, px, pz, cellFree) {
+  // A diagonal axis has no cardinal laterals to hold: its flanks are the
+  // two corner cells of the diagonal segment, for every event.
+  const [fx, fz] = stepVec(axis);
+  if (fx && fz) return segmentTunneled(px, pz, axis, cellFree);
   if (event === "junction" || event === "lock-turn") {
     return segmentTunneled(px, pz, axis, cellFree);
   }
@@ -566,7 +607,7 @@ export function pickByDirection(options, dir) {
   if (!dir) return null;
   let best = null, bd = 0.25;
   for (const o of options) {
-    const [dx, dz] = dirVec(o);
+    const [dx, dz] = stepVec(o);
     const d = dx * dir.x + dz * dir.z;
     if (d > bd) { bd = d; best = o; }
   }
@@ -602,7 +643,7 @@ export function updateLane(lane, cx, cz, yaw, opens, walled = [], rand = Math.ra
       if (!walledDir(latA) || !walledDir(latB)) return { lane: null, event: null };
       const entry = opens.length === 2
         ? (opens[0] === axis ? opens[1] : opens[0])
-        : oppositeYaw(axis);
+        : oppositeWind(axis);
       return { lane: { axis, entry, lockX: -1, lockZ: -1 }, event: "engage" };
     }
     return { lane: null, event: null };
@@ -624,7 +665,7 @@ export function updateLane(lane, cx, cz, yaw, opens, walled = [], rand = Math.ra
     // only true junctions randomize. The lock (same-cell re-pick guard) is
     // kept as-is; only the entry is refreshed.
     return {
-      lane: { axis: lane.axis, entry: oppositeYaw(lane.axis), lockX: lane.lockX, lockZ: lane.lockZ },
+      lane: { axis: lane.axis, entry: oppositeWind(lane.axis), lockX: lane.lockX, lockZ: lane.lockZ },
       event: "cruise",
     };
   }
@@ -633,5 +674,5 @@ export function updateLane(lane, cx, cz, yaw, opens, walled = [], rand = Math.ra
   // planned direction (navigation) wins over the draw when it points at
   // an open exit.
   const exit = pickByDirection(options, preferred) ?? pickExit(options, rand);
-  return { lane: { axis: exit, entry: oppositeYaw(exit), lockX: cx, lockZ: cz }, event: "junction" };
+  return { lane: { axis: exit, entry: oppositeWind(exit), lockX: cx, lockZ: cz }, event: "junction" };
 }

@@ -15,7 +15,7 @@ import { getBlock } from "../core/store.js";
 import { isLiquid } from "../core/blocks.js";
 import {
   groundBelow, centerHeadroom, aabbIntersectsSolid, supportCellAt,
-  liquidSurface, diagonalSweepFree,
+  liquidSurface, diagonalSweepFree, diagSweepSupportOk,
 } from "./step.js";
 import {
   liquidLandingBelow, liquidRideLevelFor, liquidSurfaceTopAt,
@@ -175,13 +175,18 @@ export function stanceEdge(ctx, from, x, z) {
 // (diagonalSweepFree), never through a pinch between diagonal blocks;
 // wet or level-changing wet diagonals keep the existence rule (both
 // orthogonal edges must exist — the float drive grazes banks by contact
-// slide, so a wet corner never needs the sweep).
+// slide, so a wet corner never needs the sweep). One exception: a flat
+// dry diagonal whose BOTH corners fail the datum stance is a SEAM edge
+// (two surfaces touching at the corner point — onewide.js seamAt): the
+// orthogonal stances need not exist at all, the sweep alone gates it,
+// exactly the passage the seam lane executes.
 export function neighborEdges(ctx, node) {
   const out = [];
   for (const [dx, dz] of DIRS8) {
     const to = stanceEdge(ctx, node, node.x + dx, node.z + dz);
     if (!to) continue;
     let stair = null;
+    let seam = false;
     if (dx && dz) {
       const dryPair = !node.wet && !to.wet;
       // Dry level-changing diagonals: the ground walk reads the step
@@ -194,19 +199,32 @@ export function neighborEdges(ctx, node) {
         if (!stair) continue;
       } else {
         const ox = stanceEdge(ctx, node, node.x + dx, node.z);
-        if (!ox) continue;
         const oz = stanceEdge(ctx, node, node.x, node.z + dz);
-        if (!oz) continue;
-        if (dryPair && to.y === node.y
-          && !(ox.y === node.y && oz.y === node.y && !ox.wet && !oz.wet)
-          && !diagonalSweepFree(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz, to.y)) {
-          continue;
+        // Seam edge: dry, flat, and BOTH corner cells fail the datum
+        // stance (missing, or a dry stance off the datum — a wet corner
+        // keeps the existence rule below). The sweep is the only gate,
+        // mirroring onewide.js seamAt / diagFreeAt.
+        const cornerOffDatum = (c) => !c || (!c.wet && c.y !== node.y);
+        seam = dryPair && to.y === node.y
+          && cornerOffDatum(ox) && cornerOffDatum(oz)
+          && diagSweepSupportOk(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz);
+        if (!seam) {
+          if (!ox || !oz) continue;
+          if (dryPair && to.y === node.y
+            && !(ox.y === node.y && oz.y === node.y && !ox.wet && !oz.wet)
+            && !diagonalSweepFree(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz, to.y)) {
+            continue;
+          }
         }
       }
     }
     out.push({
       x: node.x + dx, y: to.y, z: node.z + dz, wet: to.wet, surface: to.surface,
       ...(to.lidded === true ? { lidded: true } : {}),
+      // Seam stamp (internal, like lidded): the planner's tie-break
+      // discounts seam edges an epsilon so an equal-cost seam route
+      // beats the drop-and-climb route the lane executor cannot run.
+      ...(seam ? { seam: true } : {}),
       kind: to.kind,
       cost: dx && dz ? Math.SQRT2 + (stair ? STAIR_DETOUR_COST : 0) : 1,
     });

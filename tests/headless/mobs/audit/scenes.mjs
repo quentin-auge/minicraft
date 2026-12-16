@@ -476,6 +476,64 @@ export const SCENES = [
     },
   },
   {
+    name: "onewide-diag",
+    note: "diagonal 1-wide strip of corner-touching blocks over lower ground: 2 pacers face to face plus a crowd of 4",
+    build(seed) {
+      fresh();
+      fill(-10, 0, -10, 38, 0, 26, STONE); // outer ground tops y=1 (under both strips)
+      const cells = Array.from({ length: 14 }, (_, i) => [i, i]);
+      for (const [x, z] of cells) fill(x, 1, z, x, 1, z, STONE); // strip tops y=2
+      const a = makeFarmMob("pig", 0.5, 2, 0.5, Math.PI / 4, seed * 10 + 1); a.target = null; a.wanderT = NO_EXPIRY;
+      const b = makeFarmMob("cow", 13.5, 2, 13.5, -3 * Math.PI / 4, seed * 10 + 2); b.target = null; b.wanderT = NO_EXPIRY;
+      const mobs = [a, b];
+      // second strip for the crowd, offset east (placeOnShape adds the offset)
+      for (const [x, z] of cells) fill(x + 20, 1, z, x + 20, 1, z, STONE);
+      placeOnShape(cells, 20, 0, 4, seed + 5, mobs);
+      for (const m of mobs.slice(2)) { m.pos.y = 2; m.target = null; m.wanderT = NO_EXPIRY; }
+      return { mobs };
+    },
+  },
+  {
+    name: "onewide-checker",
+    note: "checkerboard of flat cells over void (degree-4 diagonal lattice): a pacer pair plus a crowd of 4 walking corner to corner",
+    build(seed) {
+      fresh();
+      for (let x = -7; x <= 7; x++) for (let z = -7; z <= 7; z++) {
+        if (((x + z) % 2 + 2) % 2 === 0) fill(x, 0, z, x, 1, z, STONE); // flat tops y=2, void between
+      }
+      const spots = [[-5.5, -5.5, Math.PI / 4], [5.5, 5.5, -3 * Math.PI / 4], [-4.5, 3.5, -Math.PI / 4], [3.5, -4.5, 3 * Math.PI / 4], [-0.5, -0.5, Math.PI / 4], [0.5, 0.5, -3 * Math.PI / 4]];
+      const mobs = spots.map(([x, z, yaw], i) => {
+        const m = makeFarmMob(i % 2 ? "cow" : "pig", x, 2, z, yaw, seed * 100 + i);
+        m.target = null; m.wanderT = NO_EXPIRY;
+        return m;
+      });
+      return { mobs };
+    },
+  },
+  {
+    name: "onewide-seam",
+    note: "two 2x2 platforms touching at one corner point over the void: a shuttle pair crossing the seam plus two platform wanderers",
+    build(seed) {
+      fresh();
+      fill(0, 0, 0, 1, 1, 1, STONE); // platform A tops y=2
+      fill(2, 0, 2, 3, 1, 3, STONE); // platform B tops y=2, touches A at corner (2,2)
+      const mk = (kind, x, z, yaw, s) => {
+        const m = makeFarmMob(kind, x, 2, z, yaw, s);
+        m.target = null; m.wanderT = NO_EXPIRY;
+        return m;
+      };
+      const pair = [mk("pig", 0.5, 0.5, Math.PI / 4, seed * 10 + 1), mk("cow", 3.5, 3.5, -3 * Math.PI / 4, seed * 10 + 2)];
+      const extra = [mk("pig", 1.5, 0.5, Math.PI / 2, seed * 10 + 3), mk("cow", 2.5, 3.5, -Math.PI / 2, seed * 10 + 4)];
+      const goals = pair.map((m, i) => i % 2 ? { x: 0.5, y: 2, z: 0.5 } : { x: 3.5, y: 2, z: 3.5 });
+      const sh = shuttle(pair, goals, (g) => g.x < 2 ? { x: 3.5, y: 2, z: 3.5 } : { x: 0.5, y: 2, z: 0.5 });
+      const mobs = [...pair, ...extra];
+      const bt = sh.beforeTick.bind(sh);
+      sh.beforeTick = (i, audit) => { bt(i, audit); };
+      sh.mobs = mobs;
+      return sh;
+    },
+  },
+  {
     name: "column-pillar",
     note: "same column, no lid, pillar top level with the water (a perch)",
     build: liddedColumn({ pillar: [2, 0] }),

@@ -21,7 +21,9 @@ import { resetWorld, setDimension, setBlock, getBlock } from "../../../src/core/
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
 import { neighborEdges, DIRS8 } from "../../../src/mobs/moves.js";
-import { makeStepOk, shoreExitTarget, groundBelow, NO_EXPIRY } from "../../../src/mobs/step.js";
+import { makeStepOk, shoreExitTarget, groundBelow, NO_EXPIRY, diagSweepSupportOk } from "../../../src/mobs/step.js";
+import { planGroup } from "../../../src/mobs/forecast.js";
+import { buildMobGrid } from "../../../src/mobs/grid.js";
 import { liquidEntryProbe } from "../../../src/mobs/liquidcolumn.js";
 import { scanStepAll, stairDiagonal } from "../../../src/mobs/stairs.js";
 import { planPath, assignNav } from "../../../src/mobs/nav.js";
@@ -146,10 +148,16 @@ function freeAccepts(from, tx, tz) {
       if (swept(makeStepOk(fresh(liquid), true, floating, noseAlong, yaw, null, 0, soft))) return true;
     }
   }
-  // 2. The step commit's corner rule (dry diagonal stairs).
+  // 2. The step commit's corner rule (dry diagonal stairs) and the
+  // seam/rail lane primitive (dry diagonal over void/drop corners):
+  // the executor's lane crosses on swept poses that never need the
+  // exact corner-point sample the centre-to-centre sweep above floors
+  // into the lateral corner cell — the shared crossing law is the
+  // acceptance here, exactly as the lane gates it.
   if (dx && dz) {
     const lvl = from.wet ? Math.round(from.surface) - 1 : Math.round(from.y);
     if (stairDiagonal(fresh(false), from.x, from.z, dx, dz, lvl)) return true;
+    if (!from.wet && diagSweepSupportOk(fresh(false), from.x, from.z, lvl, tx, tz)) return true;
   }
   // 3. The liquid-column entry probe (dry facing tall water / wet commit).
   {
@@ -230,24 +238,51 @@ function pinCommit(mob, heading, target) {
   mob.roam = { mode: "commit", heading, target, tgt: target, t: 0, span: 99, runT: 0 };
 }
 
-function driveFree(mob, goalStance, maxTicks) {
+// farmTick scenes drive through the full farm tick (planGroup first,
+// as farmTick runs it): their free primitives include 1-wide/seam lane
+// membership, which only prepareOnewide there can engage — a bare
+// tickFarmMob commit stalls at the seam corner point axis-separated.
+// Legacy scenes keep the bare drive (their primitives need no forecast).
+function driveFree(mob, goalStance, maxTicks, farmTick = false) {
   const heading = Math.atan2((goalStance.x + 0.5) - mob.pos.x, (goalStance.z + 0.5) - mob.pos.z);
   pinCommit(mob, heading, { x: goalStance.x + 0.5, z: goalStance.z + 0.5 });
   for (let t = 0; t < maxTicks; t++) {
-    tickFarmMob(mob, DT, (m) => m.target, mob.rand);
+    if (farmTick) {
+      mob._peerIdx = 0;
+      const grid = buildMobGrid([mob], 3);
+      planGroup([mob], DT, grid);
+      tickFarmMob(mob, DT, (m) => m.target, mob.rand, [mob], grid);
+    } else {
+      tickFarmMob(mob, DT, (m) => m.target, mob.rand);
+    }
     if (Math.floor(mob.pos.x) === goalStance.x && Math.floor(mob.pos.z) === goalStance.z
       && Math.abs(mob.pos.y - goalStance.y) < 0.6) return true;
   }
   return false;
 }
 
-function driveNav(mob, target, maxTicks) {
+function driveNav(mob, target, maxTicks, farmTick = false, goalStance = null) {
   const plan = assignNav(mob, target, { capabilities: CAPS });
   if (!plan) return false;
-  for (let t = 0; t < maxTicks && mob.nav; t++) {
-    tickFarmMob(mob, DT, (m, r) => strideTarget(m, null, r) ?? m.target, mob.rand);
+  // Arrival is judged on the goal stance itself, never on `!mob.nav`:
+  // a nav that gives up (shadow lost, press clock) also clears mob.nav,
+  // and counting that as success masked the checkerboard zigzag
+  // divergence (plan existed, executor shuttled the wrong diagonal
+  // until the nav was lost). Legitimate arrivals clear nav AT the goal.
+  const arrived = () => goalStance
+    && Math.floor(mob.pos.x) === goalStance.x && Math.floor(mob.pos.z) === goalStance.z
+    && Math.abs(mob.pos.y - goalStance.y) < 0.6;
+  for (let t = 0; t < maxTicks && !arrived(); t++) {
+    if (farmTick) {
+      mob._peerIdx = 0;
+      const grid = buildMobGrid([mob], 3);
+      planGroup([mob], DT, grid);
+      tickFarmMob(mob, DT, (m, r) => strideTarget(m, null, r) ?? m.target, mob.rand, [mob], grid);
+    } else {
+      tickFarmMob(mob, DT, (m, r) => strideTarget(m, null, r) ?? m.target, mob.rand);
+    }
   }
-  return !mob.nav;
+  return !!arrived();
 }
 
 // Each scene: build(), start pose, target block, tier-0 goal stance.
@@ -303,6 +338,37 @@ const scenes = [
     start: [2.5, 3, 3.5], block: { x: 10, y: 1, z: 3 }, goal: { x: 10, y: 2, z: 3 }, reachable: true,
   },
   {
+    // Diagonal strip over void: every step is a gated seam/rail diagonal
+    // (corners void) — planner and executor must both walk it.
+    name: "diag-strip-void", farmTick: true,
+    build() {
+      for (let i = 0; i <= 7; i++) { setBlock(i, 0, i, STONE); setBlock(i, 1, i, STONE); }
+    },
+    start: [0.5, 2, 0.5], block: { x: 7, y: 1, z: 7 }, goal: { x: 7, y: 2, z: 7 }, reachable: true,
+  },
+  {
+    // Checkerboard zigzag: the route turns at every interior cell
+    // (NE, SE, NE, SE…) — diagonal steps in the MIDDLE of a route, not
+    // only at its ends, must execute exactly as planned.
+    name: "checker-zigzag", farmTick: true,
+    build() {
+      for (let x = 0; x <= 8; x++) for (let z = 0; z <= 8; z++) {
+        if (((x + z) % 2 + 2) % 2 === 0) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
+      }
+    },
+    start: [0.5, 2, 0.5], block: { x: 8, y: 1, z: 0 }, goal: { x: 8, y: 2, z: 0 }, reachable: true,
+  },
+  {
+    // Seam SE: two 2x2 platforms touching at one corner point, the
+    // crossing step runs (+1,-1) — the exact-corner-sample direction.
+    name: "seam-se", farmTick: true,
+    build() {
+      for (let x = 0; x <= 1; x++) for (let z = 2; z <= 3; z++) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
+      for (let x = 2; x <= 3; x++) for (let z = 0; z <= 1; z++) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
+    },
+    start: [0.5, 2, 2.5], block: { x: 3, y: 1, z: 0 }, goal: { x: 3, y: 2, z: 0 }, reachable: true,
+  },
+  {
     name: "tall-column",
     build() {
       for (let x = 0; x <= 12; x++) for (let z = 0; z <= 6; z++) {
@@ -328,13 +394,13 @@ for (const sc of scenes) {
   assert.equal(planned, sc.reachable, `${sc.name}: planner verdict`);
   // Free verdict: a pinned roam commit (no nav) to the goal stance.
   const freeMob = makeMob(...sc.start, Math.PI / 2, rng(43));
-  const freeReached = driveFree(freeMob, sc.goal, sc.name === "tall-column" ? 6000 : 3000);
+  const freeReached = driveFree(freeMob, sc.goal, sc.name === "tall-column" ? 6000 : 3000, sc.farmTick === true);
   assert.equal(freeReached, sc.reachable,
     `${sc.name}: free drive ${sc.reachable ? "reaches" : "cannot reach"} the goal stance (end ${freeMob.pos.x.toFixed(1)},${freeMob.pos.y.toFixed(1)},${freeMob.pos.z.toFixed(1)})`);
   // Nav verdict: the latched plan drives there (or refuses, like free).
   if (sc.reachable) {
     const navMob = makeMob(...sc.start, Math.PI / 2, rng(47));
-    assert.ok(driveNav(navMob, target, 6000), `${sc.name}: nav drive arrives`);
+    assert.ok(driveNav(navMob, target, 6000, sc.farmTick === true, sc.goal), `${sc.name}: nav drive arrives`);
   }
   console.log(`PASS path ${sc.name} (nav == free == ${sc.reachable})`);
 }

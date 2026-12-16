@@ -14,7 +14,7 @@
 // Progress is one watchdog (R6, in the mover): no per-mode counters here.
 // Three-free: physics come from step.js, the gap scan from corridor.js.
 import {
-  dirVec, snapCardinal, normYaw, yawDiff, rayDist, PROBE_DIST, ENTRY_STALL_T,
+  dirVec, stepVec, snapCardinal, snapWind8, normYaw, yawDiff, rayDist, PROBE_DIST, ENTRY_STALL_T,
   oppositeYaw, isTwoWideMouth, ENTRY_COOL_T, mobHeadsToCooledMouth, insideCooledMouth,
 } from "./corridor.js";
 import {
@@ -337,12 +337,21 @@ export const EXIT_WALL_MARGIN = 0.25;
 // converts it. Rides erecting on contact are unaffected.
 export const EXIT_ROAM_GRACE = 0.5;
 export function exitMouth(mob, exitAxis, dt, supported, floating, rand = Math.random, pickTarget, sense = null, opts = {}) {
-  exitAxis = snapCardinal(exitAxis);
+  // A diagonal release heading (a seam lane leaving its corner cell)
+  // keeps its 8-wind axis: snapping it cardinal would throw the exit
+  // arms 45° off the travel and stall the body on the seam cell edge.
+  // Diagonal exits take roam arms only (straight = the diagonal itself,
+  // D± = the two cardinals) — never an erected ride, whose follow line
+  // is cardinal by construction (virtualWall reads one lateral axis).
+  const snapped = snapWind8(exitAxis);
+  const [eax, eaz] = stepVec(snapped);
+  const diagExit = eax !== 0 && eaz !== 0;
+  exitAxis = diagExit ? snapped : snapCardinal(snapped);
   // Liquid-blind reads so flooded 1-wide/2-wide mouths exit like dry ones;
   // wall sensing keeps the live drive.
   const cellFree = sense?.cellFree ?? makeCellFree(mob, true);
-  const kind = opts.kind ?? (isTwoWideMouth(
-    Math.floor(mob.pos.x), Math.floor(mob.pos.z), exitAxis, cellFree, makeCellSolid(mob)) ? 2 : 1);
+  const kind = diagExit ? 1 : (opts.kind ?? (isTwoWideMouth(
+    Math.floor(mob.pos.x), Math.floor(mob.pos.z), exitAxis, cellFree, makeCellSolid(mob)) ? 2 : 1));
   // Every exit arms the entry-cooldown timer. The key travels with it when
   // the caller keys the mouth just left (opts.key, exact cell key from the
   // thread close or the rail-release probe): timer+key together gate the
@@ -353,34 +362,39 @@ export function exitMouth(mob, exitAxis, dt, supported, floating, rand = Math.ra
     if (opts.key != null) mob.entryCoolKey = opts.key;
     return v;
   };
-  // Kind 2 exits go through the two-stage rule below (never angles); 1-wide
-  // is always wall-close by construction and keeps the five-arm table.
+  // One arm draw behind every exit: kind 2 goes through the two-stage rule
+  // below (never angles, cardinal axes only — diagonal exits are kind 1);
+  // kind 1 draws the five-arm table, where a diagonal axis simply has no
+  // wall arms to erect (its L/R draws fall through to the straight roam
+  // arm): straight is the diagonal itself, D± the two cardinals.
+  // 1-wide is always wall-close by construction and keeps the table.
   if (kind === 2) {
     return twoStageExit(mob, exitAxis, dt, supported, floating, rand, pickTarget, sense, cellFree, opts, done);
   }
-  {
+  const r = rand();
+  const arm = diagExit
+    ? (r < 0.5 ? "S" : r < 0.75 ? "D+" : "D-")
+    : (r < 0.25 ? "L" : r < 0.5 ? "R" : r < 0.75 ? "S" : r < 0.875 ? "D+" : "D-");
+  if (arm === "L" || arm === "R") {
+    // Wall arms (cardinal axes only): no wall on the drawn side falls
+    // back to the other side when it has one, else free roam (a lone
+    // stub never earns a ride).
     const latL = normYaw(exitAxis - Math.PI / 2), latR = normYaw(exitAxis + Math.PI / 2);
     const leftTake = exitArmTake(mob, exitAxis, latL, supported, floating, sense, cellFree);
     const rightTake = exitArmTake(mob, exitAxis, latR, supported, floating, sense, cellFree);
-    const r = rand();
-    const arm = r < 0.25 ? "L" : r < 0.5 ? "R" : r < 0.75 ? "S" : r < 0.875 ? "D+" : "D-";
-    if (arm === "L" || arm === "R") {
-      // No wall on the drawn side: the other side when it has one, else
-      // free roam (a lone stub never earns a ride).
-      let side = arm === "L" ? latL : latR;
-      let take = arm === "L" ? leftTake : rightTake;
-      if (take == null) {
-        side = arm === "L" ? latR : latL;
-        take = arm === "L" ? rightTake : leftTake;
-      }
-      if (take != null) {
-        if (erectExitRide(mob, exitAxis, side, take, dt, kind, cellFree, supported, floating, rand, opts)) return done(true);
-      }
-      return done(freeRoamExit(mob, exitAxis, supported, floating, rand, pickTarget));
+    let side = arm === "L" ? latL : latR;
+    let take = arm === "L" ? leftTake : rightTake;
+    if (take == null) {
+      side = arm === "L" ? latR : latL;
+      take = arm === "L" ? rightTake : leftTake;
     }
-    // Roam arms (shared table, see roamTable below).
-    return roamTable(mob, exitAxis, arm, supported, floating, rand, pickTarget, done);
+    if (take != null) {
+      if (erectExitRide(mob, exitAxis, side, take, dt, kind, cellFree, supported, floating, rand, opts)) return done(true);
+    }
+    return done(freeRoamExit(mob, exitAxis, supported, floating, rand, pickTarget));
   }
+  // Roam arms (shared table, see roamTable below).
+  return roamTable(mob, exitAxis, arm, supported, floating, rand, pickTarget, done);
 }
 
 // Strictly-close flank gap behind the kind-2 wall intent: face distance
@@ -837,7 +851,7 @@ export function upkeepFollowLine(mob, dt) {
   // wall-follower passing through a pen hole runs red, never blue.
   if ((vw.fresh ?? 0) > 0) vw.fresh--;
   if (vw.touch === true) vw.t = (vw.t ?? 0) + dt;
-  const [bax, baz] = dirVec(mob.lane.axis); const cellFree = makeCellFree(mob, mobFloatDrive(mob));
+  const [bax, baz] = stepVec(mob.lane.axis); const cellFree = makeCellFree(mob, mobFloatDrive(mob));
   const bcx = Math.floor(mob.pos.x), bcz = Math.floor(mob.pos.z);
   if (!cellFree(bcx - baz, bcz + bax) && !cellFree(bcx + baz, bcz - bax)) {
     mob.followLine = null;
@@ -1402,11 +1416,31 @@ function shortStride(mob, supported, floating, first, blocked = null) {
   let best = null, bestD = SHORT_MIN;
   for (const h of [first, mob.yaw, ...WINDS8]) {
     if (h == null) continue;
-    // Ground-validated run: the base step gate plus datum-flat footprint
-    // (the same rule the commit drive enforces), so a short stride never
-    // aims across a lip the drive would refuse at the edge.
+    // Ground-validated run: the base step gate plus the datum-flat
+    // footprint (the same rule the commit drive enforces), so a short
+    // stride never aims across a lip the drive would refuse at the
+    // edge. One scoped exception: a NON-RAIL pose already off-datum
+    // (footprint straddling a rim — void or lower tread past the edge,
+    // the usual pose at a micro-platform rim) walks out on the base
+    // gate alone until the first datum-flat sample, then the datum
+    // clause re-engages — with the clause applied literally every run
+    // measures zero from such a pose and the mob freezes at the edge
+    // with no commit ever installed. Rail members (a live trench
+    // cell, closed or open) keep the strict clause from the first
+    // sample: their runs never cross a lip (terrace stress).
     const base = makeStepOk(mob, supported, floating, mob.nose.along, h);
-    const ok = floating ? base : (x, z) => base(x, z) && datumFlatAt(mob, x, z);
+    const walkOut = !floating && (!mob._onewide || mob._onewide.seamOnly);
+    let flatSeen = datumFlatAt(mob, mob.pos.x, mob.pos.z);
+    const ok = (x, z) => {
+      if (!base(x, z)) return false;
+      if (floating) return true;
+      if (!walkOut) return datumFlatAt(mob, x, z);
+      if (!flatSeen) {
+        if (datumFlatAt(mob, x, z)) flatSeen = true;
+        return true;
+      }
+      return datumFlatAt(mob, x, z);
+    };
     const sx = Math.sin(h), sz = Math.cos(h);
     let d = rayDist(mob.pos.x, mob.pos.z, sx, sz, (x, z) => !ok(x, z), SHORT_MAX + 0.1, 0.1) - 0.1;
     if (blocked && d > 0) {

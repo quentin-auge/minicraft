@@ -4,7 +4,15 @@
 // each meeting allows. It never writes a position.
 //
 //   R1 rail      a 1-wide cell is a free cell no free 2x2 block contains;
-//                a rail is closed when its census finds two dead ends.
+//                the rail graph also carries gated diagonal edges between
+//                corner-touching cells (diagAt: both lateral cells
+//                non-flat at the datum and the body sweep clear — two
+//                solid corners are a pinch no edge crosses); a rail is
+//                closed when its census finds two dead ends. A SEAM edge
+//                is the same gated crossing between flat cells of any
+//                width (seamAt): the corner cells where two surfaces
+//                touch at a point are membership cells, the crossing
+//                itself is 1-wide, the surfaces either side stay open.
 //   R2 members   every eligible mob standing on a 1-wide cell, any count.
 //   R3 pair path the polyline a meeting is measured on (the closed rail, or
 //                the shortest 1-wide path between the two cells, extended).
@@ -25,15 +33,16 @@
 //                through each other instead of staying blocked.
 //   R10 rail     a member never leaves its rail while stuck: stall releases
 //                and unstick escapes flip or re-erect the lane instead.
-import { makeCellFree, hasSupport, mobFloatDrive, SERVO_STEP } from "./step.js";
+import { makeCellFree, hasSupport, mobFloatDrive, SERVO_STEP, diagSweepSupportOk, commitStanceCellY } from "./step.js";
 import { worldRevision } from "../core/store.js";
-import { normYaw, CARDINALS, dirVec } from "./corridor.js";
+import { normYaw, WINDS8, stepVec } from "./corridor.js";
 import {
   worstPairPenAt, noseReach, SEP_GAP, CROSS_BUDGET, PASS_OFF, PASS_BUDGET, WALL_ALLOW,
   PART_CORE, partRadius,
 } from "./collide.js";
 
 const NEIGHBOURS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+const DIAG_NEIGHBOURS = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
 const _parts = new Array(9).fill(0);
 const _curParts = new Array(9).fill(0);
 const CONTACT_PEN = 0.03;
@@ -116,29 +125,106 @@ function makeOnewideCell(mob) {
     cellCache.set(k, v);
     return v;
   };
-  return { freeAt, flatAt, oneAt };
+  // Diagonal edge A -> A+(dx,dz): the two cells touch only at the shared
+  // corner point, so the edge exists only when no cardinal way exists at
+  // the datum (BOTH lateral cells of the 2x2 read non-flat — a wall, a
+  // step, or a drop of any depth), the destination stands flat, and the
+  // shared diagonal law passes (diagSweepSupportOk: the body sweeps the
+  // corner clear — a solid corner cell inside the swept band refuses,
+  // two solid corners are a zero-width pinch no body passes — and the
+  // footprint finds support at the segment ends and the corner point,
+  // the two diagonal quadrants carrying it there; drop corners carry
+  // nothing).
+  const diagFreeAt = (x, z, dx, dz) => {
+    const k = prefix + "d" + x + "," + z + "," + dx + "," + dz;
+    let v = cellCache.get(k);
+    if (v !== undefined) return v;
+    v = flatAt(x + dx, z + dz)
+      && !flatAt(x + dx, z) && !flatAt(x, z + dz);
+    if (v) {
+      const datum = commitStanceCellY(mob);
+      v = diagSweepSupportOk(mob, x, z, datum, x + dx, z + dz);
+    }
+    cellCache.set(k, v);
+    return v;
+  };
+  // One classification for every gated diagonal crossing (diagFreeAt
+  // above: flat target, both laterals non-flat, sweep+support clear):
+  // "rail" when both ends are 1-wide cells, "seam" when both ends are
+  // merely flat (surfaces of any width touching at the corner point —
+  // the passage over the point is 1-wide even though neither end reads
+  // 1-wide; membership and the lane engage only on the seam cells at
+  // the corner, never across the surfaces), null otherwise.
+  const diagClass = (x, z, dx, dz) => {
+    if (!diagFreeAt(x, z, dx, dz)) return null;
+    if (oneAt(x, z) && oneAt(x + dx, z + dz)) return "rail";
+    return flatAt(x, z) ? "seam" : null;
+  };
+  const diagAt = (x, z, dx, dz) => diagClass(x, z, dx, dz) === "rail";
+  const seamAt = (x, z, dx, dz) => diagClass(x, z, dx, dz) !== null;
+  const seamIncident = (x, z) => flatAt(x, z)
+    && DIAG_NEIGHBOURS.some(([dx, dz]) => seamAt(x, z, dx, dz));
+  return { freeAt, flatAt, oneAt, diagFreeAt, diagAt, seamAt, seamIncident };
+}
+
+// The one neighbour enumeration behind the census, the pair-path BFS
+// and its extension, so every read of the rail topology agrees on which
+// diagonal edges exist: cardinal 1-wide neighbours plus every gated
+// diagonal crossing (rail edges and seam edges into wide flat cells —
+// diagFreeAt already requires a flat target). Consumers restrict by
+// cell class: the census floods only 1-wide targets (filter oneAt —
+// equivalent to the old rail-only enumeration since census cells are
+// 1-wide by induction from the guarded start), and wide cells are
+// terminal in the BFS (midPath expands past one only to the target
+// cell), so a pair path never shortcuts through open ground.
+function graphNeighbours(cells, x, z) {
+  const out = [];
+  for (const [dx, dz] of NEIGHBOURS) {
+    if (cells.oneAt(x + dx, z + dz)) out.push([x + dx, z + dz]);
+  }
+  for (const [dx, dz] of DIAG_NEIGHBOURS) {
+    if (cells.diagFreeAt(x, z, dx, dz)) out.push([x + dx, z + dz]);
+  }
+  return out;
 }
 
 export function isOnewideCell(mob, x, z) {
   return makeOnewideCell(mob).oneAt(x, z);
 }
 
+// Is the diagonal step (ax,az) -> (ax+dx,az+dz) a gated 1-wide rail edge
+// (both ends 1-wide, both lateral cells non-flat at the datum, body sweep
+// and support clear)? The predicate behind every diagonal rail edge.
+export function isOnewideDiagEdge(mob, ax, az, dx, dz) {
+  return makeOnewideCell(mob).diagAt(ax, az, dx, dz);
+}
+
+// Is the diagonal step (ax,az) -> (ax+dx,az+dz) a gated seam edge
+// between two flat cells of any width (both lateral cells non-flat at
+// the datum, body sweep and support clear)? The predicate behind every
+// seam crossing (rail membership, pair paths, planner parity).
+export function isOnewideSeamEdge(mob, ax, az, dx, dz) {
+  return makeOnewideCell(mob).seamAt(ax, az, dx, dz);
+}
+
 const censusCache = new Map();
 
 // Closed rail census: the connected 1-wide cells around the mob form an
 // unbranched chain with two dead ends and no exit (bounded at 128 cells).
-export function closedRail(mob) {
+export function closedRail(mob, seedCell = null) {
   freshCaches();
   const prefix = bodyPrefix(mob);
-  const key = prefix + `${Math.floor(mob.pos.x)},${Math.floor(mob.pos.z)}`;
+  const sx = seedCell ? seedCell[0] : Math.floor(mob.pos.x);
+  const sz = seedCell ? seedCell[1] : Math.floor(mob.pos.z);
+  const key = prefix + `${sx},${sz}`;
   if (censusCache.has(key)) return censusCache.get(key);
-  const rail = discoverRail(mob);
+  const rail = discoverRail(mob, seedCell);
   censusCache.set(key, rail);
   if (rail) for (const p of rail.path) censusCache.set(prefix + `${Math.floor(p.x)},${Math.floor(p.z)}`, rail);
   return rail;
 }
 
-function discoverRail(mob) {
+function discoverRail(mob, seedCell = null) {
   // Census over FLAT 1-wide cells (the R1 predicate at the mob's
   // datum), so a flooded or muret-top strip reads as one rail exactly
   // like a tunnel — level changes break the chain, as before. The
@@ -148,16 +234,22 @@ function discoverRail(mob) {
   // corridors stay open, while a muret-top end (drop beyond, not
   // flat) is a true dead end.
   const pred = makeOnewideCell(mob);
-  const start = [Math.floor(mob.pos.x), Math.floor(mob.pos.z)];
+  const start = seedCell ?? [Math.floor(mob.pos.x), Math.floor(mob.pos.z)];
   if (!pred.oneAt(...start)) return null;
   const cells = new Map(), queue = [start];
   for (let i = 0; i < queue.length; i++) {
     if (queue.length > 128) return null;
     const p = queue[i], key = keyOf(p);
     if (cells.has(key)) continue;
-    const exits = NEIGHBOURS.map(([dx, dz]) => [p[0] + dx, p[1] + dz]).filter(p => pred.flatAt(...p));
+    // Flat exits count gated diagonal neighbours too: a diagonal mouth
+    // onto flat ground is an exit exactly like a cardinal one, and a
+    // diagonal dead end holds exactly one flat neighbour (the way back).
+    const exits = [
+      ...NEIGHBOURS.map(([dx, dz]) => [p[0] + dx, p[1] + dz]).filter(q => pred.flatAt(...q)),
+      ...DIAG_NEIGHBOURS.map(([dx, dz]) => [p[0] + dx, p[1] + dz]).filter((q, i) => pred.diagFreeAt(p[0], p[1], DIAG_NEIGHBOURS[i][0], DIAG_NEIGHBOURS[i][1])),
+    ];
     if (exits.length > 2 || exits.length === 0) return null;
-    const chain = NEIGHBOURS.map(([dx, dz]) => [p[0] + dx, p[1] + dz]).filter(p => pred.oneAt(...p));
+    const chain = graphNeighbours(pred, p[0], p[1]).filter((q) => pred.oneAt(q[0], q[1]));
     cells.set(key, chain);
     if (exits.length === 1) cells.get(key).flatEnd = true;
     for (const p of chain) if (!cells.has(keyOf(p))) queue.push(p);
@@ -209,9 +301,12 @@ function intendedAxis(mob) {
 // intended axis points into.
 const midCache = new Map();
 function pairPathBetween(a, b, cells) {
-  const sa = [Math.floor(a.pos.x), Math.floor(a.pos.z)];
-  const sb = [Math.floor(b.pos.x), Math.floor(b.pos.z)];
-  if (!cells.oneAt(...sa) || !cells.oneAt(...sb)) return null;
+  // Seed from the membership cells: a crossing body's centre may sit in
+  // a lateral corner cell while its rail cell is the footprint strip cell.
+  const sa = a._onewide?.cell ?? [Math.floor(a.pos.x), Math.floor(a.pos.z)];
+  const sb = b._onewide?.cell ?? [Math.floor(b.pos.x), Math.floor(b.pos.z)];
+  // Seeds are membership cells: 1-wide rail cells or flat seam cells.
+  if (!cells.flatAt(...sa) || !cells.flatAt(...sb)) return null;
   const ck = bodyPrefix(a) + keyOf(sa) + "|" + keyOf(sb);
   let mid = midCache.get(ck);
   if (mid === undefined) { mid = midPath(sa, sb, cells); midCache.set(ck, mid); }
@@ -226,9 +321,13 @@ function midPath(sa, sb, cells) {
   for (let i = 0; i < queue.length && !found; i++) {
     const p = queue[i];
     if (queue.length > 4 * PAIR_MAX_CELLS * PAIR_MAX_CELLS) break;
-    for (const [dx, dz] of NEIGHBOURS) {
-      const n = [p[0] + dx, p[1] + dz], k = keyOf(n);
-      if (prev.has(k) || !cells.oneAt(...n)) continue;
+    // A wide seam cell reached mid-BFS is terminal: the path may end
+    // there (it is the target) but never continues through open ground.
+    const wideHere = keyOf(p) !== keyOf(sa) && !cells.oneAt(p[0], p[1]);
+    for (const n of graphNeighbours(cells, p[0], p[1])) {
+      const k = keyOf(n);
+      if (wideHere && k !== keyOf(sb)) continue;
+      if (prev.has(k)) continue;
       if (Math.abs(n[0] - sa[0]) + Math.abs(n[1] - sa[1]) > PAIR_MAX_CELLS) continue;
       prev.set(k, p);
       if (k === keyOf(sb)) { found = true; break; }
@@ -246,16 +345,18 @@ function extendPath(mid, a, b, cells) {
     const out = [];
     let cur = end, back = before;
     for (let i = 0; i < PAIR_EXTEND; i++) {
-      const opts = NEIGHBOURS.map(([dx, dz]) => [cur[0] + dx, cur[1] + dz])
-        .filter(n => cells.oneAt(...n) && (!back || keyOf(n) !== keyOf(back)) &&
+      const opts = graphNeighbours(cells, cur[0], cur[1])
+        .filter(n => (!back || keyOf(n) !== keyOf(back)) &&
           !mid.some(m => keyOf(m) === keyOf(n)) && !out.some(m => keyOf(m) === keyOf(n)));
       if (!opts.length) break;
       // A junction (or a shared cell with no direction yet): the arm the
       // mob's intended axis points into leads.
       let pick = opts[0];
       if (opts.length > 1 || !back) {
-        const [ix, iz] = dirVec(intendedAxis(mob));
-        const score = n => (n[0] - cur[0]) * ix + (n[1] - cur[1]) * iz;
+        const [sx, sz] = stepVec(intendedAxis(mob));
+        const sl = Math.hypot(sx, sz) || 1;
+        const score = n => ((n[0] - cur[0]) * sx + (n[1] - cur[1]) * sz)
+          / (sl * (Math.hypot(n[0] - cur[0], n[1] - cur[1]) || 1));
         pick = opts.reduce((best, n) => (score(n) > score(best) ? n : best));
       }
       out.push(pick); back = cur; cur = pick;
@@ -312,6 +413,37 @@ function eligible(m) {
     m.speed > 0 && m.hw < 0.5 && held;
 }
 
+// Membership cell for a body: its centre cell when that reads 1-wide
+// or is a seam cell (flat and incident to a gated diagonal seam edge —
+// the corner cell of a wide surface where the 1-wide passage over the
+// shared corner point begins; engagement stays heading-aligned in the
+// mover, so cardinal traffic across a surface corner is inert), else —
+// only for a body that was already a member last tick — the nearest
+// membership cell under its footprint. A diagonal crossing sidesteps
+// the centre into a lateral corner cell (the two diagonal cells touch
+// only at the corner point, so any lateral offset rides through a
+// corner cell mid-crossing); the footprint still overlaps the rail or
+// seam cells there, and membership must survive the crossing. The
+// footprint fallback never creates membership de novo: a newcomer whose
+// centre is off the rail stays a plain body (mouth approaches unchanged).
+function memberCellOf(mob, cells, wasMember) {
+  const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
+  if (cells.oneAt(cx, cz) || cells.seamIncident(cx, cz)) return [cx, cz];
+  if (!wasMember) return null;
+  let best = null, bestD = Infinity;
+  const x0 = Math.floor(mob.pos.x - mob.hw), x1 = Math.floor(mob.pos.x + mob.hw);
+  const z0 = Math.floor(mob.pos.z - mob.hw), z1 = Math.floor(mob.pos.z + mob.hw);
+  for (let bx = x0; bx <= x1; bx++) {
+    if (bx + 1 <= mob.pos.x - mob.hw || bx >= mob.pos.x + mob.hw) continue;
+    for (let bz = z0; bz <= z1; bz++) {
+      if (bz + 1 <= mob.pos.z - mob.hw || bz >= mob.pos.z + mob.hw) continue;
+      if (!cells.oneAt(bx, bz) && !cells.seamIncident(bx, bz)) continue;
+      const d = Math.hypot(bx + 0.5 - mob.pos.x, bz + 0.5 - mob.pos.z);
+      if (d < bestD) { bestD = d; best = [bx, bz]; }
+    }
+  }
+  return best;
+}
 // One tick of the rules, before any mob moves (forecast.js calls it).
 export function prepareOnewide(peers, dt) {
   const previous = new Map(peers.map(m => [m, m._onewide]));
@@ -320,10 +452,10 @@ export function prepareOnewide(peers, dt) {
     mob._onewide = null;
     if (!eligible(mob)) continue;
     const cells = makeOnewideCell(mob);
-    const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
-    if (!cells.oneAt(cx, cz)) continue;
-    const rail = closedRail(mob);
     const was = previous.get(mob);
+    const cell = memberCellOf(mob, cells, !!was);
+    if (!cell) continue;
+    const rail = closedRail(mob, cell);
     mob._onewide = {
       key: rail ? rail.key : null, closed: !!rail, path: rail ? rail.path : null,
       meetings: new Map(), axis: mob.lane?.axis ?? was?.axis ?? mob.yaw,
@@ -331,7 +463,13 @@ export function prepareOnewide(peers, dt) {
       yieldFrom: was?.yieldFrom ?? null, yieldStart: was?.yieldStart ?? null,
       yieldFlip: was?.yieldFlip ?? false, yieldAxis: was?.yieldAxis ?? null, yieldAge: was?.yieldAge ?? 0,
       yieldFailT: was?.yieldFailT ?? 0,
-      yields: was?.yields ?? 0, cells,
+      yields: was?.yields ?? 0, cells, cell,
+      // Seam classification of the membership cell, computed once here
+      // (the mover reads these flags instead of re-deriving them):
+      // seamOnly = a wide seam cell (not 1-wide), atSeam = any cell
+      // incident to a gated diagonal seam (rail cells included).
+      seamOnly: !cells.oneAt(cell[0], cell[1]),
+      atSeam: cells.seamIncident(cell[0], cell[1]),
     };
     members.push(mob);
   }
@@ -469,26 +607,27 @@ function updateMeeting({ a, b, path, sameRail, old }, dt) {
 
 // --- R8 --------------------------------------------------------------------
 
-// The way a yielder walks back: the open cardinal (from its own cell) that
-// points most away from the peer it yields to — at a corner that is the
-// other arm, not the reverse of its lane. Null when the only open way
-// leads into the peer, or another live peer sits on it within a body
-// length (that peer has to move first: the cascade).
+// The way a yielder walks back: the open wind (from its own cell, cardinal
+// or gated diagonal) that points most away from the peer it yields to —
+// at a corner that is the other arm, not the reverse of its lane. Null
+// when the only open way leads into the peer, or another live peer sits
+// on it within a body length (that peer has to move first: the cascade).
 function yieldHeading(mob, from) {
   const ctx = mob._onewide;
-  const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
+  const cx = ctx.cell?.[0] ?? Math.floor(mob.pos.x), cz = ctx.cell?.[1] ?? Math.floor(mob.pos.z);
   let ax = mob.pos.x - from.pos.x, az = mob.pos.z - from.pos.z;
   const len = Math.hypot(ax, az);
-  if (len > 1e-6) { ax /= len; az /= len; } else { [ax, az] = dirVec(intendedAxis(mob)).map(v => -v); }
+  if (len > 1e-6) { ax /= len; az /= len; } else { const [sx, sz] = stepVec(intendedAxis(mob)); const sl = Math.hypot(sx, sz) || 1; ax = -sx / sl; az = -sz / sl; }
   let best = null, bestDot = -0.3;
-  for (const d of CARDINALS) {
-    const [dx, dz] = dirVec(d);
-    if (!ctx.cells.freeAt(cx + Math.round(dx), cz + Math.round(dz))) continue;
-    const dot = dx * ax + dz * az;
+  for (const d of WINDS8) {
+    const [dx, dz] = stepVec(d);
+    const isDiag = dx !== 0 && dz !== 0;
+    if (isDiag ? !ctx.cells.diagFreeAt(cx, cz, dx, dz) : !ctx.cells.freeAt(cx + dx, cz + dz)) continue;
+    const dot = (dx * ax + dz * az) / Math.hypot(dx, dz);
     if (dot > bestDot) { bestDot = dot; best = d; }
   }
   if (best == null) return null;
-  const [hx, hz] = dirVec(best);
+  const [hx, hz] = stepVec(best);
   for (const [o, m] of ctx.meetings) {
     if (o === from || !m.active) continue;
     const ox = o.pos.x - mob.pos.x, oz = o.pos.z - mob.pos.z;
@@ -641,12 +780,19 @@ function pairPoseOk(mob, peer, meeting, x, z, yaw, recover, deep) {
 
 // Closed-rail exits (R7): the FLAT neighbours of the mob's cell
 // (liquid-blind, like the census) — a drop of any depth reads walled,
-// so a muret-top rail's opens run only along the top.
+// so a muret-top rail's opens run only along the top. Diagonal winds
+// read through the same gate as the rail graph (diagFreeAt): both
+// lateral cells non-flat and the corner sweep clear.
 export function onewideSense(mob) {
   if (!mob._onewide?.closed) return null;
-  const free = makeCellFree(mob, true, false, true), cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
-  const opens = CARDINALS.filter(d => { const [x, z] = dirVec(d); return free(cx + x, cz + z); });
-  return { opens, walled: CARDINALS.filter(d => !opens.includes(d)) };
+  const cells = mob._onewide.cells;
+  const cx = mob._onewide.cell?.[0] ?? Math.floor(mob.pos.x);
+  const cz = mob._onewide.cell?.[1] ?? Math.floor(mob.pos.z);
+  const opens = WINDS8.filter(d => {
+    const [x, z] = stepVec(d);
+    return (x !== 0 && z !== 0) ? cells.diagFreeAt(cx, cz, x, z) : cells.flatAt(cx + x, cz + z);
+  });
+  return { opens, walled: WINDS8.filter(d => !opens.includes(d)) };
 }
 
 // Does the 1-wide rule set own this mob's meetings (a closed rail, or any
@@ -684,17 +830,22 @@ export function onewideMeetingLive(mob, stuckLongT = Infinity) {
   return { live, stuckLong };
 }
 
-// R10: the rail a stuck member takes back — the open cardinal from its own
-// cell nearest its facing (a body in a 1-wide always has one, unless walled
-// in on four sides). Null for a non-member.
+// R10: the rail a stuck member takes back — the open wind (cardinal or
+// gated diagonal) from its own cell nearest its facing (a body in a
+// 1-wide always has one, unless walled in on every side). Null for a
+// non-member.
 export function onewideRailAxis(mob) {
   const ctx = mob._onewide;
   if (!ctx) return null;
-  const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
+  const cx = ctx.cell?.[0] ?? Math.floor(mob.pos.x);
+  const cz = ctx.cell?.[1] ?? Math.floor(mob.pos.z);
   let best = null, bestErr = Infinity;
-  for (const d of CARDINALS) {
-    const [dx, dz] = dirVec(d);
-    if (!ctx.cells.freeAt(cx + Math.round(dx), cz + Math.round(dz))) continue;
+  for (const d of WINDS8) {
+    const [dx, dz] = stepVec(d);
+    const open = (dx !== 0 && dz !== 0)
+      ? ctx.cells.diagFreeAt(cx, cz, dx, dz)
+      : ctx.cells.freeAt(cx + dx, cz + dz);
+    if (!open) continue;
     const err = Math.abs(normYaw(d - mob.yaw));
     if (err < bestErr) { bestErr = err; best = d; }
   }

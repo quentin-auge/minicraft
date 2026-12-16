@@ -14,8 +14,8 @@ import {
 } from "./onewide.js";
 import { FARM_WALK_DIVISOR } from "./livestock.js";
 import {
-  PROBE_DIST, normYaw, yawDiff, dirVec, cellCenter, oppositeYaw, snapCardinal, snap8,
-  CARDINALS, classifyExits, updateLane, laneTunneled, isTwoWideMouth, mouthKey,
+  PROBE_DIST, normYaw, yawDiff, stepVec, cellCenter, oppositeWind, snapCardinal, snapWind8, snap8,
+  CARDINALS, WINDS8, classifyExits, updateLane, laneTunneled, isTwoWideMouth, mouthKey,
   ENTRY_COOL_T, LEAVE_FRESH_T, mobHeadsToCooledMouth, insideCooledMouth,
 } from "./corridor.js";
 import { entryTick, passageTick, ENTRY_DOCK_R } from "./entry.js";
@@ -671,7 +671,7 @@ export function sweepDiscOk(mob, nx, nz, peers, grid = null) {
 export function turnYieldHold(mob, peers) {
   if (!peers) return false;
   const yaw = mob.lane ? mob.lane.axis : mob.yaw;
-  const [ax, az] = dirVec(yaw);
+  const [ax, az] = stepVec(yaw);
   const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
   for (const o of peers) {
     if (o === mob || !o.alive) continue;
@@ -757,7 +757,7 @@ function lonelyMeeting(mob, o, peers) {
 function passScan(mob, peers) {
   if (!isRedRail(mob) || !peers) return null;
   if ((mob.speed ?? 0) <= 0) return null;
-  const [ax, az] = dirVec(mob.lane.axis);
+  const [ax, az] = stepVec(mob.lane.axis);
   let best = null;
   for (const o of peers) {
     if (!redPeer(mob, o)) continue;
@@ -908,6 +908,34 @@ function passBrush(mob, peers) {
   }
   return null;
 }
+// The centre every 1-wide lateral read anchors on: a member's
+// membership cell centre — mid diagonal crossing the body centre rides
+// in a lateral corner cell, whose centre is off the rail line, while
+// the membership centre lies on the same rail line either side of the
+// corner point, so the lateral error reads identically — else the
+// centre of the cell the body stands in.
+function memberCentreOf(mob) {
+  const mc = mob._onewide?.cell;
+  return mc ? [mc[0] + 0.5, mc[1] + 0.5] : [cellCenter(mob.pos.x), cellCenter(mob.pos.z)];
+}
+
+// Diagonal sidestep validation: the offset LINE between consecutive
+// rail centres must itself walk, not just the offset pose at this
+// centre. Over void corner cells (checkerboard) every offset line
+// crosses a footing-null corner cell mid-segment, and a body carried
+// onto it wedges on the far cell edge — forward drive and yield-back
+// both refuse from there. Magnitudes validate to 0 and the meeting
+// resolves along the centre line instead (yield/ghost). Over drop
+// corners footing passes (legal drop) and the sidestep stands.
+// Cardinal axes keep the single-pose read exactly as before.
+function passSegmentOk(base, cx0, cz0, latX, latZ, side, mag, ax, az) {
+  if (!ax || !az) return true;
+  for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+    if (!base(cx0 + ax * t + latX * side * mag, cz0 + az * t + latZ * side * mag)) return false;
+  }
+  return true;
+}
+
 // Offset erection for a fresh engagement (the hold path above never
 // erects — it only keeps an existing offset alive). Selects the agreed
 // side (voxel-validated at full reach) and places the first quarter
@@ -915,9 +943,9 @@ function passBrush(mob, peers) {
 // missed the meeting (the offset must outrun the pile-up), and skips
 // ahead harmlessly when anticipation pre-placed the body.
 function erectPassOffset(mob, supported, floating) {
-  const [ax, az] = dirVec(mob.lane.axis);
+  const [ax, az] = stepVec(mob.lane.axis);
   const latX = -az, latZ = ax;
-  const cx0 = cellCenter(mob.pos.x), cz0 = cellCenter(mob.pos.z);
+  const [cx0, cz0] = memberCentreOf(mob);
   const base = makeStepOk(mob, supported, floating, 0, mob.lane.axis, 0, WALL_ALLOW);
   for (const s of [1, -1]) {
     const off = s * PASS_OFF;
@@ -938,13 +966,14 @@ function validPassMag(mob, supported, floating, side, want) {
   const own = onewideOwns(mob);
   const cap = own ? Math.min(want, 0.5 - mob.hw + WALL_ALLOW - 0.001) : want;
   const cands = [...new Set([cap, PASS_OFF, PASS_MIN])].filter(mag => !own || mag <= cap).sort((a, b) => b - a);
-  const [ax, az] = dirVec(mob.lane.axis);
+  const [ax, az] = stepVec(mob.lane.axis);
   const latX = -az, latZ = ax;
-  const cx0 = cellCenter(mob.pos.x), cz0 = cellCenter(mob.pos.z);
+  const [cx0, cz0] = memberCentreOf(mob);
   const base = makeStepOk(mob, supported, floating, 0, mob.lane.axis, 0, WALL_ALLOW);
   for (const mag of cands) {
     const px = cx0 + latX * side * mag, pz = cz0 + latZ * side * mag;
     if (!base(px, pz)) continue;
+    if (!passSegmentOk(base, cx0, cz0, latX, latZ, side, mag, ax, az)) continue;
     if (!descendOk(mob, px, pz)) continue;
     return mag;
   }
@@ -1042,7 +1071,7 @@ function passAnticipate(mob, dt, peers) {
       return;
     }
   }
-  const [ax, az] = dirVec(mob.lane.axis);
+  const [ax, az] = stepVec(mob.lane.axis);
   const stride = (mob.speed ?? 1) * SERVO_STEP;
   const armed = (mob._passPreT ?? 0) > 0 ? mob._passPrePeer : null;
   // Single peer pass: the lonely-pair census and the candidate pick read
@@ -1132,17 +1161,18 @@ function dropPassing(mob, hard = false) {
 // Returns the applied slide (0 when refused) so the stall guard can credit
 // it as progress.
 function centerPull(mob, dt, supported, floating, holdLine, peers = null) {
-  const [ax, az] = dirVec(mob.lane.axis);
+  const [ax, az] = stepVec(mob.lane.axis);
   // Parallel rides (mouth exits) never slide laterally onto their line: the
   // body keeps its threading offset while the ride turns and quits on the
   // real geometry. Probes and takes are unaffected, only the slide is.
   if (mob.followLine?.noSlide === true) return 0;
-  let ccx = cellCenter(mob.pos.x), ccz = cellCenter(mob.pos.z);
+  // Members centre on their membership cell (memberCentreOf).
+  let [ccx, ccz] = memberCentreOf(mob);
   const vw = mob.followLine;
   // Passing red rails aim at the offset parallel (cell centre + lateral
   // offset), exactly like sidestepped touch rides aim off their line.
   if (!vw && mob._lineOff) {
-    const [lax, laz] = dirVec(mob.lane.axis);
+    const [lax, laz] = stepVec(mob.lane.axis);
     if ((mob._lineOffAxis ?? mob.lane.axis) === mob.lane.axis) {
       ccx += -laz * mob._lineOff; ccz += lax * mob._lineOff;
     }
@@ -1186,10 +1216,10 @@ function centerPull(mob, dt, supported, floating, holdLine, peers = null) {
   }
   let pullScale = 1;
   if (vw?.touch === true && vw.noSlide !== true && vw.guideKey == null && mob.lane) {
-    const [tax2] = dirVec(mob.lane.axis);
+    const [tax2] = stepVec(mob.lane.axis);
     const gap = Math.abs(vw.line - (tax2 !== 0 ? mob.pos.z : mob.pos.x));
     if (gap > 0.3) {
-      const [lax, laz] = dirVec(mob.lane.axis);
+      const [lax, laz] = stepVec(mob.lane.axis);
       if (segmentWalkable(mob, mob.pos.x, mob.pos.z,
         mob.pos.x + lax * 2.0, mob.pos.z + laz * 2.0)) pullScale = 2;
     }
@@ -1273,14 +1303,14 @@ function exitIsCooled(mob, axis) {
   if ((mob.entryCoolT ?? 0) <= 0 || mob.entryCoolKey == null) return false;
   if (insideCooledMouth(makeCellFree(mob), makeCellSolid(mob), mob.dim ?? "over",
     Math.floor(mob.pos.x), Math.floor(mob.pos.z), mob.entryCoolKey)) return false;
-  const [ex, ez] = dirVec(axis);
+  const [ex, ez] = stepVec(axis);
   return mobHeadsToCooledMouth(mob, mob.pos.x + ex * 1.5, mob.pos.z + ez * 1.5);
 }
 
 // True when flipping onto the opposite of the travel axis would run back
 // into the cooled mouth.
 function backIsCooled(mob, prevAxis) {
-  return exitIsCooled(mob, oppositeYaw(prevAxis));
+  return exitIsCooled(mob, oppositeWind(prevAxis));
 }
 
 // Mouth key for a rail release: the mouth underfoot or one cell behind along
@@ -1291,9 +1321,9 @@ export function releaseMouthKey(mob, travelAxis) {
   const dim = mob.dim ?? "over";
   const cellFree = makeCellFree(mob), cellSolid = makeCellSolid(mob);
   const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
-  const [fx, fz] = dirVec(travelAxis);
+  const [fx, fz] = stepVec(travelAxis);
   for (const [bx, bz] of [[cx, cz], [cx - fx, cz - fz]]) {
-    for (const ax of [travelAxis, oppositeYaw(travelAxis)]) {
+    for (const ax of [travelAxis, oppositeWind(travelAxis)]) {
       for (const kind of [2, 1]) {
         const k = mouthKey(dim, bx, bz, ax, kind, cellFree, cellSolid);
         if (k != null) return k;
@@ -1318,7 +1348,7 @@ function virtualWall(mob) {
   if (!vw?.virtual || !mob.lane) return null;
   const dd = Math.abs(normYaw(vw.axis - mob.lane.axis));
   if (dd > 1e-6 && dd < Math.PI - 1e-6) return null;
-  const [ax] = dirVec(vw.axis);
+  const [ax] = stepVec(vw.axis);
   const latIsX = ax === 0;
   const V = vw.line + vw.side * (VIRTUAL_W / 2);
   const face = vw.line - vw.side * (VIRTUAL_W / 2);
@@ -1371,11 +1401,31 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // commit, no pivot toward the mouth.
   if (mob.lane && mob.roam?.entry) tryGuidedErect(mob, dt, supported, floating, rand);
   let sense = senseLane(mob, supported, floating);
+  // The open nearest the facing, computed once for the seam-latency read
+  // below and the pre-engage further down. Under an active nav plan the
+  // reference is the plan direction, not the live yaw: a body still
+  // turning toward its planned heading must pre-engage the planned
+  // axis, not whichever wind its transient yaw happens to favour
+  // (the diagonal zigzag failure: yaw mid-turn reads NE nearest and
+  // re-engages against the plan, the veto cycles, the nav is lost).
+  const refYaw = mob.nav?.plan ? Math.atan2(mob.nav.plan.x, mob.nav.plan.z) : mob.yaw;
+  const nearestOpenOf = (s, ref = refYaw) => s.opens.length
+    ? s.opens.reduce((a, b) => yawDiff(a, ref) < yawDiff(b, ref) ? a : b) : null;
+  // Seam membership is LATENT for cardinal traffic: a seam-only member
+  // (wide corner cell) whose nearest open is cardinal is plain platform
+  // traffic, not rail traffic — it keeps tryPreLane (latches, shore hops)
+  // and the roam drive exactly like a non-member, instead of engaging a
+  // cardinal lane only to tunnel-drop it at the seam cell and re-decide
+  // through exitMouth with a randomized heading. Only a diagonal-aligned
+  // heading (or a stall on the seam cell, below) activates the seam lane.
+  const preAxis0 = nearestOpenOf(sense);
+  const [pax0, paz0] = preAxis0 != null ? stepVec(preAxis0) : [0, 0];
+  const seamLatent = !!mob._onewide?.seamOnly && preAxis0 != null && !(pax0 && paz0);
   // 1-wide membership outranks the wall-follow lottery at engagement: a
-  // member (any count, closed or open) is lane-engaged below from its own
-  // sense, never erected as a touch ride. Non-members keep tryPreLane
-  // (shore hops, frontal/flank latches, guided handoffs there).
-  const pre = mob._onewide ? undefined : tryPreLane(mob, dt, supported, floating, sense, rand);
+  // (non-latent) member is lane-engaged below from its own sense, never
+  // erected as a touch ride. Non-members — and latent seam traffic —
+  // keep tryPreLane (shore hops, frontal/flank latches, guided handoffs).
+  const pre = (mob._onewide && !seamLatent) ? undefined : tryPreLane(mob, dt, supported, floating, sense, rand);
   if (pre === "touch") {
     // Contact latch erected the lane: sense again along it, virtual wall up.
     sense = senseLane(mob, supported, floating);
@@ -1402,9 +1452,28 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   const jrng = mobStream(mob, "jrng", rand);
   const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
   const prevAxis = mob.lane ? mob.lane.axis : null;
+  // Seam-only engagement (ctx.seamOnly — wide seam cell): only a
+  // diagonal-aligned heading engages the seam lane (chained seams never
+  // stall between crossings); cardinal traffic stays latent (above).
+  // One exception: a body stalled on the seam cell (the corner point,
+  // where the axis-separated roam drive is refused on both axes into
+  // the lateral void corners) takes the nearest diagonal seam open
+  // once the stillness clock trips — the stall itself is the commit to
+  // cross, bounded by STUCK_T instead of a re-decide lottery.
+  const seamOnly = !!mob._onewide?.seamOnly;
   if (mob._onewide && !mob.lane && sense.opens.length > 0) {
-    const axis = sense.opens.reduce((a,b) => yawDiff(a,mob.yaw) < yawDiff(b,mob.yaw) ? a : b);
-    mob.lane = {axis, entry: oppositeYaw(axis), lockX: null, lockZ: null};
+    let axis = nearestOpenOf(sense);
+    let [sx, sz] = stepVec(axis);
+    if (seamOnly && !(sx && sz)) {
+      const stalled = (mob.stuckT ?? 0) > STUCK_T;
+      const diagOpens = sense.opens.filter((o) => { const [dx, dz] = stepVec(o); return dx && dz; });
+      const diag = stalled && diagOpens.length
+        ? diagOpens.reduce((a, b) => yawDiff(a, refYaw) < yawDiff(b, refYaw) ? a : b) : null;
+      if (diag != null) { axis = diag; [sx, sz] = stepVec(axis); }
+    }
+    if (!(seamOnly && !(sx && sz))) {
+      mob.lane = {axis, entry: oppositeWind(axis), lockX: null, lockZ: null};
+    }
   }
   // A one-cell jog can enter its next corner before the old lock expires.
   // Null cannot collide with a real negative-coordinate junction cell.
@@ -1417,17 +1486,42 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   if (ow?.yieldFlip) {
     ow.yieldFlip = false;
     const ahead = mob.lane?.axis ?? ow.axis;
-    const back = ow.yieldAxis ?? oppositeYaw(ahead);
+    const back = ow.yieldAxis ?? oppositeWind(ahead);
     mob.lane = { axis: back, entry: ahead, lockX: cx, lockZ: cz };
     mob.noseTurn = { axis: back, lockX: cx, lockZ: cz, x: mob.pos.x, z: mob.pos.z };
     mob.blendFrom = null; mob.blendT = 0;
   }
   const reversing = mob._onewide?.closed || (ow?.yieldT ?? 0) > 0;
   const turning = reversing && mob.noseTurn && mob.lane && yawDiff(mob.yaw, mob.noseTurn.axis) > 0.1;
+  // Junction preference, one computation: a nav plan outranks; else at
+  // a seam-incident cell the draw is heading-aligned — the axis the
+  // lane carries into the cell (just pre-engaged, incoming, or a yield
+  // flip's back axis, all read off the live lane after the flip above)
+  // — so a seam crossing chains like a corridor segment (continuation
+  // diagonal or the forward cardinal into the next surface) instead of
+  // randomizing against the heading and dropping at the tunnel gate,
+  // and cardinal traffic across a surface corner never randomizes onto
+  // the seam. Elsewhere (plain rail cells) the ordinary draw stands.
+  let junctionPref = mob.nav?.plan ?? null;
+  if (!junctionPref && mob._onewide?.atSeam && mob.lane) {
+    const [px2, pz2] = stepVec(mob.lane.axis);
+    // A diagonal lane at a seam cell with a live target turns toward
+    // the target (the bearing recomputes every tick, so a zigzag route
+    // turns at every interior cell); only without a target does the
+    // lane axis itself carry the preference (straight-through).
+    if (px2 && pz2 && mob.target) {
+      const bdx = mob.target.x - mob.pos.x, bdz = mob.target.z - mob.pos.z;
+      const bl = Math.hypot(bdx, bdz);
+      if (bl > 0.1) junctionPref = { x: bdx / bl, z: bdz / bl };
+    }
+    if (!junctionPref) {
+      const l = Math.hypot(px2, pz2) || 1;
+      junctionPref = { x: px2 / l, z: pz2 / l };
+    }
+  }
   const res = turning
-    ? { lane: { ...mob.lane, axis: mob.noseTurn.axis, entry: oppositeYaw(mob.noseTurn.axis) }, event: "lock-turn" }
-    : updateLane(mob.lane, cx, cz, mob.yaw, sense.opens, sense.walled, jrng,
-    mob.nav?.plan ?? null);
+    ? { lane: { ...mob.lane, axis: mob.noseTurn.axis, entry: oppositeWind(mob.noseTurn.axis) }, event: "lock-turn" }
+    : updateLane(mob.lane, cx, cz, mob.yaw, sense.opens, sense.walled, jrng, junctionPref);
   if (!res.lane) { dropLane(mob); return false; }
   mob.lane = res.lane;
   // Engagement needs true flanks: both adjacent lateral cells blocked.
@@ -1437,8 +1531,14 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // exit-tunnel parade. True 1-wide cells (solid or drop both sides) and
   // dead-end mouths pass unchanged; lone walls and open corners never did.
   if (res.event === "engage") {
-    const [gax, gaz] = dirVec(res.lane.axis);
-    if (sense.cellFree(cx + gaz, cz - gax) || sense.cellFree(cx - gaz, cz + gax)) {
+    const [gax, gaz] = stepVec(res.lane.axis);
+    // Diagonal engage: the flanks are the two corner cells of the 2x2
+    // (the lateral offsets below would read the diagonal continuation
+    // cells, flat on a checkerboard lattice — a false open flank).
+    const flankOpen = (gax && gaz)
+      ? (sense.cellFree(cx + gax, cz) || sense.cellFree(cx, cz + gaz))
+      : (sense.cellFree(cx + gaz, cz - gax) || sense.cellFree(cx - gaz, cz + gax));
+    if (flankOpen) {
       dropLane(mob);
       return false;
     }
@@ -1451,7 +1551,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // thread the arrival just opened — the commit, not the rail, owns the
   // line until arrival closes it).
   if (res.event === "engage" && (mob.roam?.entry || mob.roam?.smooth) && mob.target) {
-    const [gax, gaz] = dirVec(res.lane.axis);
+    const [gax, gaz] = stepVec(res.lane.axis);
     if (gax * (mob.target.x - mob.pos.x) + gaz * (mob.target.z - mob.pos.z) <= 0) {
       dropLane(mob);
       return false;
@@ -1594,7 +1694,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
     if (touchRide && mob.followLine?.liquidFace === true) return releaseLiquidRide(mob);
     const inner = touchRide ? innerTurn(mob, prevAxis, supported, floating) : null;
     if (inner == null) return seekDeadEnd(mob, dt, supported, floating, peers, rand);
-    mob.lane = { axis: inner.axis, entry: oppositeYaw(inner.axis), lockX: cx, lockZ: cz };
+    mob.lane = { axis: inner.axis, entry: oppositeWind(inner.axis), lockX: cx, lockZ: cz };
     mob.followLine = inner.followLine;
     mob.stuckT = 0;
     mob.turnHold = TURN_HOLD_TICKS;
@@ -1606,7 +1706,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
     // completes — the router would otherwise re-decide mid-arc and flip
     // back onto the old wall. U-turns still decide fresh above.
     mob.turnHold--;
-    mob.lane = { axis: mob.followLine.axis, entry: oppositeYaw(mob.followLine.axis), lockX: cx, lockZ: cz };
+    mob.lane = { axis: mob.followLine.axis, entry: oppositeWind(mob.followLine.axis), lockX: cx, lockZ: cz };
     res.event = "lock-turn";
     res.lane = mob.lane;
   } else if (touchRide && (res.event === "junction" || res.event === "cruise" || res.event === "lock-turn")) {
@@ -1630,7 +1730,22 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
     if (keep && keep.axis !== prevAxis && mob.followLine?.liquidFace === true) {
       return releaseLiquidRide(mob);
     }
-  if (!keep) {
+    // Seam take (see seamExitAxis): the gated diagonal at ±45° is a
+    // valid wall-follow exit when no straight keep into a flat ahead
+    // cell holds — convert to a locked seam lane here.
+    const seamAxis = seamExitAxis(mob, prevAxis, keep);
+    if (seamAxis != null) {
+      const [ssx, ssz] = stepVec(seamAxis);
+      const tcell = { x: mob._onewide.cell[0] + ssx, z: mob._onewide.cell[1] + ssz };
+      if (planVetoesRail(mob, seamAxis) || (mob.nav && !navCellOnPath(mob, tcell.x, tcell.z))) {
+        dropRail(mob);
+        return false;
+      }
+      dropFollowLine(mob);
+      mob.lane = { axis: seamAxis, entry: oppositeWind(seamAxis), lockX: cx, lockZ: cz };
+      res.event = "lock-turn";
+      res.lane = mob.lane;
+    } else if (!keep) {
     let corner = sense.fwdOpen && mob.followLine?.liquidFace !== true ? cornerTurn(mob, prevAxis) : null;
     // Same wall only: corner rounding onto a disconnected wall (past
     // the tip, across open field) is a switch — refuse it and let the
@@ -1669,7 +1784,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
         // wedge the nose on the jamb the ride is still aligning past.
         if (guidedActive(mob)) {
           if (guidedDock(mob)) return false;
-          mob.lane = { axis: prevAxis, entry: oppositeYaw(prevAxis), lockX: cx, lockZ: cz };
+          mob.lane = { axis: prevAxis, entry: oppositeWind(prevAxis), lockX: cx, lockZ: cz };
           mob.stuckT = 0;
           res.event = "lock-turn";
           res.lane = mob.lane;
@@ -1680,7 +1795,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
           // the budget owns the release (the stale face only biases the
           // pull, like the guided hold above). The per-mouth cooldown still
           // gates re-draws after the fresh window lapses.
-          mob.lane = { axis: prevAxis, entry: oppositeYaw(prevAxis), lockX: cx, lockZ: cz };
+          mob.lane = { axis: prevAxis, entry: oppositeWind(prevAxis), lockX: cx, lockZ: cz };
           mob.stuckT = 0;
           res.event = "lock-turn";
           res.lane = mob.lane;
@@ -1699,7 +1814,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
           // pacing or leaving.
           // The cell lock forces at least one cell of travel before the next
           // decision (no same-tick flip-flop).
-          mob.lane = { axis: oppositeYaw(prevAxis), entry: prevAxis, lockX: cx, lockZ: cz };
+          mob.lane = { axis: oppositeWind(prevAxis), entry: prevAxis, lockX: cx, lockZ: cz };
           mob.stuckT = 0;
           res.event = "uturn";
           res.lane = mob.lane;
@@ -1748,7 +1863,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
           dropRail(mob);
           return false;
         }
-        mob.lane = { axis: keep.axis, entry: oppositeYaw(keep.axis), lockX: cx, lockZ: cz };
+        mob.lane = { axis: keep.axis, entry: oppositeWind(keep.axis), lockX: cx, lockZ: cz };
         mob.followLine = keep.followLine;
       }
     }
@@ -1774,7 +1889,10 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
 // wall (the drives below refuse it too), so the lane U-turns at the lip
 // instead of cruising in. The drives keep the real nose reach.
 function senseLane(mob, supported, floating) {
-  const axisProbe = mob.lane ? mob.lane.axis : snapCardinal(mob.yaw);
+  // A 1-wide member probes on the 8-wind grid (its lane may run diagonal);
+  // everyone else keeps the cardinal probe exactly as before.
+  const axisProbe = mob.lane ? mob.lane.axis
+    : (mob._onewide ? snapWind8(mob.yaw) : snapCardinal(mob.yaw));
   const fitBody = (yaw) => {
     // Same passing grace as the drives: an offset shoulder grazes the
     // wall, so the classifier must read the shrunk body too — otherwise
@@ -1798,8 +1916,31 @@ function senseLane(mob, supported, floating) {
     : cellFreeReal;
   const closed = onewideSense(mob);
   const opens = closed ? [...closed.opens] : classifyExits(mob.pos.x, mob.pos.z, axisProbe, pointFree, cellFree);
+  // Diagonal rail edges (open rails; closed rails sense them in
+  // onewideSense): a gated diagonal neighbour the body fits onto joins
+  // the opens alongside the cardinal classification above.
+  if (!closed && mob._onewide) {
+    // Topology reads from the membership cell: a crossing body's centre
+    // may sit in a lateral corner cell while its rail cell is the strip
+    // cell under its footprint.
+    const cx = mob._onewide.cell?.[0] ?? Math.floor(mob.pos.x);
+    const cz = mob._onewide.cell?.[1] ?? Math.floor(mob.pos.z);
+    for (const d of WINDS8) {
+      const [dx, dz] = stepVec(d);
+      if (!dx || !dz) continue;
+      if (opens.some(o => yawDiff(o, d) < 1e-6)) continue;
+      // diagFreeAt (not diagAt): a diagonal mouth onto flat non-1-wide
+      // ground is an exit, exactly like a cardinal flat neighbour.
+      // The fit probe reads from the membership centre to the target
+      // centre: a body entering the seam cell from its edge would
+      // otherwise probe from its live pose into the lateral corner cell
+      // (void) and miss the seam entirely.
+      if (!mob._onewide.cells.diagFreeAt(cx, cz, dx, dz)) continue;
+      if (pointFree(cx + 0.5 + dx, cz + 0.5 + dz, d)) opens.push(d);
+    }
+  }
   if (closed && mob.lane && yawDiff(mob.yaw, mob.lane.axis) < 0.1 && !hasTurnAhead(mob, axisProbe)) {
-    const [fx, fz] = dirVec(axisProbe);
+    const [fx, fz] = stepVec(axisProbe);
     if (noseBlockedAt(mob, mob.pos.x + fx * mob.speed * SERVO_STEP, mob.pos.z + fz * mob.speed * SERVO_STEP, axisProbe)) {
       const i = opens.findIndex(d => yawDiff(d, axisProbe) < 1e-6);
       if (i >= 0) opens.splice(i, 1);
@@ -1822,7 +1963,7 @@ function senseLane(mob, supported, floating) {
       if (!opens.some(d => yawDiff(d, turn.axis) < 1e-6)) opens.push(turn.axis);
     } else mob.noseTurn = null;
   }
-  const [pax, paz] = dirVec(axisProbe);
+  const [pax, paz] = stepVec(axisProbe);
   const fwdOpen = pointFree(mob.pos.x + pax * PROBE_DIST, mob.pos.z + paz * PROBE_DIST, axisProbe);
   // Blocked cardinals: the tunnel gate behind lane engagement, and
   // the strict hold below. Members read the UNION of topology and
@@ -1834,15 +1975,24 @@ function senseLane(mob, supported, floating) {
   // through junction cells, where every arm cell reads flat-free).
   const walled = [];
   if (mob._onewide) {
-    const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
-    for (const d of CARDINALS) {
-      const [dx, dz] = dirVec(d);
-      if (!cellFree(cx + dx, cz + dz) ||
-        !pointFree(mob.pos.x + dx * PROBE_DIST, mob.pos.z + dz * PROBE_DIST, d)) walled.push(d);
+    const cx = mob._onewide.cell?.[0] ?? Math.floor(mob.pos.x);
+    const cz = mob._onewide.cell?.[1] ?? Math.floor(mob.pos.z);
+    // Members probe all 8 winds: the tunnel gate of a diagonal lane reads
+    // its two lateral diagonal winds (the 2x2 corner cells) as flanks.
+    // A diagonal wind is walled when the gated edge does not exist or the
+    // body-fit probe onto the diagonal neighbour is blocked.
+    for (const d of WINDS8) {
+      const [dx, dz] = stepVec(d);
+      const blocked = (dx && dz)
+        ? (!mob._onewide.cells.diagFreeAt(cx, cz, dx, dz) ||
+          !pointFree(cx + 0.5 + dx, cz + 0.5 + dz, d))
+        : (!cellFree(cx + dx, cz + dz) ||
+          !pointFree(mob.pos.x + dx * PROBE_DIST, mob.pos.z + dz * PROBE_DIST, d));
+      if (blocked) walled.push(d);
     }
   } else {
     for (const d of CARDINALS) {
-      const [dx, dz] = dirVec(d);
+      const [dx, dz] = stepVec(d);
       if (!pointFree(mob.pos.x + dx * PROBE_DIST, mob.pos.z + dz * PROBE_DIST, d)) walled.push(d);
     }
   }
@@ -2510,7 +2660,7 @@ function floatingBlockedBearing(mob, supported, floating) {
 function erectTouchRide(mob, axis) {
   mob._transPrev = null;
   mob._transDecision = null;
-  mob.lane = { axis, entry: oppositeYaw(axis), lockX: -1, lockZ: -1 };
+  mob.lane = { axis, entry: oppositeWind(axis), lockX: -1, lockZ: -1 };
   mob.stuckT = 0;
   return "touch";
 }
@@ -2580,7 +2730,7 @@ function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
       // Dry movers keep the exact legacy draw.
       const axis = latchTouchWall(mob, dt, latchAxis, th, rand, floating ? { skipDraw: true } : undefined);
       if (axis != null) {
-        mob.lane = { axis, entry: oppositeYaw(axis), lockX: -1, lockZ: -1 };
+        mob.lane = { axis, entry: oppositeWind(axis), lockX: -1, lockZ: -1 };
         mob.stuckT = 0;
         return "touch";
       }
@@ -2597,7 +2747,7 @@ function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
         ? latchFlankTouch(mob, dt, sense.axisProbe, rand, { skipDraw: true, range: 0.8 })
         : latchFlankTouch(mob, dt, sense.axisProbe, rand);
       if (axis != null) {
-        mob.lane = { axis, entry: oppositeYaw(axis), lockX: -1, lockZ: -1 };
+        mob.lane = { axis, entry: oppositeWind(axis), lockX: -1, lockZ: -1 };
         mob.stuckT = 0;
         return "touch";
       }
@@ -2621,7 +2771,7 @@ function innerTurn(mob, prevAxis, supported, floating) {
   const order = [normYaw(prevAxis + rel * Math.PI / 2), normYaw(prevAxis - rel * Math.PI / 2)];
   for (const Q of order) {
     const check = normYaw(Q - rel * Math.PI / 2);
-    const [qx, qz] = dirVec(Q);
+    const [qx, qz] = stepVec(Q);
     // A 1-bloc jog blinds the scan from the current cell (the stepped arm
     // only shows past the step): retry one cell ahead along the arm, like
     // the exit takes below.
@@ -2658,7 +2808,7 @@ function innerTurn(mob, prevAxis, supported, floating) {
 function adoptCornerTurn(mob, corner, cx, cz, res) {
   const { axis, face, dirSign, sideDir } = corner;
   const rel = yawDiff(sideDir, normYaw(axis - Math.PI / 2)) < 1e-9 ? 1 : -1;
-  mob.lane = { axis, entry: oppositeYaw(axis), lockX: cx, lockZ: cz };
+  mob.lane = { axis, entry: oppositeWind(axis), lockX: cx, lockZ: cz };
   // Gentle rides stay gentle across the rounding (a full fresh here
   // would reintroduce mid-ride the yank the latch softened), and so do
   // hole-ward (guide-carrying) lines mid-commit.
@@ -2681,7 +2831,7 @@ function adoptCornerTurn(mob, corner, cx, cz, res) {
 // measurement alone can keep a straight the nose is already grinding into,
 // wedging the ride instead of turning.
 function takeWalkable(mob, E, supported, floating) {
-  const [ex, ez] = dirVec(E);
+  const [ex, ez] = stepVec(E);
   const nx = mob.pos.x + ex * PROBE_DIST, nz = mob.pos.z + ez * PROBE_DIST;
   return makeStepOk(mob, supported, floating, 0, E, 0)(nx, nz) && descendOk(mob, nx, nz);
 }
@@ -2694,7 +2844,7 @@ function takeWalkable(mob, E, supported, floating) {
 function wallEndsAhead(mob, axis) {
   const rel = mob.followLine?.rel ?? 1;
   const check = normYaw(axis - rel * Math.PI / 2);
-  const [ax, az] = dirVec(axis);
+  const [ax, az] = stepVec(axis);
   const m0 = measureWallTake(mob, axis, check,
     { x: mob.pos.x, z: mob.pos.z }, FOLLOW_RANGE + 0.05, true);
   if (m0 != null) return false;
@@ -2723,9 +2873,37 @@ function wallEndsAhead(mob, axis) {
 // further out is another wall), perpendiculars must start at the old
 // wall's tip (see connectedTake). A true wall end returns null
 // (release, corner rounding, or cruise out).
+// Seam take for a touch ride arriving at a corner seam cell: the gated
+// diagonal (±45° from the ride heading, wall side first) at the
+// membership cell. Returns the seam axis only when the take should
+// fire: no straight keep, only a perpendicular-turn keep, or a straight
+// keep that parades through the seam's void corner cell straight ahead
+// (the ahead cell is one of the seam's two lateral corners) — a
+// straight keep into a flat ahead cell keeps priority (the wall truly
+// continues on this surface). Liquid faces never take it. The caller
+// drops the follow line and locks a seam lane on the returned axis.
+function seamExitAxis(mob, rideAxis, keep) {
+  if (mob.followLine?.liquidFace === true) return null;
+  const ctx = mob._onewide;
+  if (!ctx?.cell) return null;
+  const rel = mob.followLine?.rel ?? 1;
+  const straightKeep = keep != null && keep.axis === rideAxis;
+  const [asx, asz] = stepVec(rideAxis);
+  const aheadX = ctx.cell[0] + asx, aheadZ = ctx.cell[1] + asz;
+  for (const d of [normYaw(rideAxis - rel * Math.PI / 4), normYaw(rideAxis + rel * Math.PI / 4)]) {
+    const wd = snapWind8(d);
+    const [sx, sz] = stepVec(wd);
+    if (!ctx.cells.seamAt(ctx.cell[0], ctx.cell[1], sx, sz)) continue;
+    if (!straightKeep) return wd;
+    if ((aheadX === ctx.cell[0] + sx && aheadZ === ctx.cell[1])
+      || (aheadX === ctx.cell[0] && aheadZ === ctx.cell[1] + sz)) return wd;
+  }
+  return null;
+}
+
 function followExit(mob, prevAxis, supported, floating) {
   const rel = mob.followLine.rel ?? 1;
-  const entry = oppositeYaw(prevAxis);
+  const entry = oppositeWind(prevAxis);
   const options = [prevAxis,
     normYaw(prevAxis + rel * Math.PI / 2), normYaw(prevAxis - rel * Math.PI / 2)]
     .filter((d) => yawDiff(d, entry) > 1e-6);
@@ -2739,7 +2917,7 @@ function followExit(mob, prevAxis, supported, floating) {
     return m ? { E, check, m } : null;
   };
   const ahead = (E) => {
-    const [ex, ez] = dirVec(E);
+    const [ex, ez] = stepVec(E);
     return { x: mob.pos.x + ex * 1.0, z: mob.pos.z + ez * 1.0 };
   };
   // Two cells ahead: a 2-wide gap blinds the lateral scan (no wall within
@@ -2748,7 +2926,7 @@ function followExit(mob, prevAxis, supported, floating) {
   // U-turning. sameWallFace / connectedTake below still verify the
   // plane and the tip, so true ends and rooms keep releasing.
   const ahead2 = (E) => {
-    const [ex, ez] = dirVec(E);
+    const [ex, ez] = stepVec(E);
     return { x: mob.pos.x + ex * 2.0, z: mob.pos.z + ez * 2.0 };
   };
   const straight = [], turns = [];
@@ -2784,7 +2962,7 @@ function followExit(mob, prevAxis, supported, floating) {
     const gx = ggx - mob.pos.x, gz = ggz - mob.pos.z;
     const gh = Math.hypot(gx, gz) || 1;
     takes.sort((a, b) => {
-      const [aax, aaz] = dirVec(a.E), [bbx, bbz] = dirVec(b.E);
+      const [aax, aaz] = stepVec(a.E), [bbx, bbz] = stepVec(b.E);
       return ((bbx * gx + bbz * gz) - (aax * gx + aaz * gz)) / gh;
     });
   }
@@ -2907,10 +3085,10 @@ function hasTurnAhead(mob, forward) {
   const cellFree = mob._onewide ? (x, z) => mob._onewide.cells.flatAt(x, z) : makeCellFree(mob);
   const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
   for (let i = 0; i < CARDINALS.length; i++) {
-    const [ax, az] = dirVec(CARDINALS[i]);
+    const [ax, az] = stepVec(CARDINALS[i]);
     for (let j = i + 1; j < CARDINALS.length; j++) {
       if (yawDiff(CARDINALS[i], CARDINALS[j]) !== Math.PI / 2) continue;
-      const [bx, bz] = dirVec(CARDINALS[j]);
+      const [bx, bz] = stepVec(CARDINALS[j]);
       if (cellFree(cx + ax, cz + az) && cellFree(cx + bx, cz + bz)) return true;
     }
   }
@@ -2919,11 +3097,11 @@ function hasTurnAhead(mob, forward) {
     // already travelled. Counting it would disarm the guard exactly when
     // the nose meets a wall (stub ends, pocket backs).
     if (Math.abs(normYaw(d - forward)) > Math.PI / 2 + 1e-6) continue;
-    const [fx, fz] = dirVec(d);
+    const [fx, fz] = stepVec(d);
     if (!cellFree(cx + fx, cz + fz) || cellFree(cx + 2 * fx, cz + 2 * fz)) continue;
     for (const side of CARDINALS) {
-      if (yawDiff(side, d) < 1e-6 || yawDiff(side, oppositeYaw(d)) < 1e-6) continue;
-      const [sx, sz] = dirVec(side);
+      if (yawDiff(side, d) < 1e-6 || yawDiff(side, oppositeWind(d)) < 1e-6) continue;
+      const [sx, sz] = stepVec(side);
       if (cellFree(cx + fx + sx, cz + fz + sz)) return true;
     }
   }
@@ -2977,10 +3155,12 @@ function seekDeadEnd(mob, dt, supported, floating, peers = null, rand = Math.ran
     // face, where the exact-touch stop dug the snout corners into it
     // on turn-out (spawned-at-the-end pacers included, settle target
     // and all). Pockets and jog corners keep the exact-touch stop.
-    const [sgx, sgz] = dirVec(forward);
+    const [sgix, sgiz] = stepVec(forward);
+    const sgl = Math.hypot(sgix, sgiz) || 1;
+    const sgx = sgix / sgl, sgz = sgiz / sgl;
     const scells = mob._onewide?.cells;
     const scx = Math.floor(mob.pos.x), scz = Math.floor(mob.pos.z);
-    const stopClear = scells && scells.oneAt(scx - sgx, scz - sgz) ? 0.09 : 0;
+    const stopClear = scells && scells.oneAt(scx - sgix, scz - sgiz) ? 0.09 : 0;
     return (nx, nz) => {
       const voxelOk = wrapped(nx, nz) && descendOk(mob, nx, nz);
       if (!voxelOk) return false;
@@ -3005,7 +3185,7 @@ function seekDeadEnd(mob, dt, supported, floating, peers = null, rand = Math.ran
   const seek = driveToward(mob, dt, forward, makeSeek, moveVector, { rate: SERVO_TURN });
   if (seek.dist > 0) {
     // Still advancing: keep seeking with the forward axis restored.
-    mob.lane = { axis: forward, entry: oppositeYaw(forward), lockX: -1, lockZ: -1 };
+    mob.lane = { axis: forward, entry: oppositeWind(forward), lockX: -1, lockZ: -1 };
     mob.stuckT = 0;
     mob._seekStall = 0;
     return true;
@@ -3056,6 +3236,31 @@ function seekDeadEnd(mob, dt, supported, floating, peers = null, rand = Math.ran
 // honest. Every other tick holds the lane axis directly.
 function blendTurn(mob, dt, res) {
   if (res.event === "junction" || res.event === "lock-turn") {
+    // Diagonal junction turns happen at the membership cell CENTRE: a
+    // blend starting at the cell-entry corner swings the body over the
+    // lateral void corner cells (poses there refuse on footing, the
+    // lane stalls at the corner point and drops) — drive to the centre
+    // first (along the incoming axis the centrePull line already
+    // follows), then blend from there. Cardinal turns keep the timed
+    // blend from entry (corridor walls hold the pose inside the cell).
+    const cell = mob._onewide?.atSeam ? mob._onewide?.cell : null;
+    const [oax, oaz] = cell ? stepVec(mob.lane.axis) : [0, 0];
+    if (cell && oax && oaz) {
+      const dcx = cell[0] + 0.5 - mob.pos.x, dcz = cell[1] + 0.5 - mob.pos.z;
+      // Latched per junction: once centred, the blend owns the turn —
+      // re-seeking on overshoot would ping-pong around the centre and
+      // never finish the swing. Straight-through junctions (no real
+      // turn) never seek at all: the lane already runs through centre.
+      const ckey = `${cell[0]},${cell[1]}:${mob.lane.axis}`;
+      if (mob._centreKey !== ckey && Math.abs(normYaw(mob.lane.axis - mob.yaw)) > Math.PI / 8) {
+        if (Math.hypot(dcx, dcz) > 0.22) {
+          mob.yawTarget = Math.atan2(dcx, dcz);
+          mob.blendFrom = null; mob.blendT = 0;
+          return;
+        }
+        mob._centreKey = ckey;
+      }
+    }
     // Restart the swing only for a fresh junction (blend finished or never
     // started): re-resetting from the live yaw every tick turns the 0.3 s
     // ease into a permanent creep, so the drive marches diagonally instead
@@ -3096,7 +3301,7 @@ function railEscape(mob, kind, floating) {
   const axis = onewideRailAxis(mob);
   if (axis == null) return false;
   mob.roam = null; mob.followLine = null;
-  mob.lane = { axis, entry: oppositeYaw(axis), lockX: null, lockZ: null };
+  mob.lane = { axis, entry: oppositeWind(axis), lockX: null, lockZ: null };
   mob.servoStall = 0; mob.stuckT = 0;
   return true;
 }
@@ -3116,7 +3321,7 @@ function flipSweepClear(mob) {
     // A body close by and off the lane axis (beside a mouth, in a junction
     // arm) is inside the swing whatever its current overlap.
     if (mob.lane && dx * dx + dz * dz < 1.44) {
-      const [lx, lz] = dirVec(mob.lane.axis);
+      const [lx, lz] = stepVec(mob.lane.axis);
       if (Math.abs(dx * -lz + dz * lx) > 0.25) return false;
     }
     const pen = (yaw) => worstPairPenAt(mob.pos.x, mob.pos.z, Math.sin(yaw), Math.cos(yaw),
@@ -3133,7 +3338,7 @@ function railFlip(mob) {
   flipLaneInPlace(mob);
 }
 function flipLaneInPlace(mob) {
-  mob.lane = { axis: oppositeYaw(mob.lane.axis), entry: mob.lane.axis, lockX: -1, lockZ: -1 };
+  mob.lane = { axis: oppositeWind(mob.lane.axis), entry: mob.lane.axis, lockX: -1, lockZ: -1 };
   mob.servoStall = 0;
   mob.stuckT = 0;
 }
@@ -3215,7 +3420,7 @@ function tryLaneSidestep(mob, supported, floating, peers) {
   if (!vw || vw.touch !== true || vw.noSlide === true) return false;
   if (guidedActive(mob) || mob.roam?.entry === true) return false;
   if ((mob._peerIdx ?? 0) % 2 === 0) return false;
-  const [ax, az] = dirVec(mob.lane.axis);
+  const [ax, az] = stepVec(mob.lane.axis);
   const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
   for (const s of [1, -1]) {
     const px = mob.pos.x + -az * s * 0.8, pz = mob.pos.z + ax * s * 0.8;
@@ -3351,7 +3556,7 @@ function peerGrindEscape(mob, dt, supported, floating, peers, grid, knownGrinder
   // the head through it. The progress ledger owns a hold that never ends.
   if (mob._onewide && mob.lane && !mob.roam?.entry) {
     mob._peerStall = 0; mob.servoStall = 0;
-    const [lx, lz] = dirVec(mob.lane.axis);
+    const [lx, lz] = stepVec(mob.lane.axis);
     const gx = grinder.pos.x - mob.pos.x, gz = grinder.pos.z - mob.pos.z;
     if ((gx * lx + gz * lz) / (Math.hypot(gx, gz) || 1) > 0.7) railFlip(mob);
     return false;
@@ -3586,7 +3791,7 @@ function cruiseLane(mob, dt, supported, floating, res, rand = Math.random, peerG
   // matters most; blue sidesteps never hold meetings, so their expiry is
   // unchanged.
   if (mob._lineOff) {
-    const [lax, laz] = dirVec(mob.lane.axis);
+    const [lax, laz] = stepVec(mob.lane.axis);
     if ((mob._lineOffAxis ?? mob.lane.axis) !== mob.lane.axis) {
       if (passSlideActive(mob) || (mob._passPreT ?? 0) > 0 || (mob._passSide ?? 0) !== 0) mob._lineOffAxis = mob.lane.axis;
       else mob._lineOff = 0;
@@ -4177,10 +4382,11 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     const flightHeading = mob.lane?.axis ?? mob.roam?.heading ?? mob.yaw;
     // Datum pre-check: a lip flight starts with a level change in the
     // cell ahead along the heading — flat ground never pays the scan.
-    const [fhx, fhz] = dirVec(snapCardinal(flightHeading));
+    const [fhx, fhz] = stepVec(snapCardinal(flightHeading));
     const lipAhead = datumCellAt(mob, mob.pos.x + fhx, mob.pos.z + fhz) !== commitStanceCellY(mob);
     const tookLip = lipAhead && offerLevelChange(mob, rand, { clearOnly: true, heading: flightHeading });
-    if (!tookLip && stepFairGame && (rideStalled || ordinaryStride) && mob._onewide == null) {
+    if (!tookLip && stepFairGame && (rideStalled || ordinaryStride)
+      && (!mob._onewide || mob._onewide.seamOnly)) {
       offerLevelChange(mob, rand, {
         turnMax: STEP_ENCOUNTER_TURN, heading: mob.roam?.heading ?? mob.yaw,
       });
@@ -4614,7 +4820,14 @@ function stallTick(mob, dt, ctx) {
     }
     } // end peer path (solo legacy above keeps the old draw stream)
   } else {
-    mob.stuckT = 0;
+    // No target: stillness is position-based, target or not — a
+    // lane-less body frozen at an edge (no valid stride ever installed
+    // a commit) must accrue the same clock, or it stands forever
+    // invisible to every stall reader (exposure door, unstick inputs).
+    // Laned bodies never reach here (!active early return above).
+    const stepped = Math.hypot(mob.pos.x - mob.lastX, mob.pos.z - mob.lastZ);
+    if (stepped < (mob.speed ?? 1) * dt * 0.2) mob.stuckT = (mob.stuckT ?? 0) + dt;
+    else mob.stuckT = 0;
     mob._adv = 0;
     mob._progTgt = null; mob._progBad = 0; mob._progAge = 0;
   }

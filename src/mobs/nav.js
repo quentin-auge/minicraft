@@ -30,7 +30,7 @@ import { isLiquid } from "../core/blocks.js";
 import { mobXZLimit } from "../world/level.js";
 import {
   groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, liquidSurface,
-  NO_EXPIRY, commitStanceCellY, effStepUp,
+  NO_EXPIRY, commitStanceCellY, effStepUp, diagSweepSupportOk,
 } from "./step.js";
 import { dirVec, normYaw } from "./corridor.js";
 import { cornerCrossing, VIA_LEAVE_DROP } from "./stairs.js";
@@ -140,6 +140,20 @@ export const NAV_BLOCKED_T = 0.3;
 // The route must shrink by this much to count as progress (a push that
 // slides the mob sideways does not).
 export const NAV_PROGRESS = 0.05;
+// Seam tie-break: a seam edge (moves.js stamp) costs this much LESS
+// in the search — far below any geometric cost difference (edges are
+// sums of 1 / √2 / detours), so it only ever breaks EXACT ties.
+// Equal-cost routes meet at every surface corner (the same-datum seam
+// diagonal √2 + cardinal 1 versus a cardinal drop 1 + diagonal √2 back
+// up: both 1 + √2), and the executor's lane graph can only run the seam
+// one (a drop off a platform edge has no flanking walls to rail on,
+// while the seam diagonal is a lane exit): planning the drop route
+// sent the rail down the seam shortcut, off the plan band, where the
+// rail was vetoed and the nav died a cell from its goal. Discounting
+// seam edges keeps planner and executor on the same cells. Scoped to
+// seam edges only: a global level-change surcharge re-routed open
+// rugged terrain onto contour loops the rail could not follow either.
+export const NAV_SEAM_TIE_EPS = 0.001;
 // Two routes are the same way when their remaining lengths agree within
 // this much (a route shifted by a push keeps its shape; a detour around
 // a new wall is longer).
@@ -623,16 +637,21 @@ function stepTierSearch(search, sliceEnd) {
     if (goals.has(curKey) || wetGoalHit(cur.node, goalsWet)) {
       const cells = [];
       let node = cur.node;
+      let seamPaid = 0;
       while (node) {
         cells.push(planCell(node));
+        if (node.seam) seamPaid += NAV_SEAM_TIE_EPS;
         node = came.get(cellKey(node));
       }
       cells.reverse();
+      // The reported cost stays purely geometric: the seam discounts
+      // the search collected along this route (see NAV_SEAM_TIE_EPS)
+      // are tie-break preference, not distance — add them back.
       search.plan = {
         cells,
         goalCells,
         goal: { x: cur.node.x, y: cur.node.y, z: cur.node.z },
-        cost: cur.g,
+        cost: cur.g + seamPaid,
         tier: search.tier,
         moves3D: ts.moves3D,
       };
@@ -658,6 +677,10 @@ function stepTierSearch(search, sliceEnd) {
       // goal column stay free. Dropping the surcharges on the
       // capped-tier retry strips both (any route beats none).
       let g = cur.g + nb.cost;
+      // Seam tie-break (see NAV_SEAM_TIE_EPS): seam edges pay an
+      // epsilon less so an equal-cost seam route (the diagonal a lane
+      // can run) beats the drop-and-climb route it cannot.
+      if (nb.seam) g -= NAV_SEAM_TIE_EPS;
       if (!search.deepPenaltyOff && nb.wet === true && goalsDeep?.size) {
         const nkXZ = nb.x + "," + nb.z;
         const deepHere = goalsDeep.has(nkXZ) && goalsWet.get(nkXZ)?.has(nb.surface) === true;
@@ -1812,6 +1835,49 @@ export function navCommit(mob) {
     return publishNavCommit(mob, crossing.via.x, crossing.via.z,
       { via: { x: crossing.via.x, z: crossing.via.z }, land: crossing.land, viaY: crossing.level, landY: crossing.landY, cross: true });
   }
+  // Gated flat diagonal: the plan edge at the projection is a dry
+  // diagonal whose BOTH corner cells fail the datum stance (the seam
+  // class of moves.js — checkerboard lattice, surfaces touching at a
+  // point). Ordinary pursuit cannot walk it: the axis-separated
+  // stride is refused on both axes at the shared corner point (the
+  // flank cells are void), so the mob hangs there until the stall
+  // net loses the plan, and a 1-wide lane engaging instead traces
+  // its own route. Lock the segment like a planned stair diagonal —
+  // diag commit, oblique vector drive, servo stood down — centre to
+  // centre along the plan edge: first the current cell's centre
+  // (the segment lines meet there, so a turn onto the next edge
+  // starts on its axis), then the next cell's centre, align-pivoting
+  // on the takeoff centre when misaligned.
+  if (!stair) {
+    const hereY = commitStanceCellY(mob);
+    if (hereY != null && hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw)) {
+      const j = navCellIndex(nav);
+      const a = nav.path[j], b = nav.path[j + 1];
+      if (a && b && hereY === a.y && !a.wet && !b.wet && b.y === a.y
+        && Number.isInteger(a.y) && Number.isInteger(b.y)) {
+        const dx = b.x - a.x, dz = b.z - a.z;
+        if (dx && dz) {
+          const ctx = { mob, canFloat: false, maxDrop: mob.maxDrop ?? 1 };
+          const offDatum = (c) => !c || (!c.wet && c.y !== a.y);
+          const gated = offDatum(stanceEdge(ctx, a, b.x, a.z))
+            && offDatum(stanceEdge(ctx, a, a.x, b.z))
+            && diagSweepSupportOk(mob, a.x, a.z, a.y, b.x, b.z);
+          if (gated) {
+            const heading = Math.atan2(dx, dz);
+            const distA = Math.hypot(a.x + 0.5 - mob.pos.x, a.z + 0.5 - mob.pos.z);
+            const along = (mob.pos.x - (a.x + 0.5)) * Math.sin(heading)
+              + (mob.pos.z - (a.z + 0.5)) * Math.cos(heading);
+            if (distA > 0.4 && along < 0.2) {
+              return publishNavCommit(mob, a.x + 0.5, a.z + 0.5, { heading, diag: true });
+            }
+            return publishNavCommit(mob, b.x + 0.5, b.z + 0.5,
+              { heading, diag: true,
+                ...(Math.abs(normYaw(heading - mob.yaw)) > 0.15 ? { align: true } : {}) });
+          }
+        }
+      }
+    }
+  }
   if (!stair) return publishNavCommit(mob, tx, tz);
   // The mob must STAND on the takeoff tread before it crosses the
   // corner: a mob still falling (or hovering over the void corner)
@@ -1976,20 +2042,39 @@ export function navTick(mob, dt, supported, floating, peers = null) {
     // goal uses the same budget the head plan used instead of failing
     // under the shipped defaults.
     const caps = { capabilities: nav.capabilities, ...(nav.caps ?? {}) };
-    const obstacles = [...peerObstacles(peers, mob), ...(nav.avoid ?? [])];
+    // Conservative first: the plain replan (no peer obstacles). If it
+    // returns the same route the mob already has, keep that route
+    // untouched (wedged): peer obstacles alone must never flip a
+    // still-valid route onto a detour — the flip is what sent corner
+    // spawns around the platform at ground level (peer beside the
+    // seam cell) instead of waiting the peer out on the planned line.
+    // Only a plain plan that no longer exists (or a genuinely
+    // different route) earns the obstacle search below.
     let plan = null;
     let unknown = false;
-    if (obstacles.length) {
-      const st = {};
-      plan = planPath(mob, nav.target, { ...caps, obstacles, stats: st });
-      unknown = !!(st.capped || st.timedOut);
-    }
-    if (!plan) {
+    {
       const st = {};
       plan = planPath(mob, nav.target, { ...caps, obstacles: nav.avoid ?? undefined, stats: st });
       unknown = !!(st.capped || st.timedOut);
     }
-    if (!plan) {
+    let keepRoute = false;
+    if (plan && sameRoute(nav, routeOf(plan.cells), plan.goal)) {
+      // Nothing new to try. A mob that keeps sliding is still getting
+      // somewhere; a mob that stands still cannot walk this route yet.
+      // The target stays: the route may open later, and the mob must
+      // still arrive.
+      nav.wedged = true;
+      keepRoute = true;
+    }
+    if (!keepRoute) {
+      const obstacles = [...peerObstacles(peers, mob), ...(nav.avoid ?? [])];
+      if (obstacles.length) {
+        const st = {};
+        const p2 = planPath(mob, nav.target, { ...caps, obstacles, stats: st });
+        if (p2) { plan = p2; unknown = !!(st.capped || st.timedOut); }
+      }
+    }
+    if (!keepRoute && !plan) {
       // Unreachable: no route exists now and none can be built. The mob
       // gives the target up — it cannot arrive at what nothing reaches.
       // A capped-out search proves nothing: keep the route (and target)
@@ -2000,15 +2085,9 @@ export function navTick(mob, dt, supported, floating, peers = null) {
         return false;
       }
     }
-    if (plan) {
+    if (!keepRoute && plan) {
       const route = routeOf(plan.cells);
-      if (sameRoute(nav, route, plan.goal)) {
-        // Nothing new to try. A mob that keeps sliding is still getting
-        // somewhere; a mob that stands still cannot walk this route yet.
-        // The target stays: the route may open later, and the mob must
-        // still arrive.
-        nav.wedged = true;
-      }
+      if (sameRoute(nav, route, plan.goal)) nav.wedged = true;
       nav.path = plan.cells;
       nav.points = route.points;
       nav.cum = route.cum;

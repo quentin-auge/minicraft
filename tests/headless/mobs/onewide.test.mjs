@@ -7,8 +7,10 @@ import assert from "node:assert/strict";
 import { STONE, AIR } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import {
-  isOnewideCell, prepareOnewide, onewideMeeting, onewidePeers, onewideYield, onewideGhost, YIELD_T, GHOST_T,
+  isOnewideCell, isOnewideDiagEdge, isOnewideSeamEdge, prepareOnewide, onewideMeeting, onewidePeers, onewideYield, onewideGhost, YIELD_T, GHOST_T,
 } from "../../../src/mobs/onewide.js";
+import { assignNav } from "../../../src/mobs/nav.js";
+import { createTarget } from "../../../src/mobs/targets.js";
 import { peerPenAt, peerStepOk } from "../../../src/mobs/mover.js";
 import { mobMode } from "../../../src/mobs/modes.js";
 import { runScene, makeFarmMob } from "./audit/harness.mjs";
@@ -542,5 +544,650 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
     assert.ok(maxStill <= 150, `${kind}-deadend-stair: no long freeze at the lip (max still ${maxStill} ticks)`);
   }
   console.log("PASS onewide-deadend-stair");
+}
+// --- diagonal rail: corner-touching 1-wide cells ------------------------
+// A diagonal strip of single blocks over lower ground: cells (i,i) touch
+// only at corner points, the lateral cells are one block lower (drop
+// flanks at the datum). The gated diagonal edge (both laterals non-flat,
+// body sweep clear) rails it exactly like a cardinal corridor; solid
+// laterals are a zero-width pinch no edge crosses.
+function diagStripWorld(mode) {
+  resetWorld("over"); setDimension("over");
+  fill(-8, 0, -8, 24, 0, 24, STONE); // outer ground tops y=1
+  for (let i = 0; i < 13; i++) fill(i, 1, i, i, 1, i, STONE); // strip tops y=2
+  if (mode === "solid" || mode === "mixed") {
+    for (let i = 0; i < 12; i++) fill(i + 1, 1, i, i + 1, 2, i, STONE);
+  }
+  if (mode === "solid") {
+    for (let i = 0; i < 12; i++) fill(i, 1, i + 1, i, 2, i + 1, STONE);
+  }
+  if (mode === "flat2x2") {
+    for (let i = 0; i < 12; i++) { fill(i + 1, 1, i, i + 1, 1, i, STONE); fill(i, 1, i + 1, i, 1, i + 1, STONE); }
+  }
+}
+const DIAG_CELLS = Array.from({ length: 13 }, (_, i) => [i, i]);
+{
+  const probe = makeFarmMob("pig", 5.5, 2, 5.5, Math.PI / 4, 1); probe.target = null;
+  diagStripWorld("drop");
+  assert.ok(isOnewideCell(probe, 5, 5), "diag R1: a corner-touching strip cell is 1-wide");
+  assert.ok(isOnewideDiagEdge(probe, 5, 5, 1, 1), "diag R1: the gated diagonal edge exists over drop laterals");
+  assert.ok(!isOnewideCell(probe, 6, 5) && !isOnewideCell(probe, 5, 6), "diag R1: the lateral ground cells are not 1-wide at the strip datum");
+  diagStripWorld("solid");
+  assert.ok(isOnewideCell(probe, 5, 5), "diag R1: a pinched cell still reads 1-wide");
+  assert.ok(!isOnewideDiagEdge(probe, 5, 5, 1, 1), "diag R1: two solid laterals are a pinch — no diagonal edge");
+  diagStripWorld("mixed");
+  assert.ok(!isOnewideDiagEdge(probe, 5, 5, 1, 1), "diag R1: one solid lateral refuses the centre-line sweep");
+  diagStripWorld("flat2x2");
+  assert.ok(!isOnewideCell(probe, 5, 5), "diag R1: a flat 2x2 reads out, diagonal or not");
+  console.log("PASS onewide-diag-r1");
+}
+{
+  // Pinch pair: members either side of a solid corner never meet.
+  carve(DIAG_CELLS);
+  const a = mob("pig", 0.5, 0.5, Math.PI / 4, 51), b = mob("pig", 1.5, 1.5, -3 * Math.PI / 4, 52);
+  for (let t = 0; t < 120; t++) prepareOnewide([a, b], DT);
+  assert.ok(a._onewide && b._onewide, "diag pinch: both bodies are rail members");
+  assert.ok(!onewideMeeting(a, b) && !onewideMeeting(b, a), "diag pinch: no meeting crosses a solid corner");
+  tickN([a], 600, () => {
+    assert.equal(Math.floor(a.pos.x), 0, "diag pinch: the lone body stays in its cell");
+    assert.equal(Math.floor(a.pos.z), 0, "diag pinch: the lone body stays in its cell");
+    assert.ok(!(a.lane && Math.abs(Math.sin(a.lane.axis)) > 0.6 && Math.abs(Math.cos(a.lane.axis)) > 0.6),
+      "diag pinch: no diagonal lane ever engages");
+  });
+  console.log("PASS onewide-diag-pinch");
+}
+{
+  // Lone mob: the diagonal lane engages and paces the strip end to end.
+  diagStripWorld("drop");
+  const m = makeFarmMob("pig", 0.5, 2, 0.5, Math.PI / 4, 7); m.target = null;
+  let sawDiag = false, minS = Infinity, maxS = -Infinity;
+  tickN([m], 1800, () => {
+    if (m.lane && Math.abs(Math.sin(m.lane.axis)) > 0.6 && Math.abs(Math.cos(m.lane.axis)) > 0.6) sawDiag = true;
+    const sNow = (m.pos.x + m.pos.z) / 2;
+    if (Math.abs(m.pos.x - m.pos.z) < 0.75 && sNow > -0.5 && sNow < 13) {
+      // Feet may dip a few cm at a corner point (support narrows to the
+      // two diagonal quadrants there) but never settle to the ground.
+      assert.ok(m.pos.y > 1.5, `diag lone: on the strip line the feet stay on the strip, never the ground (y=${m.pos.y})`);
+      const s = (m.pos.x + m.pos.z) / 2;
+      minS = Math.min(minS, s); maxS = Math.max(maxS, s);
+    }
+  });
+  assert.ok(sawDiag, "diag lone: a diagonal lane axis engaged");
+  assert.ok(maxS > 11, `diag lone: reached the far end (s=${maxS.toFixed(2)})`);
+  assert.ok(minS < 2, `diag lone: paced back to the near end (s=${minS.toFixed(2)})`);
+  console.log("PASS onewide-diag-lone");
+}
+{
+  // File on the diagonal strip: same direction never sidesteps (R6).
+  diagStripWorld("drop");
+  const lead = makeFarmMob("pig", 6.5, 2, 6.5, Math.PI / 4, 41); lead.target = null; lead.speed *= 0.4;
+  const foll = makeFarmMob("cow", 4.4, 2, 4.4, Math.PI / 4, 42); foll.target = null;
+  let file = false, maxOff = 0;
+  tickN([lead, foll], 600, () => {
+    const mt = foll._onewide?.meetings?.get(lead);
+    if (mt?.active && !mt.crossing) file = true;
+    if (Math.hypot(lead.pos.x - foll.pos.x, lead.pos.z - foll.pos.z) < 2.5) maxOff = Math.max(maxOff, Math.abs(foll._lineOff ?? 0));
+  });
+  assert.ok(file, "diag R6: the catch-up opens a file meeting");
+  assert.ok(maxOff < 0.02, `diag R6: a file never sidesteps (offset ${maxOff.toFixed(3)})`);
+  console.log("PASS onewide-diag-file");
+}
+// Pair crossings and crowds on the diagonal strip (real farm tick). The
+// strip is open (drop flanks, lip exits at both ends — like a muret-top
+// rail), so bodies pace and cross on it, then eventually step off the
+// ends; the rigs pin the on-strip behaviour: crossings, no stall, no
+// rock, no merged cores, rail kept while a member.
+function diagRun(n, seed, seconds = 30) {
+  return runScene({ name: `diag-n${n}`, build: (s) => {
+    diagStripWorld("drop");
+    let mobs;
+    if (n === 2) {
+      const a = makeFarmMob("pig", 0.5, 2, 0.5, Math.PI / 4, s * 10 + 1);
+      const b = makeFarmMob("cow", 12.5, 2, 12.5, -3 * Math.PI / 4, s * 10 + 2);
+      mobs = [a, b];
+    } else {
+      mobs = placeOnShape(DIAG_CELLS, 0, 0, n, s);
+      for (const m of mobs) m.pos.y = 2;
+    }
+    for (const m of mobs) { m.target = null; m.wanderT = 1e9; }
+    return { mobs };
+  } }, { seconds, seed });
+}
+for (const seed of [1, 2, 3]) {
+  const r = diagRun(2, seed);
+  const tag = `diag-n2#${seed}`;
+  assert.equal(r.stuck.count, 0, `${tag}: never stuck (${JSON.stringify(r.stuckEps[0] ?? null)})`);
+  assert.equal(r.wallTicks, 0, `${tag}: no body in rock`);
+  assert.equal(r.perMobMin.snaps, 0, `${tag}: no snap`);
+  assert.ok((r.onewide?.crossings ?? 0) >= 1, `${tag}: the pair crosses on the strip (${r.onewide?.crossings})`);
+  assert.ok((r.onewide?.lostRailS ?? 0) < 0.3, `${tag}: members keep their rail (${r.onewide?.lostRailS}s off)`);
+  assert.ok(r.peer.solidCoreMax <= N_CORE, `${tag}: cores never merge outside a ghost pass (${r.peer.solidCoreMax})`);
+  console.log(`PASS onewide-diag-pair#${seed}`);
+}
+for (const [n, seed] of [[3, 1], [3, 2], [5, 1], [5, 2]]) {
+  const r = diagRun(n, seed);
+  const tag = `diag-n${n}#${seed}`;
+  assert.ok(r.stuck.maxS < 2, `${tag}: no stall of 2 s or more (${JSON.stringify(r.stuckEps[0] ?? null)})`);
+  assert.equal(r.wallTicks, 0, `${tag}: no body in rock`);
+  assert.equal(r.perMobMin.snaps, 0, `${tag}: no snap`);
+  assert.ok((r.onewide?.meetings ?? 0) >= 1, `${tag}: the crowd meets on the strip (${r.onewide?.meetings})`);
+  assert.ok(r.peer.solidCoreMax <= N_CORE, `${tag}: cores never merge outside a ghost pass (${r.peer.solidCoreMax})`);
+  assert.ok((r.onewide?.lostRailS ?? 0) < 0.3, `${tag}: members keep their rail (${r.onewide?.lostRailS}s off)`);
+  console.log(`PASS onewide-diag-crowd-n${n}#${seed}`);
+}
+{
+  // Exit: the strip merges into a flat apron at the same datum — the mob
+  // walks the diagonal mouth out and the lane releases there.
+  resetWorld("over"); setDimension("over");
+  fill(-8, 0, -8, 24, 0, 24, STONE);
+  for (let i = 0; i < 6; i++) fill(i, 1, i, i, 1, i, STONE);
+  fill(6, 1, 6, 14, 1, 14, STONE);
+  const m = makeFarmMob("pig", 0.5, 2, 0.5, Math.PI / 4, 21); m.target = null;
+  let reachedApron = false, laneDropped = false;
+  tickN([m], 1800, () => {
+    if (m.pos.x > 8 && m.pos.z > 8 && Math.abs(m.pos.y - 2) < 0.01) reachedApron = true;
+    if (reachedApron && !m.lane) laneDropped = true;
+  });
+  assert.ok(reachedApron, "diag exit: the mob walks out onto the flat apron through the diagonal mouth");
+  assert.ok(laneDropped, "diag exit: the rail releases on the apron");
+  console.log("PASS onewide-diag-exit");
+}
+{
+  // Mixed junction: a cardinal arm leaves a diagonal strip cell — the
+  // pick excludes the entry way and never re-picks inside the lock cell.
+  resetWorld("over"); setDimension("over");
+  fill(-8, 0, -8, 24, 0, 24, STONE);
+  for (let i = 0; i < 13; i++) fill(i, 1, i, i, 1, i, STONE);
+  fill(7, 1, 6, 12, 1, 6, STONE); fill(7, 1, 7, 12, 1, 7, STONE);
+  const m = makeFarmMob("pig", 0.5, 2, 0.5, Math.PI / 4, 31); m.target = null;
+  let sawEastArm = false, maxStill = 0, still = 0, lastCell = "";
+  tickN([m], 3600, () => {
+    const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+    if (Math.floor(m.pos.z) === 6 && Math.floor(m.pos.x) >= 7) sawEastArm = true;
+    if (cell === lastCell) { still++; maxStill = Math.max(maxStill, still); } else { still = 0; lastCell = cell; }
+  });
+  assert.ok(sawEastArm, "diag junction: the cardinal arm off the diagonal junction is taken");
+  assert.ok(maxStill < 120, `diag junction: no cell-long freeze at the junction (${maxStill} ticks)`);
+  console.log("PASS onewide-diag-junction");
+}
+// --- checkerboard: a degree-4 diagonal lattice of 1-wide cells ----------
+// Flat cells on one parity, void on the other: every flat cell touches
+// its four diagonal neighbours corner-to-corner and has no cardinal
+// neighbour at all. The mob must engage a diagonal lane and walk the
+// lattice (every cell a junction: entry excluded, no U-turn), never
+// dropping the lane to a roam the axis-separated drive cannot take.
+function checkerWorld(half = 7) {
+  resetWorld("over"); setDimension("over");
+  for (let x = -half; x <= half; x++) for (let z = -half; z <= half; z++) {
+    if (((x + z) % 2 + 2) % 2 === 0) fill(x, 0, z, x, 1, z, STONE); // flat tops y=2
+  }
+}
+{
+  checkerWorld();
+  const m = makeFarmMob("pig", 0.5, 2, 0.5, 0.7, 11); m.target = null; m.wanderT = 1e9;
+  const seen = new Set();
+  let railTicks = 0, maxStill = 0, still = 0, lastCell = "";
+  tickN([m], 1800, () => {
+    assert.ok(m.pos.y > 1.5, `checker lone: feet stay on the flat cells (y=${m.pos.y})`);
+    const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+    seen.add(cell);
+    if (cell === lastCell) { still++; maxStill = Math.max(maxStill, still); } else { still = 0; lastCell = cell; }
+    if (mobMode(m) === "rail") railTicks++;
+  });
+  assert.ok(railTicks >= 1700, `checker lone: the diagonal lane holds (rail on ${railTicks}/1800 ticks)`);
+  assert.ok(seen.size >= 15, `checker lone: the lattice is walked corner to corner (${seen.size} cells)`);
+  assert.ok(maxStill < 120, `checker lone: no job-long freeze in a cell (${maxStill} ticks)`);
+  console.log("PASS onewide-checker-lone");
+}
+{
+  checkerWorld();
+  const a = makeFarmMob("pig", -5.5, 2, -5.5, Math.PI / 4, 21); a.target = null; a.wanderT = 1e9;
+  const b = makeFarmMob("cow", 5.5, 2, 5.5, -3 * Math.PI / 4, 22); b.target = null; b.wanderT = 1e9;
+  // On a degree-4 lattice a head-on meeting resolves at the junction
+  // cell: the picks diverge onto different branches (a sidestep into a
+  // void corner is refused by footing, so nobody squeezes abreast).
+  // What must hold: the meeting opens, resolves (they separate past
+  // meeting range), and both keep walking the lattice.
+  let meetSeen = false, separated = false;
+  const stills = [0, 0], maxStills = [0, 0], lastCells = ["", ""];
+  const cellsSeen = [new Set(), new Set()];
+  tickN([a, b], 3600, (t) => {
+    for (const [i, m] of [a, b].entries()) {
+      assert.ok(m.pos.y > 1.5, `checker pair: feet stay on the flat cells (y=${m.pos.y})`);
+      const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+      cellsSeen[i].add(cell);
+      if (cell === lastCells[i]) { stills[i]++; maxStills[i] = Math.max(maxStills[i], stills[i]); } else { stills[i] = 0; lastCells[i] = cell; }
+    }
+    if (a._onewide?.meetings?.get(b)?.active) meetSeen = true;
+    if (meetSeen && Math.hypot(a.pos.x - b.pos.x, a.pos.z - b.pos.z) > 3.5) separated = true;
+  });
+  assert.ok(meetSeen, "checker pair: a meeting opens on a shared diagonal");
+  assert.ok(separated, "checker pair: the meeting resolves — the bodies separate past meeting range");
+  assert.ok(Math.max(...maxStills) < 180, `checker pair: no job-long freeze (${maxStills})`);
+  assert.ok(cellsSeen[0].size >= 10 && cellsSeen[1].size >= 10,
+    `checker pair: both keep walking the lattice (${cellsSeen[0].size}/${cellsSeen[1].size} cells)`);
+  console.log("PASS onewide-checker-pair");
+}
+for (const seed of [1, 2]) {
+  const r = runScene({ name: "checker-crowd", build: (s) => {
+    checkerWorld();
+    const spots = [[-4.5, -4.5], [4.5, 4.5], [-4.5, 3.5], [3.5, -4.5]];
+    const mobs = spots.map(([x, z], i) => {
+      const m = makeFarmMob(i % 2 ? "cow" : "pig", x, 2, z, i % 2 ? -3 * Math.PI / 4 : Math.PI / 4, s * 100 + i);
+      m.target = null; m.wanderT = 1e9;
+      return m;
+    });
+    return { mobs };
+  } }, { seconds: 30, seed });
+  const tag = `checker-crowd#${seed}`;
+  assert.ok(r.stuck.maxS < 2, `${tag}: no stall of 2 s or more (${JSON.stringify(r.stuckEps[0] ?? null)})`);
+  assert.equal(r.wallTicks, 0, `${tag}: no body in rock`);
+  assert.equal(r.perMobMin.snaps, 0, `${tag}: no snap`);
+  assert.ok((r.onewide?.meetings ?? 0) >= 1, `${tag}: the crowd meets on the lattice (${r.onewide?.meetings})`);
+  assert.ok(r.peer.solidCoreMax <= N_CORE, `${tag}: cores never merge outside a ghost pass (${r.peer.solidCoreMax})`);
+  assert.ok((r.onewide?.lostRailS ?? 0) < 0.3, `${tag}: members keep their rail (${r.onewide?.lostRailS}s off)`);
+  console.log(`PASS onewide-checker-crowd#${seed}`);
+}
+// --- seam: two wide surfaces touching at a corner point ------------------
+// Platforms A (0..1,0..1) and B (2..3,2..3) at the same datum touch only
+// at the corner point (2,2): the diagonal step (1,1)->(2,2) over it is a
+// gated seam edge (onewide.js seamAt) even though both ends sit inside
+// 2x2 flats. The seam cells are membership cells; engagement stays
+// heading-aligned, so cardinal traffic across a surface stays inert and
+// a diagonal commit crosses on a 1-wide lane.
+function seamWorld(mode) {
+  resetWorld("over"); setDimension("over");
+  fill(0, 0, 0, 1, 1, 1, STONE); // platform A tops y=2
+  fill(2, 0, 2, 3, 1, 3, STONE); // platform B tops y=2
+  if (mode === "drop") { fill(2, 0, 1, 2, 0, 1, STONE); fill(1, 0, 2, 1, 0, 2, STONE); }
+  if (mode === "solid") { fill(2, 1, 1, 2, 2, 1, STONE); fill(1, 1, 2, 1, 2, 2, STONE); }
+}
+{
+  const probe = makeFarmMob("pig", 1.5, 2, 1.5, Math.PI / 4, 1); probe.target = null;
+  seamWorld("void");
+  assert.ok(!isOnewideCell(probe, 1, 1), "seam R1: the platform corner cell is wide, not 1-wide");
+  assert.ok(isOnewideSeamEdge(probe, 1, 1, 1, 1), "seam R1: the corner-touching step is a gated seam edge");
+  seamWorld("drop");
+  assert.ok(isOnewideSeamEdge(probe, 1, 1, 1, 1), "seam R1: drop corners keep the seam");
+  seamWorld("solid");
+  assert.ok(!isOnewideSeamEdge(probe, 1, 1, 1, 1), "seam R1: solid corners pinch the seam shut");
+  // Bigger surfaces: 3x2 against 2x3 touching at one corner point.
+  resetWorld("over"); setDimension("over");
+  fill(0, 0, 0, 2, 1, 1, STONE); fill(3, 0, 2, 4, 1, 4, STONE);
+  const probe2 = makeFarmMob("pig", 2.5, 2, 1.5, Math.PI / 4, 2); probe2.target = null;
+  assert.ok(isOnewideSeamEdge(probe2, 2, 1, 1, 1), "seam R1: any surface sizes seam the same way");
+  console.log("PASS onewide-seam-r1");
+}
+function seamCrossRun(mobSeed = 31) {
+  seamWorld("void");
+  const m = makeFarmMob("pig", 0.5, 2, 0.5, Math.PI / 4, mobSeed);
+  m.target = null; m.wanderT = 1e9;
+  const g = { x: 3.5, y: 2, z: 3.5 };
+  let crossed = -1, railTicks = 0;
+  tickN([m], 1800, (t) => {
+    assert.ok(m.pos.y > 1.5, `seam cross: feet stay on the platforms (y=${m.pos.y})`);
+    if (mobMode(m) === "rail") railTicks++;
+    // Goal-directed heading through the seam (reinstalled whenever the
+    // seam lane is not holding it): the crossing engages heading-aligned.
+    if (mobMode(m) !== "rail") {
+      m.target = g;
+      m.roam = { mode: "commit", heading: Math.atan2(g.x - m.pos.x, g.z - m.pos.z), target: g, tgt: g, t: 0, span: 99, runT: 0 };
+    }
+    if (crossed < 0 && m.pos.x >= 2.5 && m.pos.z >= 2.5) crossed = t;
+  });
+  return { crossed, railTicks };
+}
+{
+  const committed = seamCrossRun();
+  assert.ok(committed.crossed >= 0, "seam cross: a commit through the seam crosses");
+  assert.ok(committed.railTicks > 5, `seam cross: the crossing rides a 1-wide lane (${committed.railTicks} rail ticks)`);
+  console.log("PASS onewide-seam-cross");
+}
+{
+  // Cardinal traffic across the surface corner stays inert: heading
+  // south off the seam cell never engages the diagonal seam lane.
+  seamWorld("void");
+  const m = makeFarmMob("pig", 1.5, 2, 1.5, Math.PI, 51);
+  const g = { x: 1.5, y: 2, z: 0.5 };
+  m.target = g; m.wanderT = 1e9;
+  m.roam = { mode: "commit", heading: Math.PI, target: g, tgt: g, t: 0, span: 99, runT: 0 };
+  let diagLaneTicks = 0, reachedSouth = false;
+  tickN([m], 600, (t) => {
+    // Inertness along the southbound leg: a persistent southbound commit
+    // (reinstalled whenever the lane is not holding it) must never
+    // engage the diagonal seam. The leg ends at the south target; free
+    // wandering after that may legitimately head back northeast.
+    if (!reachedSouth && mobMode(m) !== "rail") {
+      m.target = g;
+      m.roam = { mode: "commit", heading: Math.atan2(g.x - m.pos.x, g.z - m.pos.z), target: g, tgt: g, t: 0, span: 99, runT: 0 };
+    }
+    if (!reachedSouth) {
+      assert.ok(m.pos.x < 2, "seam inert: cardinal traffic never crosses the seam");
+      if (m.lane && Math.abs(Math.sin(m.lane.axis)) > 0.6 && Math.abs(Math.cos(m.lane.axis)) > 0.6) diagLaneTicks++;
+      if (m.pos.z < 0.75) reachedSouth = true;
+    }
+  });
+  assert.ok(reachedSouth, "seam inert: the southbound leg completes");
+  assert.equal(diagLaneTicks, 0, "seam inert: no diagonal lane engages against the heading");
+  console.log("PASS onewide-seam-inert");
+}
+{
+  // Frontal pair on the seam (void corners): commits push both bodies
+  // through the corner point; with no sidestep available (void corners)
+  // the meeting resolves by yield/ghost along the centre line.
+  seamWorld("void");
+  const a = makeFarmMob("pig", 0.5, 2, 0.5, Math.PI / 4, 61);
+  const b = makeFarmMob("cow", 3.5, 2, 3.5, -3 * Math.PI / 4, 62);
+  for (const m of [a, b]) { m.target = null; m.wanderT = 1e9; }
+  const goalA = { x: 3.5, y: 2, z: 3.5 }, goalB = { x: 0.5, y: 2, z: 0.5 };
+  a.target = goalA; a.roam = { mode: "commit", heading: Math.PI / 4, target: goalA, tgt: goalA, t: 0, span: 99, runT: 0 };
+  b.target = goalB; b.roam = { mode: "commit", heading: -3 * Math.PI / 4, target: goalB, tgt: goalB, t: 0, span: 99, runT: 0 };
+  let meetSeen = false, swaps = 0, prevSign = 0;
+  const stills = [0, 0], maxStills = [0, 0], lastCells = ["", ""];
+  tickN([a, b], 1800, () => {
+    for (const [i, m] of [a, b].entries()) {
+      assert.ok(m.pos.y > 1.5, `seam pair: feet stay on the platforms (y=${m.pos.y})`);
+      const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+      if (cell === lastCells[i]) { stills[i]++; maxStills[i] = Math.max(maxStills[i], stills[i]); } else { stills[i] = 0; lastCells[i] = cell; }
+    }
+    if (a._onewide?.meetings?.get(b)?.active) meetSeen = true;
+    const s = Math.sign((a.pos.x + a.pos.z) - (b.pos.x + b.pos.z));
+    if (s !== 0 && prevSign !== 0 && s !== prevSign) swaps++;
+    if (s !== 0) prevSign = s;
+  });
+  assert.ok(meetSeen, "seam pair: a meeting opens on the seam");
+  assert.ok(swaps >= 1, `seam pair: the bodies get past each other (swaps=${swaps})`);
+  assert.ok(Math.max(...maxStills) < 300, `seam pair: no job-long freeze (${maxStills})`);
+  console.log("PASS onewide-seam-pair");
+}
+{
+  // Nav parity, runtime: the planner routes over the seam and the
+  // executor walks it (heading-aligned seam lane), void corners.
+  seamWorld("void");
+  const m = makeFarmMob("pig", 0.5, 2, 0.5, 0, 41);
+  const plan = assignNav(m, createTarget("block", { x: 3, y: 1, z: 3 }));
+  assert.ok(plan, "seam nav: a plan exists across the seam");
+  const cells = plan.cells;
+  const seamStep = cells.some((c, i) => i > 0 && cells[i - 1].x === 1 && cells[i - 1].z === 1 && c.x === 2 && c.z === 2);
+  assert.ok(seamStep, `seam nav: the plan uses the seam step (1,1)->(2,2): ${cells.map((c) => `${c.x},${c.z}`).join(" ")}`);
+  let crossed = -1;
+  tickN([m], 1800, (t) => {
+    assert.ok(m.pos.y > 1.5, `seam nav: feet stay on the platforms (y=${m.pos.y})`);
+    if (crossed < 0 && m.pos.x >= 2 && m.pos.z >= 2 && m.pos.x + m.pos.z > 4.1) crossed = t;
+  });
+  assert.ok(crossed >= 0, "seam nav: the executor walks the planned seam step past the corner point");
+  console.log("PASS onewide-seam-nav");
+}
+{
+  // Wall-follow seam take: a touch ride along platform A's north edge
+  // (pre-latched, pinWallRide) reaches the seam corner cell — the gated
+  // diagonal is a valid exit: the ride converts to a seam lane, crosses
+  // onto B, and releases into B's interior instead of dropping to roam
+  // or grinding the corner.
+  resetWorld("over"); setDimension("over");
+  fill(0, 0, 0, 3, 1, 3, STONE); // platform A tops y=2 over void
+  fill(4, 0, 4, 7, 1, 7, STONE); // platform B tops y=2
+  const m = makeFarmMob("pig", 0.5, 2, 3.5, Math.PI / 2, 71);
+  m.pinWallRide = true; m.wanderT = 1e9; m.target = null;
+  m.lane = { axis: Math.PI / 2, entry: -Math.PI / 2, lockX: 0, lockZ: 3 };
+  m.followLine = {
+    axis: Math.PI / 2, line: 3.5, side: -1, rel: 1,
+    virtual: true, touch: true, fresh: 0, face: 4, t: 0, wallSpan: 99,
+  };
+  m.yaw = Math.PI / 2; m.yawTarget = Math.PI / 2;
+  let seamLane = false, reachedB = false, maxStill = 0, still = 0, lastCell = "";
+  tickN([m], 1800, () => {
+    assert.ok(m.pos.y > 1.5, `seam wallfollow: feet stay on the platforms (y=${m.pos.y})`);
+    if (m.lane && Math.abs(Math.sin(m.lane.axis)) > 0.6 && Math.abs(Math.cos(m.lane.axis)) > 0.6) seamLane = true;
+    const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+    if (cell === lastCell) { still++; maxStill = Math.max(maxStill, still); } else { still = 0; lastCell = cell; }
+    if (m.pos.x >= 5.5 && m.pos.z >= 5.5) reachedB = true;
+  });
+  assert.ok(seamLane, "seam wallfollow: the ride takes the seam as a diagonal lane exit");
+  assert.ok(reachedB, "seam wallfollow: the ride crosses onto B and reaches its interior");
+  assert.ok(maxStill < 180, `seam wallfollow: no job-long freeze at the corner (${maxStill} ticks)`);
+  console.log("PASS onewide-seam-wallfollow");
+}
+{
+  // Through-seam smooth: a goal-directed commit crosses the seam and
+  // keeps going into B's interior — no lane-drop stall, no return trip
+  // across the corner point once crossed.
+  resetWorld("over"); setDimension("over");
+  fill(-4, 0, -4, 12, 0, 12, STONE); // outer ground tops y=1 (drop corners)
+  fill(0, 1, 0, 3, 1, 3, STONE); // platform A tops y=2
+  fill(4, 1, 4, 7, 1, 7, STONE); // platform B tops y=2
+  const m = makeFarmMob("pig", 0.5, 2, 0.5, Math.PI / 4, 81);
+  m.target = null; m.wanderT = 1e9;
+  const g = { x: 7.5, y: 2, z: 7.5 };
+  let reached = false, crossedPoint = false, maxStill = 0, still = 0, lastCell = "";
+  tickN([m], 1800, () => {
+    if (!reached) assert.ok(m.pos.y > 1.5, `seam through: feet stay on the platforms (y=${m.pos.y})`);
+    if (mobMode(m) !== "rail" && !reached) {
+      m.target = g;
+      m.roam = { mode: "commit", heading: Math.atan2(g.x - m.pos.x, g.z - m.pos.z), target: g, tgt: g, t: 0, span: 99, runT: 0 };
+    }
+    const s = (m.pos.x + m.pos.z) / 2;
+    if (s > 4.05) crossedPoint = true;
+    if (crossedPoint && !reached) {
+      assert.ok(s > 3.9, `seam through: no return across the corner point (s=${s.toFixed(2)})`);
+    }
+    const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+    if (cell === lastCell) { still++; maxStill = Math.max(maxStill, still); } else { still = 0; lastCell = cell; }
+    if (m.pos.x >= 6.5 && m.pos.z >= 6.5) reached = true;
+  });
+  assert.ok(reached, "seam through: the commit reaches B's far interior in one flow");
+  assert.ok(maxStill < 180, `seam through: no job-long freeze (${maxStill} ticks)`);
+  console.log("PASS onewide-seam-through");
+}
+{
+  // Seam series: three platforms in a staircase, two seam crossings in
+  // one committed run (chained heading-aligned engagements, no
+  // cooldown stall between seams).
+  resetWorld("over"); setDimension("over");
+  fill(0, 0, 0, 1, 1, 1, STONE);
+  fill(2, 0, 2, 3, 1, 3, STONE);
+  fill(4, 0, 4, 5, 1, 5, STONE);
+  const m = makeFarmMob("pig", 0.5, 2, 0.5, Math.PI / 4, 91);
+  m.target = null; m.wanderT = 1e9;
+  const g = { x: 5.5, y: 2, z: 5.5 };
+  let reachedC = false, maxStill = 0, still = 0, lastCell = "";
+  tickN([m], 3600, () => {
+    assert.ok(m.pos.y > 1.5, `seam series: feet stay on the platforms (y=${m.pos.y})`);
+    if (mobMode(m) !== "rail" && !reachedC) {
+      m.target = g;
+      m.roam = { mode: "commit", heading: Math.atan2(g.x - m.pos.x, g.z - m.pos.z), target: g, tgt: g, t: 0, span: 99, runT: 0 };
+    }
+    const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+    if (cell === lastCell) { still++; maxStill = Math.max(maxStill, still); } else { still = 0; lastCell = cell; }
+    if (m.pos.x >= 4.5 && m.pos.z >= 4.5) reachedC = true;
+  });
+  assert.ok(reachedC, "seam series: both seams cross in one committed run");
+  assert.ok(maxStill < 300, `seam series: no job-long freeze (${maxStill} ticks)`);
+  console.log("PASS onewide-seam-series");
+}
+{
+  // Cardinal traffic across the seam cell stays plain platform traffic
+  // (latent seam membership): walking the edges of the two platforms —
+  // along the north row eastward, up the east column, or away from the
+  // seam cell south/west — never engages the diagonal seam lane, never
+  // diverting onto the other platform, and never stalls at the corner
+  // cell (engage → tunnel-drop → exitMouth-random-heading loop).
+  resetWorld("over"); setDimension("over");
+  fill(-6, 0, -6, 12, 0, 12, STONE); // outer ground tops y=1
+  fill(0, 1, 0, 1, 1, 1, STONE); // platform A tops y=2
+  fill(2, 1, 2, 3, 1, 3, STONE); // platform B tops y=2 (seam (1,1)->(2,2))
+  const cardinalLeg = (label, sx, sz, syaw, tx, tz, arrivedAt, { neverB = false, seed = 31 } = {}) => {
+    const m = makeFarmMob("pig", sx, 2, sz, syaw, seed);
+    m.target = null; m.wanderT = 1e9;
+    const g = { x: tx, y: 2, z: tz };
+    m.target = g;
+    m.roam = { mode: "commit", heading: Math.atan2(tx - sx, tz - sz), target: g, tgt: g, t: 0, span: 99, runT: 0 };
+    let arrived = -1, diagTicks = 0, maxStill = 0, still = 0, lastCell = "";
+    tickN([m], 1200, (t) => {
+      if (arrived >= 0) return;
+      if (neverB) assert.ok(!(m.pos.x >= 2 && m.pos.z >= 2), `${label}: cardinal traffic never enters platform B`);
+      // No diagonal seam lane while still on platform A (past A's edge a
+      // step flight/roam may legitimately cross B's top — not seam business).
+      if (m.pos.x < 2.5 && m.pos.z < 2.5
+        && m.lane && Math.abs(Math.sin(m.lane.axis)) > 0.6 && Math.abs(Math.cos(m.lane.axis)) > 0.6) diagTicks++;
+      const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+      if (cell === lastCell) { still++; maxStill = Math.max(maxStill, still); } else { still = 0; lastCell = cell; }
+      if (arrivedAt(m)) arrived = t;
+    });
+    assert.ok(arrived >= 0, `${label}: the cardinal leg completes (${arrived} ticks)`);
+    assert.equal(diagTicks, 0, `${label}: no diagonal seam lane ever engages against the heading`);
+    assert.ok(maxStill < 180, `${label}: no job-long freeze on the edge (${maxStill} ticks)`);
+  };
+  cardinalLeg("seam-edge east-north", 0.5, 1.5, Math.PI / 2, 4.5, 1.5,
+    (m) => m.pos.x > 2.5 && m.pos.y < 1.5);
+  cardinalLeg("seam-edge north-east", 1.5, 0.5, 0, 1.5, 4.5,
+    (m) => m.pos.z > 2.5 && m.pos.y < 1.5);
+  // Departures from the seam cell itself: a cardinal heading away from
+  // the seam leaves the cell that way within a couple of seconds, with
+  // no diagonal lane ever engaging (the old behaviour engaged, tunnel-
+  // dropped, and exitMouth-randomized the heading from the seam cell).
+  const seamDeparture = (label, syaw, tx, tz, leftCell) => {
+    const m = makeFarmMob("pig", 1.5, 2, 1.5, syaw, 31);
+    m.target = null; m.wanderT = 1e9;
+    const g = { x: tx, y: 2, z: tz };
+    m.target = g;
+    m.roam = { mode: "commit", heading: syaw, target: g, tgt: g, t: 0, span: 99, runT: 0 };
+    let diagTicks = 0, left = false;
+    tickN([m], 180, () => {
+      if (m.lane && Math.abs(Math.sin(m.lane.axis)) > 0.6 && Math.abs(Math.cos(m.lane.axis)) > 0.6) diagTicks++;
+      if (leftCell(m)) left = true;
+    });
+    assert.equal(diagTicks, 0, `${label}: no diagonal seam lane engages against the heading`);
+    assert.ok(left, `${label}: the mob leaves the seam cell toward its heading`);
+  };
+  seamDeparture("seam-edge south-from-seam", Math.PI, 1.5, -1.5,
+    (m) => Math.floor(m.pos.z) < 1);
+  seamDeparture("seam-edge west-from-seam", -Math.PI / 2, -1.5, 1.5,
+    (m) => Math.floor(m.pos.x) < 1);
+  console.log("PASS onewide-seam-cardinal-edges");
+}
+{
+  // Corner point: a diagonal commit whose target is the far seam cell
+  // centre itself crosses the corner point without a long freeze there
+  // (heading-aligned engage, or the stall-triggered seam engage once
+  // the axis-separated drive refuses both axes at the point).
+  seamWorld("void");
+  const m = makeFarmMob("pig", 0.5, 2, 0.5, Math.PI / 4, 31);
+  m.target = null; m.wanderT = 1e9;
+  const g = { x: 2.5, y: 2, z: 2.5 };
+  m.target = g;
+  m.roam = { mode: "commit", heading: Math.PI / 4, target: g, tgt: g, t: 0, span: 99, runT: 0 };
+  let arrived = -1, maxStill = 0, still = 0, lastCell = "";
+  tickN([m], 900, (t) => {
+    assert.ok(m.pos.y > 1.5, `seam corner: feet stay on the platforms (y=${m.pos.y})`);
+    const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+    if (cell === lastCell) { still++; maxStill = Math.max(maxStill, still); } else { still = 0; lastCell = cell; }
+    if (arrived < 0 && Math.hypot(m.pos.x - g.x, m.pos.z - g.z) < 0.8) arrived = t;
+  });
+  assert.ok(arrived >= 0, "seam corner: the far seam cell centre is reached");
+  assert.ok(maxStill < 180, `seam corner: no long freeze at the corner point (${maxStill} ticks)`);
+  console.log("PASS onewide-seam-corner");
+}
+{
+  // Edge freeze (lane-less, natural coat): a mob standing off-datum at a
+  // platform rim (footprint straddling the void/drop cells) froze with
+  // no commit ever installing — shortStride measured a zero run in
+  // every direction (its datum predicate read the start pose itself)
+  // and the stillness clock never ran without a target. Both fixed:
+  // shortStride rides groundStepOk (off-datum walks out freely) and
+  // stallTick accrues stillness targetlessly. Spawned exactly on that
+  // frozen pose (void and ground variants), natural wander only.
+  for (const ground of [false, true]) {
+    resetWorld("over"); setDimension("over");
+    if (ground) fill(-6, 0, -6, 12, 0, 12, STONE);
+    fill(0, 1, 0, 1, 1, 1, STONE); fill(2, 1, 2, 3, 1, 3, STONE);
+    const m = makeFarmMob("pig", 0.98, 2, 1.82, -1.97, 31);
+    let leftCell = -1, maxStill = 0, still = 0, lastCell = "";
+    tickN([m], 1800, (t) => {
+      const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+      if (cell === lastCell) { still++; maxStill = Math.max(maxStill, still); } else { still = 0; lastCell = cell; }
+      if (leftCell < 0 && cell !== "0,1") leftCell = t;
+    });
+    const tag = ground ? "edge-freeze ground" : "edge-freeze void";
+    assert.ok(leftCell >= 0 && leftCell < 300, `${tag}: the frozen edge pose unfreezes promptly (${leftCell} ticks)`);
+    assert.ok(maxStill < 180, `${tag}: no long stall anywhere on the squares (${maxStill} ticks)`);
+  }
+  // Natural wander across both squares (void): no edge stall anywhere,
+  // and the seam keeps being used (crossings keep happening).
+  resetWorld("over"); setDimension("over");
+  fill(0, 1, 0, 1, 1, 1, STONE); fill(2, 1, 2, 3, 1, 3, STONE);
+  const m = makeFarmMob("pig", 0.5, 2, 0.5, 0.7, 31);
+  let crossings = 0, prevS = Math.sign((m.pos.x + m.pos.z) / 2 - 2), maxStill = 0, still = 0, lastCell = "";
+  tickN([m], 1800, () => {
+    const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+    if (cell === lastCell) { still++; maxStill = Math.max(maxStill, still); } else { still = 0; lastCell = cell; }
+    const s = Math.sign((m.pos.x + m.pos.z) / 2 - 2);
+    if (s && prevS && s !== prevS) crossings++;
+    if (s) prevS = s;
+  });
+  assert.ok(maxStill < 180, `edge-freeze natural: no long stall on the squares (${maxStill} ticks)`);
+  assert.ok(crossings >= 3, `edge-freeze natural: the seam keeps being crossed (${crossings})`);
+  console.log("PASS onewide-edge-freeze");
+}
+{
+  // Rim pose on LOWER ground (not void): footprint straddling the
+  // platform edge over the lower tread — off-datum at the start pose,
+  // so datum-gated runs measure zero in every direction (the void-only
+  // walk-out does not cover this). Spawned exactly on that pose with a
+  // heading into the rim: must unfreeze promptly via the walk-out.
+  resetWorld("over"); setDimension("over");
+  fill(-6, 0, -6, 12, 0, 12, STONE);
+  fill(0, 1, 0, 1, 1, 1, STONE); fill(2, 1, 2, 3, 1, 3, STONE);
+  const m = makeFarmMob("pig", 0.98, 2, 1.95, -1.97, 31);
+  let leftCell = -1, maxStill = 0, still = 0, lastCell = "";
+  tickN([m], 1800, (t) => {
+    const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+    if (cell === lastCell) { still++; maxStill = Math.max(maxStill, still); } else { still = 0; lastCell = cell; }
+    if (leftCell < 0 && cell !== "0,1") leftCell = t;
+  });
+  assert.ok(leftCell >= 0 && leftCell < 60, `edge-rim ground: the rim pose unfreezes promptly (${leftCell} ticks)`);
+  assert.ok(maxStill < 180, `edge-rim ground: no long stall anywhere (${maxStill} ticks)`);
+  console.log("PASS onewide-edge-rim-ground");
+}
+{
+  // Herd nav on the two-squares seam patch (ground below, as in game):
+  // four mobs nav simultaneously to opposite corners — forecast deals
+  // must not bend a nav-latched mob off its planned line (the old
+  // failure: bend off-route at the spawn corner, press-clock replan
+  // onto a ground detour, shadow lost, give-up before arrival), and
+  // meetings at the seam point must resolve without U-turn loops.
+  resetWorld("over"); setDimension("over");
+  fill(-6, 0, -6, 12, 0, 12, STONE);
+  fill(0, 1, 0, 1, 1, 1, STONE); fill(2, 1, 2, 3, 1, 3, STONE);
+  const defs = [
+    ["pig", 0.5, 0.5, 3, 3, 101], ["cow", 3.5, 3.5, 0, 0, 102],
+    ["pig", 0.5, 1.5, 3, 2, 103], ["cow", 2.5, 3.5, 1, 0, 104],
+  ];
+  const mobs = defs.map(([kind, sx, sz, tx, tz, seed]) => {
+    const m = makeFarmMob(kind, sx, 2, sz, Math.atan2((tx + 0.5) - sx, (tz + 0.5) - sz), seed);
+    assert.ok(assignNav(m, createTarget("block", { x: tx, y: 1, z: tz })), "herd nav: a plan exists for every mob");
+    return m;
+  });
+  const st = mobs.map(() => ({ arrived: -1, giveUp: -1, reversals: 0, prevAxis: null }));
+  tickN(mobs, 3600, (t) => {
+    mobs.forEach((m, i) => {
+      const s = st[i], tx = defs[i][3] + 0.5, tz = defs[i][4] + 0.5;
+      if (s.arrived < 0 && Math.hypot(m.pos.x - tx, m.pos.z - tz) < 0.8 && Math.abs(m.pos.y - 2) < 0.5) s.arrived = t;
+      if (s.giveUp < 0 && !m.nav && s.arrived < 0) s.giveUp = t;
+      if (m.lane) {
+        if (s.prevAxis != null) {
+          const d = Math.abs(((m.lane.axis - s.prevAxis) % (2 * Math.PI) + 3 * Math.PI) % (2 * Math.PI) - Math.PI);
+          if (d > 2.5) s.reversals++;
+        }
+        s.prevAxis = m.lane.axis;
+      }
+    });
+  });
+  mobs.forEach((m, i) => {
+    assert.ok(st[i].arrived >= 0, `herd nav mob${i}: arrives at its corner (giveUp=${st[i].giveUp})`);
+    assert.ok(st[i].giveUp < 0, `herd nav mob${i}: nav never gives up before arrival`);
+    assert.ok(st[i].reversals <= 3, `herd nav mob${i}: no U-turn loops (${st[i].reversals} reversals)`);
+  });
+  console.log("PASS onewide-herd-nav");
 }
 console.log("onewide.test.mjs: ALL PASS");

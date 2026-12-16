@@ -10,7 +10,7 @@ import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles, floatTargetY } from "../../../src/mobs/livestock.js";
 import { planPath } from "../../../src/mobs/nav.js";
 import { stanceEdge, neighborEdges } from "../../../src/mobs/moves.js";
-import { shoreExitTarget } from "../../../src/mobs/step.js";
+import { shoreExitTarget, segmentWalkable } from "../../../src/mobs/step.js";
 import { scanStep } from "../../../src/mobs/stairs.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { liquidColumnSurfaceAt } from "../../../src/mobs/liquidcolumn.js";
@@ -266,6 +266,50 @@ for (const by of [1, 3, 4]) {
   assert.equal(navCellPose(wet, "cube").py, 4.5,
     "lid-eligibility: the volumetric draw glues to the ceiling cell (surface 5), not the feet cell");
   console.log("PASS lid-eligibility");
+}
+
+// --- seam edges: flat diagonal between wide surfaces over void/drop -----
+// Two 2x2 platforms touching at one corner point: the planner offers the
+// seam step (1,1)->(2,2) with NO orthogonal stances (void corners) or
+// with drop corners, refuses it over solid corners (the sweep), and
+// segmentWalkable accepts the exact corner-point sample (footprint
+// carried by the diagonal quadrants) while still refusing solid corners.
+{
+  const build = (mode) => {
+    resetWorld("over");
+    setDimension("over");
+    for (let x = 0; x <= 1; x++) for (let z = 0; z <= 1; z++) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
+    for (let x = 2; x <= 3; x++) for (let z = 2; z <= 3; z++) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
+    if (mode === "drop") { setBlock(2, 0, 1, STONE); setBlock(1, 0, 2, STONE); }
+    if (mode === "solid") { for (const [x, z] of [[2, 1], [1, 2]]) { setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); } }
+  };
+  const from = { x: 1, y: 2, z: 1, wet: false, surface: null };
+  build("void");
+  const mobV = makeMob(1.5, 2, 1.5);
+  const ctxV = { mob: mobV, canFloat: false, maxDrop: 1 };
+  assert.ok(neighborEdges(ctxV, from).some((e) => e.x === 2 && e.z === 2 && e.y === 2),
+    "seam: neighborEdges offers the corner step over void corners");
+  const pV = planPath(mobV, createTarget("block", { x: 3, y: 1, z: 3 }), { capabilities: FLOAT_CAPS });
+  assert.ok(pV && pV.cells.some((c, i) => i > 0 && pV.cells[i - 1].x === 1 && pV.cells[i - 1].z === 1 && c.x === 2 && c.z === 2),
+    `seam: the plan crosses (1,1)->(2,2), got ${JSON.stringify(pV?.cells)}`);
+  build("drop");
+  const mobD = makeMob(1.5, 2, 1.5);
+  assert.ok(neighborEdges({ mob: mobD, canFloat: false, maxDrop: 1 }, from).some((e) => e.x === 2 && e.z === 2 && e.y === 2),
+    "seam: neighborEdges offers the corner step over drop corners");
+  build("solid");
+  const mobS = makeMob(1.5, 2, 1.5);
+  assert.ok(!neighborEdges({ mob: mobS, canFloat: false, maxDrop: 1 }, from).some((e) => e.x === 2 && e.z === 2),
+    "seam: solid corners pinch the step shut");
+  // segmentWalkable: exact corner-point sample on a SE seam (0.5m steps
+  // land on (2,1), the void corner cell) is carried by the quadrants.
+  resetWorld("over");
+  setDimension("over");
+  for (const [x, z] of [[1, 1], [2, 0]]) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
+  const mobW = makeMob(1.8, 2, 1.2);
+  assert.ok(segmentWalkable(mobW, 1.8, 1.2, 2.2, 0.8), "seam: segmentWalkable accepts the corner-point sample");
+  setBlock(2, 2, 1, STONE); setBlock(2, 1, 1, STONE);
+  assert.ok(!segmentWalkable(mobW, 1.8, 1.2, 2.2, 0.8), "seam: segmentWalkable refuses a solid corner cell");
+  console.log("PASS seam-edges");
 }
 
 console.log("move-parity.test.mjs: ALL PASS");
