@@ -207,6 +207,35 @@ export function isOnewideSeamEdge(mob, ax, az, dx, dz) {
   return makeOnewideCell(mob).seamAt(ax, az, dx, dz);
 }
 
+// Seam-point episode lock: engaging or crossing a gated diagonal
+// seam locks its corner point for this mob until it strays
+// SEAM_LOCK_R cells from the point. Two raised pads touching at a
+// corner otherwise ping-pong the mob across the seam forever
+// (pad-locked wander picks only pad targets, each crossing re-deals
+// the next one back) — the lock forces the detour around the pads
+// instead. Relocations clear it with the step memory (stairs.js).
+export const SEAM_LOCK_R = 6;
+// Travel release: on worlds smaller than the radius (two 2x2
+// squares over void — the seam is the only way out), straying is
+// impossible, so enough travelled distance also ends the episode.
+export const SEAM_LOCK_TRAVEL = 16;
+export function seamPoint(cx, cz, sx, sz) {
+  return { x: Math.min(cx, cx + sx) + 1, z: Math.min(cz, cz + sz) + 1 };
+}
+export function lockSeamPoint(mob, px, pz) {
+  mob._seamLock = { x: px, z: pz, travel: mob._seamTravel ?? 0 };
+}
+export function seamLocked(mob, px, pz) {
+  const lock = mob._seamLock;
+  if (!lock) return false;
+  if (Math.hypot(mob.pos.x - lock.x, mob.pos.z - lock.z) > SEAM_LOCK_R ||
+    (mob._seamTravel ?? 0) - (lock.travel ?? 0) >= SEAM_LOCK_TRAVEL) {
+    mob._seamLock = null;
+    return false;
+  }
+  return lock.x === px && lock.z === pz;
+}
+
 const censusCache = new Map();
 
 // Closed rail census: the connected 1-wide cells around the mob form an

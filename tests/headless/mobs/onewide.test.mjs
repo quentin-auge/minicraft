@@ -365,7 +365,9 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
     tickN([m], 3600, (t) => {
       if (firstStep < 0 && m.roam?.step === true) {
         firstStep = t;
-        clearedAtTake = (m._ledgeSeen?.size ?? 0) === 0 && (m._visits?.length ?? 0) === 0;
+        // At the install the crossing is only armed (counters kept);
+        // the settle on the landing forgets the whole episode.
+        clearedAtTake = [...(m._ledgeSeen?.values() ?? [])].some((r) => r.pending != null);
       }
       if (m.pos.y > 1.05 && m.pos.y < 1.95) climbModes.add(mobMode(m));
       const cx = Math.floor(m.pos.x), cz = Math.floor(m.pos.z);
@@ -378,15 +380,112 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
     return { firstStep, clearedAtTake };
   };
   const p1 = phase("first");
-  assert.ok(p1.clearedAtTake, "trench-putback first: the exit forgets all remembered lips and visits");
+  assert.ok(p1.clearedAtTake, "trench-putback first: the exit arms its crossing (episode forgotten at settle)");
   m.pos.x = 0.5; m.pos.y = 1; m.pos.z = 0.5;
   m.vel.x = 0; m.vel.y = 0; m.vel.z = 0;
   m.lane = null; m.roam = null; m.followLine = null;
   m.yaw = Math.PI / 2; m.yawTarget = Math.PI / 2; m.stuckT = 0;
   const p2 = phase("put-back");
   assert.ok(p2.firstStep > 30, `trench-putback put-back: no stale-memory instant re-take (first step @${p2.firstStep})`);
-  assert.ok(p2.clearedAtTake, "trench-putback put-back: the second exit forgets again");
+  assert.ok(p2.clearedAtTake, "trench-putback put-back: the second exit arms again");
   console.log("PASS onewide-trench-putback");
+}
+// --- trench middle exit only: a long 1-wide trench whose ends are
+// walled +2 and whose side rims are walled +2 everywhere except one
+// north gap mid-trench. Lip visits accumulate at the gap's lip cell
+// on every pass; the exit installs there, never at an end.
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-30, 0, -30, 32, 1, 30, STONE); // ground tops y=2
+  fill(0, 1, 0, 9, 1, 0, AIR); // trench bottoms y=1, x=0..9
+  fill(-1, 2, 0, -1, 2, 0, STONE); // west end wall tops y=3
+  fill(10, 2, 0, 10, 2, 0, STONE); // east end wall tops y=3
+  fill(0, 2, -1, 4, 2, -1, STONE); // north rim walls y=3 west of the gap
+  fill(6, 2, -1, 9, 2, -1, STONE); // north rim walls y=3 east of the gap
+  fill(0, 2, 1, 9, 2, 1, STONE); // south rim walls y=3 everywhere
+  const m = mob("pig", 0.5, 0.5, Math.PI / 2, 77);
+  let firstTarget = null, firstLip = null, escaped = false;
+  tickN([m], 5400, (t) => {
+    if (firstTarget == null && m.roam?.step === true) {
+      firstTarget = { x: m.target?.x, z: m.target?.z };
+      firstLip = { x: Math.floor(m.pos.x), z: Math.floor(m.pos.z) };
+    }
+    const cx = Math.floor(m.pos.x), cz = Math.floor(m.pos.z);
+    if (Math.abs(m.pos.y - 2) < 0.1 && !(cx >= 0 && cx <= 9 && cz === 0)) escaped = true;
+  });
+  assert.ok(firstTarget != null, "trench-middle: a step commit installs out of the trench");
+  assert.ok(firstTarget.z === -0.5 && firstTarget.x === 5.5 && firstLip.x === 5 && firstLip.z === 0,
+    `trench-middle: the exit is the mid-trench north gap taken cardinally (target ${firstTarget.x},${firstTarget.z} from lip ${firstLip.x},${firstLip.z})`);
+  assert.ok(escaped, "trench-middle: the mob climbs out through the gap");
+  console.log("PASS onewide-trench-middle-exit");
+}
+// --- trench-5 straight exit: a lone mob pacing a straight 5-cell
+// trench (ends and sides all open) exits straight out an end —
+// approach-relative tier 0 — never a side diagonal taken mid-turn
+// at a lane head, and never a side exit while the straight end
+// edge was visited within the deferral window.
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-30, 0, -30, 32, 1, 30, STONE); // ground tops y=2
+  fill(0, 1, 0, 4, 1, 0, AIR); // trench bottoms y=1, x=0..4
+  const m = mob("pig", 0.5, 0.5, Math.PI / 2, 91);
+  let firstTarget = null, escaped = false;
+  tickN([m], 5400, (t) => {
+    if (firstTarget == null && m.roam?.step === true) firstTarget = { x: m.target?.x, z: m.target?.z };
+    const cx = Math.floor(m.pos.x), cz = Math.floor(m.pos.z);
+    if (Math.abs(m.pos.y - 2) < 0.1 && !(cx >= 0 && cx <= 4 && cz === 0)) escaped = true;
+  });
+  assert.ok(firstTarget != null, "trench5-straight: a step commit installs out of the trench");
+  assert.ok(firstTarget.z === 0.5 && (firstTarget.x === -0.5 || firstTarget.x === 5.5),
+    `trench5-straight: the first exit is straight out an end (target ${firstTarget.x},${firstTarget.z})`);
+  assert.ok(escaped, "trench5-straight: the mob steps out to rim level");
+  console.log("PASS onewide-trench5-straight");
+}
+// --- trench-5 straight, mid spawn: spawned in the middle cell
+// having never visited either end, the first exit is still straight
+// out an end — the wide-scan deferral sees the end edge ahead
+// (unvisited) and holds the side exits until the mob gets there.
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-30, 0, -30, 32, 1, 30, STONE); // ground tops y=2
+  fill(0, 1, 0, 4, 1, 0, AIR); // trench bottoms y=1, x=0..4
+  const m = mob("pig", 2.5, 0.5, Math.PI / 2, 92);
+  let firstTarget = null, escaped = false;
+  tickN([m], 5400, (t) => {
+    if (firstTarget == null && m.roam?.step === true) firstTarget = { x: m.target?.x, z: m.target?.z };
+    const cx = Math.floor(m.pos.x), cz = Math.floor(m.pos.z);
+    if (Math.abs(m.pos.y - 2) < 0.1 && !(cx >= 0 && cx <= 4 && cz === 0)) escaped = true;
+  });
+  assert.ok(firstTarget != null, "trench5-mid: a step commit installs out of the trench");
+  assert.ok(firstTarget.z === 0.5 && (firstTarget.x === -0.5 || firstTarget.x === 5.5),
+    `trench5-mid: the first exit is straight out an end (target ${firstTarget.x},${firstTarget.z})`);
+  assert.ok(escaped, "trench5-mid: the mob steps out to rim level");
+  console.log("PASS onewide-trench5-mid-spawn");
+}
+// --- trench-5 straight, cow: the long nose turns at lane heads in
+// the penultimate cell — the straight end edge counts and installs
+// from there (virtual lip), so the cow still exits straight, in
+// the middle-of-trench sides are never taken first.
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-30, 0, -30, 32, 1, 30, STONE); // ground tops y=2
+  fill(0, 1, 0, 4, 1, 0, AIR); // trench bottoms y=1, x=0..4
+  const m = mob("cow", 0.5, 0.5, Math.PI / 2, 93);
+  let firstTarget = null, escaped = false;
+  tickN([m], 5400, (t) => {
+    if (firstTarget == null && m.roam?.step === true) firstTarget = { x: m.target?.x, z: m.target?.z };
+    const cx = Math.floor(m.pos.x), cz = Math.floor(m.pos.z);
+    if (Math.abs(m.pos.y - 2) < 0.1 && !(cx >= 0 && cx <= 4 && cz === 0)) escaped = true;
+  });
+  assert.ok(firstTarget != null, "trench5-cow: a step commit installs out of the trench");
+  assert.ok(firstTarget.z === 0.5 && (firstTarget.x === -0.5 || firstTarget.x === 5.5),
+    `trench5-cow: the first exit is straight out an end (target ${firstTarget.x},${firstTarget.z})`);
+  assert.ok(escaped, "trench5-cow: the mob steps out to rim level");
+  console.log("PASS onewide-trench5-cow");
 }
 // --- R1 flat: a drop of any depth reads as a flank (no maxDrop rule in
 // the topology), so muret tops and wall+drop strips are 1-wide exactly
@@ -712,6 +811,49 @@ for (const [n, seed] of [[3, 1], [3, 2], [5, 1], [5, 2]]) {
   assert.ok(sawEastArm, "diag junction: the cardinal arm off the diagonal junction is taken");
   assert.ok(maxStill < 120, `diag junction: no cell-long freeze at the junction (${maxStill} ticks)`);
   console.log("PASS onewide-diag-junction");
+}
+// --- corner-touch pads: two raised 3x3 pads touching diagonally at a
+// corner point. A mob shuttling far targets across the corner must
+// cross the seam/a pad face once, then detour around the pads on
+// the ground — never circle the contact point climbing/descending
+// the faces around it forever (seam-point episode lock + door
+// corner-cycle guard + planner seam filter).
+{
+  resetWorld("over"); setDimension("over");
+  fill(-8, 0, -8, 24, 0, 24, STONE); // ground tops y=1
+  fill(0, 1, 0, 2, 1, 2, STONE); // pad A tops y=2
+  fill(3, 1, 3, 5, 1, 5, STONE); // pad B tops y=2, diagonal touch at (3,3)
+  const m = mob("pig", -1.5, -1.5, Math.PI / 4, 31);
+  const altFar = (mm) => {
+    const ne = mm.pos.x > 6 && mm.pos.z > 6;
+    const sw = mm.pos.x < -3 && mm.pos.z < -3;
+    if (!mm.target) mm.target = (mm.pos.x > 3 && mm.pos.z > 3) ? { x: -4.5, z: -4.5 } : { x: 9.5, z: 9.5 };
+    else if (ne) mm.target = { x: -4.5, z: -4.5 };
+    else if (sw) mm.target = { x: 9.5, z: 9.5 };
+    return mm.target;
+  };
+  let seamCrossings = 0, upDown = 0, lastYs = 0, lastCell = "", reachedNE = false, reachedSW = false;
+  for (let t = 0; t < 3600; t++) {
+    m._peerIdx = 0;
+    const grid = buildMobGrid([m], 3);
+    planGroup([m], DT, grid);
+    tickFarmMob(m, DT, altFar, m.rand, [m], grid);
+    separateFarmMobs([m], grid);
+    const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`;
+    if (cell !== lastCell) {
+      if ((lastCell === "2,2" && cell === "3,3") || (lastCell === "3,3" && cell === "2,2")) seamCrossings++;
+      lastCell = cell;
+    }
+    const ys = m.pos.y > 1.5 ? 1 : 0;
+    if (lastYs !== 0 && ys !== lastYs) upDown++;
+    if (ys !== lastYs) lastYs = ys;
+    if (m.pos.x > 6 && m.pos.z > 6) reachedNE = true;
+    if (m.pos.x < -3 && m.pos.z < -3) reachedSW = true;
+  }
+  assert.ok(reachedNE && reachedSW, "corner-loop: the mob shuttles across the corner both ways");
+  assert.ok(seamCrossings <= 2, `corner-loop: the seam point is not ping-ponged (crossings=${seamCrossings})`);
+  assert.ok(upDown <= 6, `corner-loop: no up/down circling around the contact edge (upDown=${upDown})`);
+  console.log("PASS onewide-corner-loop");
 }
 // --- checkerboard: a degree-4 diagonal lattice of 1-wide cells ----------
 // Flat cells on one parity, void on the other: every flat cell touches

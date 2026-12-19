@@ -244,9 +244,18 @@ function pinCommit(mob, heading, target) {
 // tickFarmMob commit stalls at the seam corner point axis-separated.
 // Legacy scenes keep the bare drive (their primitives need no forecast).
 function driveFree(mob, goalStance, maxTicks, farmTick = false) {
-  const heading = Math.atan2((goalStance.x + 0.5) - mob.pos.x, (goalStance.z + 0.5) - mob.pos.z);
-  pinCommit(mob, heading, { x: goalStance.x + 0.5, z: goalStance.z + 0.5 });
+  // Capability, not policy: the free verdict drives each edge
+  // deliberately (pinned commits per waypoint below); how long a
+  // free roamer presses a step face is stairs.test.mjs's business.
+  const goalPt = { x: goalStance.x + 0.5, z: goalStance.z + 0.5 };
   for (let t = 0; t < maxTicks; t++) {
+    // A directed walker re-aims at the goal every tick (outside a
+    // step commit): a datum refusal abort hands the tick to decide,
+    // and the encounter door then takes the step from the re-aimed
+    // face after counted lip visits (dwell while pressed).
+    if (!mob.roam?.step) {
+      pinCommit(mob, Math.atan2(goalPt.x - mob.pos.x, goalPt.z - mob.pos.z), goalPt);
+    }
     if (farmTick) {
       mob._peerIdx = 0;
       const grid = buildMobGrid([mob], 3);

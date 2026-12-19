@@ -26,7 +26,7 @@ import {
 import { commitOwnsLevel } from "./arbiter.js";
 import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
-import { onewidePeers } from "./onewide.js";
+import { onewidePeers, isOnewideSeamEdge, seamPoint, seamLocked } from "./onewide.js";
 import { WALL_ALLOW } from "./collide.js";
 import { offerLevelChange, chainStepCommit, updateStepVia, isStepCommit, driveLockedStair, noteLedgeFailure, STEP_STALL_T, VIA_LEAVE_DROP } from "./stairs.js";
 
@@ -1104,7 +1104,21 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
       || (c.via != null && mob.pos.y >= c.viaY - VIA_LEAVE_DROP);
     const base = makeStepOk(mob, supported, floating, mob.nose.along, mob.yaw, 0, shrink,
       isStepCommit(mob) || latched === true, edge, c.entry === true ? SOFT_NOSE_GRACE : null);
-    const inner = blocked ? (nx, nz) => base(nx, nz) && !blocked(nx, nz) : base;
+    const inner0 = blocked ? (nx, nz) => base(nx, nz) && !blocked(nx, nz) : base;
+    // Seam-point lock (onewide.js): an ordinary commit never
+    // re-crosses a corner point it just crossed within the episode
+    // radius — pads touching at a corner would otherwise ping-pong
+    // the mob across the seam (and up/down its faces) in a loop.
+    // Step/nav/planned crossings are exempt: they own their routes.
+    const inner = (isStepCommit(mob) || latched === true) ? inner0 : (nx, nz) => {
+      const fx = Math.floor(mob.pos.x), fz = Math.floor(mob.pos.z);
+      const dx = Math.floor(nx) - fx, dz = Math.floor(nz) - fz;
+      if (dx && dz && isOnewideSeamEdge(mob, fx, fz, dx, dz)) {
+        const pt = seamPoint(fx, fz, dx, dz);
+        if (seamLocked(mob, pt.x, pt.z)) return false;
+      }
+      return inner0(nx, nz);
+    };
     // Ground gate (ordinary commits only — arbiter commitOwnsLevel owns
     // the list): the footprint stays datum-flat, so the mob turns before
     // a lip instead of straddling it. A refusal aborts the commit the

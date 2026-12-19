@@ -11,6 +11,7 @@ import { progressTick, holdProgress, unstick } from "./unstick.js";
 import {
   onewidePoseOk, onewideSide, onewideSense, onewidePeers, isOnewidePeer, onewideMeeting,
   onewideCrossingPeer, onewideOwns, onewideGhost, onewideRailAxis, onewideMeetingLive,
+  seamPoint, seamLocked, lockSeamPoint,
 } from "./onewide.js";
 import { FARM_WALK_DIVISOR } from "./livestock.js";
 import {
@@ -31,7 +32,7 @@ import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
 import { navTick, navShadow, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, plannedFallLanding, navAheadCell, navEntryCell, navGoalPoint, navCurrentCell } from "./nav.js";
-import { offerLevelChange, isStepCommit, driveLockedStair, updateStepVia, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, STEP_ENCOUNTER_TURN } from "./stairs.js";
+import { offerLevelChange, isStepCommit, driveLockedStair, updateStepVia, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, cornerCycleBlocked, STEP_ENCOUNTER_TURN } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
 import {
   aabbIntersectsSolid, noseHitsSolid, noseOverDrop, hasSupport,
@@ -1522,7 +1523,11 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
       if (diag != null) { axis = diag; [sx, sz] = stepVec(axis); }
     }
     if (!(seamOnly && !(sx && sz))) {
-      mob.lane = {axis, entry: oppositeWind(axis), lockX: null, lockZ: null};
+      const pt = (sx && sz) ? seamPoint(cx, cz, sx, sz) : null;
+      if (!pt || !seamLocked(mob, pt.x, pt.z)) {
+        mob.lane = {axis, entry: oppositeWind(axis), lockX: null, lockZ: null};
+        if (pt) lockSeamPoint(mob, pt.x, pt.z);
+      }
     }
   }
   // A one-cell jog can enter its next corner before the old lock expires.
@@ -1822,6 +1827,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
       }
       dropFollowLine(mob);
       mob.lane = { axis: seamAxis, entry: oppositeWind(seamAxis), lockX: cx, lockZ: cz };
+      { const pt = seamPoint(cx, cz, ssx, ssz); lockSeamPoint(mob, pt.x, pt.z); }
       res.event = "lock-turn";
       res.lane = mob.lane;
     } else if (!keep) {
@@ -2146,6 +2152,9 @@ function installShoreHop(mob, dx, dz) {
   const avoid = kind?.avoid?.(mob.nav.target) ?? [];
   if (avoid.some((a) => Math.hypot(hop.toX - a.x, hop.toZ - a.z) < (a.r ?? 0.5))) return false;
   mob.hop = hop;
+  // Landing watch (stairs.js tick top): settling on a seam-corner
+  // landing arms the corner-cycle guard for every install source.
+  mob._pendingLand = { lx: Math.floor(hop.toX), lz: Math.floor(hop.toZ), y: Math.floor(hop.toY) };
   return true;
 }
 
@@ -3024,6 +3033,8 @@ function seamExitAxis(mob, rideAxis, keep) {
     const wd = snapWind8(d);
     const [sx, sz] = stepVec(wd);
     if (!ctx.cells.seamAt(ctx.cell[0], ctx.cell[1], sx, sz)) continue;
+    const spt = seamPoint(ctx.cell[0], ctx.cell[1], sx, sz);
+    if (seamLocked(mob, spt.x, spt.z)) continue;
     if (!straightKeep) return wd;
     if ((aheadX === ctx.cell[0] + sx && aheadZ === ctx.cell[1])
       || (aheadX === ctx.cell[0] && aheadZ === ctx.cell[1] + sz)) return wd;
@@ -4619,15 +4630,30 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
         if (mob.nav != null && mob.roam?.entry !== true && !isStepCommit(mob)
           && mob.roam?.cross !== true && mob.roam?.hold !== true
           && !(aligned && latOk)) dockFace = face;
-        if (latOk && aligned && !viaPending
-          && installShoreHop(mob, dx / dist, dz / dist)) {
-          if (Math.floor(mob.hop.toX) !== Math.floor(sx) || Math.floor(mob.hop.toZ) !== Math.floor(sz)) mob.hop = null;
-          else {
-            mob._transPrev = null; mob._transDecision = null;
-            // Climb hop (this dock only fires step-up slots): the
-            // landing skips the re-arm cool so flights chain tread to
-            // tread — one hop rule for every stepped commit.
-            mob.hop.stepClimb = true;
+        if (latOk && aligned && !viaPending) {
+          if (installShoreHop(mob, dx / dist, dz / dist)) {
+            if (Math.floor(mob.hop.toX) !== Math.floor(sx) || Math.floor(mob.hop.toZ) !== Math.floor(sz)) mob.hop = null;
+            else {
+              mob._transPrev = null; mob._transDecision = null;
+              // Climb hop (this dock only fires step-up slots): the
+              // landing skips the re-arm cool so flights chain tread to
+              // tread — one hop rule for every stepped commit.
+              mob.hop.stepClimb = true;
+            }
+          } else if (aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h)) {
+            // Pressed into the riser face (a peer shove parked the body
+            // inside the step cell): no arc validates from an
+            // intersecting pose, lift-then-go included — and a gradual
+            // retreat loses to the drive every tick (the datum gate
+            // disarms itself off-datum), so step straight back to the
+            // first legal pose (bounded, graze-checked by the shuffle)
+            // and let the hop fire next tick.
+            let bx = mob.pos.x, bz = mob.pos.z;
+            for (let i = 0; i < 10 && aabbIntersectsSolid(bx, mob.pos.y, bz, mob.hw, mob.h); i++) {
+              bx -= (dx / dist) * 0.05;
+              bz -= (dz / dist) * 0.05;
+            }
+            if (bx !== mob.pos.x || bz !== mob.pos.z) shuffleXZ(bx, bz);
           }
         }
       }
@@ -4814,10 +4840,13 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // (one gate, computed once): a healthy rail or touch ride is never
   // yanked mid-ride, and purpose commits (detour/escape/hold/soak)
   // finish their job. The ledge clock advances either way (inside).
-  // A laned touch ride is fair game only when it is not making progress
-  // (stillness clock or servo stall past the release trip's arming
-  // threshold) — never a guided entry ride, a 1-wide meeting, or a
-  // passing window. The ordinary lane-less case draws as before.
+  // A laned touch ride draws the ordinary flight offer only when it
+  // is not making progress (stillness clock or servo stall past the
+  // release trip's arming threshold) — never a guided entry ride, a
+  // 1-wide meeting, or a passing window. The exposure door below
+  // additionally tracks pure touch rides while moving (blueCase):
+  // constant blue must be breakable by counted lip visits. The
+  // ordinary lane-less case draws as before.
   const rideStalled = mob.followLine?.touch === true && mob.lane != null &&
     !guidedActive(mob) && !onewideOwns(mob) && !passSlideActive(mob) &&
     ((mob.stuckT ?? 0) >= STUCK_T || (mob.servoStall ?? 0) > SERVO_STALL_T);
@@ -4832,6 +4861,13 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // take the step out — the ordinary witness offer below stays closed to
   // members, while the clear-flight check owns the lip exit for everyone.
   const railCase = mob._onewide != null && mob.lane != null;
+  // A pure touch ride that keeps making progress (the constant blue:
+  // a loop around a block, lap after lap) is fair game while moving —
+  // its lip visits accumulate and a qualified edge breaks the ride
+  // (the step install clears lane + followLine). Guided entry rides
+  // and 1-wide meetings stay excluded exactly as for a stalled ride.
+  const blueCase = mob.followLine?.touch === true && mob.lane != null &&
+    !guidedActive(mob) && !onewideOwns(mob) && !passSlideActive(mob);
   const ordinaryStride = mob.roam?.mode === "commit" && mob.roam?.smooth !== true &&
     mob.roam?.noRide !== true && mob.roam?.escape !== true && !mob.roam?.ghost &&
     !mob.roam?.hold && !mob.roam?.detour && !mob.roam?.soak && !mob.roam?.cross &&
@@ -4849,7 +4885,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     mob.roam?.entry !== true && !passageCommit(mob) && !mob._detour &&
     (mob._turnAway ?? 0) <= 0 && mob.roam?.escape !== true && mob.roam?.hold !== true &&
     mob.roam?.soak !== true && mob.roam?.smooth !== true && mob.roam?.ghost !== true;
-  const stepFairGame = baseStepGuards && (laneFreeCase || rideStalled || railCase);
+  const stepFairGame = baseStepGuards && (laneFreeCase || rideStalled || railCase || blueCase);
   if (supported && !floating && !frozen && !escaping) {
     tickLedgeExposure(mob, dt, (mob.stuckT ?? 0) >= STUCK_T, stepFairGame && !isStepCommit(mob));
   }
@@ -5069,7 +5105,9 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
         navUnstick: (m) => navUnstick(m, peersEff),
         railEscape: (m, kind) => railEscape(m, kind, floating),
         stepEscape: (m) => tryEscapeStep(m),
-        hop: (m, dx, dz) => !m.hop && installShoreHop(m, dx, dz),
+        hop: (m, dx, dz) => !m.hop &&
+          !cornerCycleBlocked(m, { lipX: Math.floor(m.pos.x), lipZ: Math.floor(m.pos.z) }, m._ledgeClock ?? 0) &&
+          installShoreHop(m, dx, dz),
       });
     }
   }

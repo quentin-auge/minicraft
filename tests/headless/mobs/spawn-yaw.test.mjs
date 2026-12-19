@@ -109,12 +109,20 @@ for (let t = 0; t < 180; t++) {
   planGroup([short], 1 / 60, grid);
   tickFarmMob(short, 1 / 60, walkPick, short.rand, [short], grid);
   separateFarmMobs([short], grid);
-  const s = Math.sin(short.yaw), c = Math.cos(short.yaw);
-  for (const lx of [-0.15, 0.15]) for (const lz of [0.87, 1.01]) {
-    const wx = short.pos.x + s * lz + c * lx;
-    const wz = short.pos.z + c * lz - s * lx;
-    if (wz < -0.2 || wz > 1.2) continue;
-    maxSnoutPen = Math.max(maxSnoutPen, wx - 3, 0 - wx);
+  // Only while still in the trench (feet at its floor): once the
+  // mob has stepped out onto the rim (y >= 1.5) its snout over the
+  // rim ground west/east of the trench ends is above solid ground,
+  // not inside an end face — the 2D corner measure must not count it.
+  // Hop arcs are excluded too: this rig guards the ground approach
+  // and U-turn, not the (body-box-validated) hop over the end wall.
+  if (short.pos.y < 1.5 && short.roam?.step !== true) {
+    const s = Math.sin(short.yaw), c = Math.cos(short.yaw);
+    for (const lx of [-0.15, 0.15]) for (const lz of [0.87, 1.01]) {
+      const wx = short.pos.x + s * lz + c * lx;
+      const wz = short.pos.z + c * lz - s * lx;
+      if (wz < -0.2 || wz > 1.2) continue;
+      maxSnoutPen = Math.max(maxSnoutPen, wx - 3, 0 - wx);
+    }
   }
 }
 assert.ok(maxSnoutPen <= 0.01, `spawn-yaw: snout corners stay out of the short-trench ends (max pen ${maxSnoutPen.toFixed(3)} m)`);

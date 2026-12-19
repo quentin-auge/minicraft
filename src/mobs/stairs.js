@@ -26,7 +26,7 @@ import { getBlock, worldRevision } from "../core/store.js";
 import { mobCanFloat } from "./registry.js";
 import { dropAllowed } from "./livestock.js";
 import { canStepDraw } from "./arbiter.js";
-import { onewideMeetingLive } from "./onewide.js";
+import { onewideMeetingLive, isOnewideCell, isOnewideSeamEdge, seamPoint, lockSeamPoint, SEAM_LOCK_R } from "./onewide.js";
 import { normYaw } from "./corridor.js";
 
 // The 8 directions a step may take: cardinals first, then diagonals, so
@@ -200,7 +200,8 @@ function landingHolds(mob, cx, cy, cz) {
 // level change itself is checked by the caller.
 //
 // `allowEnd` releases the trap rule: the bottom of a flight is a dead end
-// A dedicated pad tread at (cx, cz, g): no fitting same-level neighbour
+// A dedicated pad tread at (cx, cz, g) — dry only, a wet landing is
+// a swim, not a tread: no fitting same-level neighbour
 // escapes it (the excluded cells aside — a platform landing, where the
 // mob could simply walk on, is ground, not a tread) and it steps onward
 // to a further holding cell in the window. The one pad read behind
@@ -208,7 +209,11 @@ function landingHolds(mob, cx, cy, cz) {
 // landing: what separates a zigzag stair (pads all the way) from a
 // mound crossed diagonally onto its floor.
 function padStepsOnward(mob, cx, cz, g, backA, backB) {
-  const wet = isLiquid(getBlock(cx, Math.floor(g), cz));
+  // A pad tread is dry by definition: a wet landing (a trough's
+  // shallow water flush with its rim) is a swim, not a tread, so an
+  // up-over-down pair through water never assembles into a sawtooth
+  // flight (the trough rim stays a counted mound climb instead).
+  if (isLiquid(getBlock(cx, Math.floor(g), cz))) return false;
   let onward = false;
   for (const [dx, dz] of STEP_DIRS) {
     const nx = cx + dx, nz = cz + dz;
@@ -217,7 +222,7 @@ function padStepsOnward(mob, cx, cz, g, backA, backB) {
     const ng = surfaceAt(nx, nz, g);
     if (ng == null) continue;
     if (Math.abs(ng - g) <= 1e-3) {
-      if (!wet && landingHolds(mob, nx, ng, nz)) return false;
+      if (landingHolds(mob, nx, ng, nz)) return false;
       continue;
     }
     const inWin = ng > g
@@ -333,7 +338,15 @@ function installStepCommit(mob, found, heading, flightCells = null) {
   const trail = (mob.stepTrail ?? []).filter((t) => t.t != null && now - t.t < STEP_TRAIL_T);
   const here = { x: mob.pos.x, z: mob.pos.z, t: now };
   if (!trail.some((t) => Math.hypot(here.x - t.x, here.z - t.z) < 0.6)) trail.push(here);
-  trail.push({ x: found.x, z: found.z, t: now });
+  // Landing entry flagged when this install belongs to a flight
+  // (fresh take, queued chain tread, or chain continuation — never
+  // the encounter door's own installs): the door's anti-bounce
+  // guard reads the trail tail's flag.
+  const flightCtx = found.quality === "flight" || flightCells != null || mob.roam?.step === true;
+  trail.push({ x: found.x, z: found.z, t: now, f: flightCtx ? 1 : 0 });
+  // General landing watch (any install source): the tick-top settle
+  // reads it to arm the corner-cycle guard on seam-corner landings.
+  mob._pendingLand = { lx: found.cx, lz: found.cz, y: found.y };
   mob.stepTrail = trail.slice(-8);
   mob.roam = {
     mode: "commit", heading, target, tgt: target, stepY: found.y,
@@ -675,15 +688,15 @@ export function ledgeKey(found) {
   return `${found.lipX},${found.lipZ}>${found.cx},${found.cz}@${found.y}`;
 }
 
-// How long a refused oblique draw holds for the same edge (one draw per
-// approach episode, never per tick), and the stagnation bookkeeping:
-// failed encounters with one edge, cell revisits in the window.
-export const LEDGE_DRAW_COOL = 6;
-export const LEDGE_FAIL_TAKE = 3;
+// Encounter door bookkeeping: how many visits to an edge's lip cell
+// qualify it for a take, the higher count at which a sole standing
+// candidate escalates past its quality class, the meeting reports a
+// qualified edge tolerates before the meeting gate lifts, and the
+// spacing between encounters counted while dwelling on the lip.
+export const STEP_FACE_TAKE = 2;
+export const STEP_FACE_ESCALATE = 6;
+export const STEP_MEETING_DEFERS = 3;
 export const LEDGE_CONTACT_COOL = 2;
-export const LEDGE_TTL = 60;
-export const VISIT_WINDOW = 20;
-export const VISIT_REPEAT = 3;
 // A live meeting blocks an exposure take only while it is making its
 // way: waived in a tiny pocket (≤32 cells — a meeting there can never
 // clear, bodies cannot pass) and once a meeting has stayed open this
@@ -692,7 +705,7 @@ export const VISIT_REPEAT = 3;
 // twenty take steps by the same geometry.
 export const MEETING_STUCK_T = 10;
 // Step-trail entries expire on the ledge clock: the anti-orbit ban is
-// a recency window (~VISIT_WINDOW), never a life sentence — a sole
+// a recency window, never a life sentence — a sole
 // exit re-approached much later (or a mob put back on the same
 // muret) can be taken again.
 export const STEP_TRAIL_T = 20;
@@ -750,6 +763,7 @@ export function maybeTakeStair(mob, rand = Math.random, ctx = {}) {
   const onTrail = onStepTrail(mob, found.x, found.z);
   if (onTrail && !((clear || head || onlyOnward) &&
     flightAxisBlocked(mob, Math.floor(mob.pos.x), Math.floor(mob.pos.z), found.yaw, L))) return false;
+  if (cornerCycleBlocked(mob, found, mob._ledgeClock ?? 0)) return false;
   installStepCommit(mob, found, found.yaw, found.flightCells ?? null);
   return true;
 }
@@ -792,25 +806,29 @@ function sameLevelPocket(mob, cap = 256) {
 // stuckLong = a meeting open past MEETING_STUCK_T without clearing.
 // Tracking runs through meetings regardless; only the install is gated.
 
-// Escape-step preference tiers (the generic step-up/step-down door):
-// straight ahead in the prolongation of travel first (a dead-end
-// exit straight over the end wall, a drop straight down the rail's
-// continuation), then a clean perpendicular cardinal (flank exit),
-// then diagonals (corner sweeps), then backward. The legacy score
-// (flight/onward/marches) only breaks ties inside a tier. Applied
-// solely among candidates the caller has already deemed eligible —
-// preference never creates eligibility.
-function escapeTier(f) {
-  if (f.turn <= STEP_CLEAR_TURN) return 0;
-  if (f.turn > Math.PI - STEP_CLEAR_TURN) return 3;
-  const cardinal = Math.abs(Math.sin(f.yaw)) < 1e-9 || Math.abs(Math.cos(f.yaw)) < 1e-9;
-  return cardinal ? 1 : 2;
+// Escape-step preference tiers (the generic step-up/step-down door,
+// shared by the encounter door and the unstick last resort): exit
+// preference by angle to the APPROACH heading (the direction the
+// mob entered its lip cell — stable through in-cell U-turns, unlike
+// the live yaw mid-turn): straight ahead first (0°, a dead-end exit
+// over the end wall, a drop down the rail's continuation), then
+// right angle (90°, the clean perpendicular flank exit), then
+// diagonals (45°/135° corner sweeps), then backward (180°). The
+// angle quantizes to 45° winds — [0,2,1,2,3] by wind offset — so no
+// threshold tuning decides between straight and right-angle. The
+// legacy score (flight/onward/marches) only breaks ties inside a
+// tier. Applied solely among candidates the caller has already
+// deemed eligible — preference never creates eligibility.
+function escapeTier(refYaw, f) {
+  const steps = Math.min(4, Math.round(Math.abs(normYaw(f.yaw - refYaw)) / (Math.PI / 4)));
+  return [0, 2, 1, 2, 3][steps];
 }
-export function pickEscapeStep(mob, cands) {
+export function pickEscapeStep(mob, cands, refYaw = null) {
+  const ref = refYaw ?? mob._approachYaw ?? mob.yaw;
   let best = null, bestTier = Infinity, bestScore = -Infinity;
   for (const f of cands) {
     if (f.quality === "trap") continue;
-    const tier = escapeTier(f);
+    const tier = escapeTier(ref, f);
     const score = (f.quality === "flight" ? 2 : 0) + f.onward * 0.5 + f.marches - f.d * 0.01;
     if (tier < bestTier || (tier === bestTier && score > bestScore)) {
       best = f; bestTier = tier; bestScore = score;
@@ -819,14 +837,17 @@ export function pickEscapeStep(mob, cands) {
   return best;
 }
 
-// Once an escape door takes a step out, the exploration episode is
-// over: forget every remembered lip, visit and draw, so a mob put
-// back into the same pocket (or simply returning to it) re-proves
-// stagnation like a fresh arrival instead of exiting again on stale
-// failures. The step trail (anti-orbit recency, expiring on its own)
+// Full forget of the encounter memory (relocations, and the unstick
+// last resort after it installs): every counted lip is dropped, so a
+// mob put back into the same pocket re-earns its encounters from
+// zero. The legacy visit/stagnation fields are reset alongside for
+// the inventory-style tests that stamp them; nothing reads them any
+// more. The step trail (anti-orbit recency, expiring on its own)
 // and the ledge clock (monotone; stamps compare against it) survive.
 export function clearLedgeMemory(mob) {
   mob._ledgeSeen?.clear();
+  mob._lastDoorLand = null;
+  mob._approachYaw = null;
   mob._visits = [];
   mob._visitDist = 0;
   mob._stagnant = false;
@@ -834,7 +855,6 @@ export function clearLedgeMemory(mob) {
   mob._sameLevelPocket = false;
   mob._ledgeCands = null;
   mob._ledgeCell = null;
-  mob._ledgeCellSince = mob._ledgeClock ?? 0;
   mob._ledgeDraws?.clear();
 }
 
@@ -855,6 +875,33 @@ export function clearStepTrail(mob) {
 export function clearStepMemory(mob) {
   clearLedgeMemory(mob);
   mob.stepTrail = null;
+  mob._seamLock = null;
+  mob._seamLastCell = null;
+  mob._seamLastPos = null;
+  mob._seamTravel = 0;
+  mob._pendingLand = null;
+}
+
+// Corner-cycle guard: after settling on a seam-corner landing
+// (two pads touching at a point), installs whose lip lies within
+// 2 cells of that corner are deferred while the mob stays in the
+// episode radius and the record is fresh — otherwise it circles
+// the contact point climbing/descending the faces around it
+// forever. Faces further round the pads stay free.
+export function cornerCycleBlocked(mob, cand, now) {
+  const dl = mob._lastDoorLand;
+  return dl && now - dl.t < STEP_TRAIL_T &&
+    Math.max(Math.abs(cand.lipX - dl.x), Math.abs(cand.lipZ - dl.z)) <= 2 &&
+    Math.hypot(mob.pos.x - (dl.x + 0.5), mob.pos.z - (dl.z + 0.5)) <= SEAM_LOCK_R;
+}
+
+// Basin entry rule, shared by the encounter door and the generic
+// escape step: a basin (-1 then +1) is allowed only as the sole
+// candidate standing, from a bounded same-level pocket — crossing a
+// ditch is then the sole way on, never a shortcut across open ground.
+function basinOk(mob, cands) {
+  return cands.length > 0 && cands.every((f) => f.quality === "basin") &&
+    sameLevelPocket(mob);
 }
 
 // The generic escape step: install the preferred level change now,
@@ -872,172 +919,361 @@ export function tryEscapeStep(mob) {
   if (!cands.length) return false;
   const meet = onewideMeetingLive(mob, MEETING_STUCK_T);
   if (meet.live && sameLevelPocket(mob, 32) !== true && !meet.stuckLong) return false;
-  const eligible = cands.filter((f) => f.quality !== "basin" ||
-    (cands.every((g) => g.quality === "basin") && sameLevelPocket(mob)));
+  const basinAllowed = cands.some((f) => f.quality === "basin") && basinOk(mob, cands);
+  const eligible = cands.filter((f) => f.quality !== "basin" || basinAllowed);
   const best = pickEscapeStep(mob, eligible);
   if (!best) return false;
+  // Corner-cycle guard, as in the encounter door: the unstick
+  // ledger must not re-install the faces around a seam corner the
+  // mob just settled on — it falls through to its escape heading
+  // around the pads instead.
+  if (cornerCycleBlocked(mob, best, mob._ledgeClock ?? 0)) return false;
   installStepCommit(mob, best, best.yaw);
   clearLedgeMemory(mob);
   return true;
 }
 
-// Stagnation tracker (the escape door): remembers validated edges
-// seen nearby and watches whether exploration actually stalls — cell
-// revisits inside VISIT_WINDOW while covering distance, or repeated
-// FAILED encounters with one edge (leaving its scan disc without
-// taking it, or a stuck episode at its lip). Mere transit alongside an
-// edge never counts: progress along the ground is not stagnation.
-// When stagnation is established, the best remembered present edge
-// (any quality but trap) is taken deterministically — except basin
-// entries (-1 then +1), which need the hard unblock trigger below.
-// Closed rails are NOT excluded (a pacer there accumulates encounters
-// like open ground, meetings included); a live meeting/yield blocks
-// only the install, waived by tiny pocket or a stuck-open meeting
-// (gate below); violet/nav/commit passages never reach here
-// (canStepDraw). Scans run only on cell changes.
-export function tickLedgeExposure(mob, dt = 0, stuck = false, fairGame = true) {
-  // The clock always advances (episode windows and draw cooldowns read
-  // it, including ticks where no offer stands); the tracker itself only
-  // runs where a step draw could stand (fairGame, computed by the mover
-  // beside the standing offer — same guards, one gate).
+// Encounter counting for the escape door: ONE helper behind every
+// encounter source (lip arrival, dwell on the lip, datum refusal), so
+// the three can never drift into separate counters. A record is
+// pinned once qualified (`n >= STEP_FACE_TAKE`) or while an install
+// is pending — eviction only ever drops unqualified records.
+function countFace(mob, found, now, kind = "own") {
+  const seen = mob._ledgeSeen ??= new Map();
+  const key = ledgeKey(found);
+  let rec = seen.get(key);
+  if (!rec) {
+    rec = { n: 0, lipY: commitStanceCellY(mob), lipX: found.lipX, lipZ: found.lipZ, lastT: -1e9, defers: 0, lastDeferT: -1e9, pending: null };
+    seen.set(key, rec);
+  }
+  rec.n++;
+  rec.lastT = now;
+  rec.lastKind = kind;
+  rec.lastCellKey = `${Math.floor(mob.pos.x)},${Math.floor(mob.pos.z)}`;
+  rec.lipY = commitStanceCellY(mob);
+  rec.lipX = found.lipX;
+  rec.lipZ = found.lipZ;
+  rec.yaw = found.yaw;
+  rec.quality = found.quality;
+  return rec;
+}
+
+function pruneSeen(seen) {
+  while (seen.size > 24) {
+    let dropped = false;
+    for (const [key, rec] of seen) {
+      if (rec.n >= STEP_FACE_TAKE || rec.pending) continue;
+      seen.delete(key);
+      dropped = true;
+      break;
+    }
+    if (!dropped) break;
+  }
+}
+
+// Settle installs armed by this door: a pending record whose landing
+// the mob now stands on has crossed — the episode is over, forget
+// every counted lip (the inverse edge included, so the way back
+// re-earns its encounters from zero; a put-back mob likewise starts
+// fresh). A commit that ended elsewhere aborted: forget only the
+// pending mark and keep the qualification, so the next lip visit
+// retries at once.
+function resolvePendingFaces(mob, seen) {
+  if (!seen?.size) return;
+  const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
+  const level = commitStanceCellY(mob);
+  for (const rec of seen.values()) {
+    const p = rec.pending;
+    if (!p) continue;
+    if (cx === p.lx && cz === p.lz && Math.abs(level - p.y) < 0.01) {
+      seen.clear();
+      return;
+    }
+    if (!isStepCommit(mob)) rec.pending = null;
+  }
+}
+
+// Encounter door (the generic step-up/step-down take for isolated
+// marches): a directed edge earns a take by being confronted
+// STEP_FACE_TAKE times — one encounter per visit to its lip cell, at
+// any heading — and installs the preferred qualified edge present at
+// the lip. Qualification is never lost before a successful crossing
+// (pinned records, survival across blocked modes, kept after an
+// aborted install), and a sole standing candidate escalates past its
+// quality class at STEP_FACE_ESCALATE, so a constrained mob always
+// has a counted way out. Closed rails are NOT excluded (a pacer
+// accumulates lip visits like open ground, meetings included); a
+// live meeting/yield only defers the install, bounded by
+// STEP_MEETING_DEFERS reports. Violet/nav/commit passages never
+// reach here (canStepDraw + the mover's fairGame gate); their pause
+// neither counts nor clears. Scans run only on cell changes; dwell
+// encounters on the lip run on the ledge clock. Exit preference
+// (pickEscapeStep, shared with the unstick last resort): straight
+// ahead of the approach heading first, then right angle, then
+// diagonals, then backward — a lesser exit defers while a better
+// edge stands ahead (recently visited, or in wide scan reach), and
+// a straight edge may count/take from the penultimate cell when
+// its lip is 1-wide (below).
+export function tickLedgeExposure(mob, dt = 0, _stuck = false, fairGame = true) {
+  // The clock always advances (encounter spacing reads it, including
+  // ticks where no offer stands); pending installs settle on it too,
+  // before any gate — a crossing completes or aborts whatever mode
+  // owns the mob meanwhile.
   mob._ledgeClock = (mob._ledgeClock ?? 0) + dt;
+  const now = mob._ledgeClock;
+  // Seam-crossing tracker: a diagonal cell transition over a gated
+  // seam edge locks that corner point (onewide.js) however the
+  // crossing was driven — lane, ordinary roam, or ride — so the
+  // pads-touching-at-a-corner ping-pong cannot re-cross it within
+  // the episode radius.
+  {
+    const scx = Math.floor(mob.pos.x), scz = Math.floor(mob.pos.z);
+    if (mob._seamLastPos) {
+      mob._seamTravel = (mob._seamTravel ?? 0) +
+        Math.hypot(mob.pos.x - mob._seamLastPos[0], mob.pos.z - mob._seamLastPos[1]);
+    }
+    mob._seamLastPos = [mob.pos.x, mob.pos.z];
+    const prevSc = mob._seamLastCell;
+    if (prevSc && (prevSc[0] !== scx || prevSc[1] !== scz)) {
+      const dx = scx - prevSc[0], dz = scz - prevSc[1];
+      if (dx && dz && Math.abs(dx) === 1 && Math.abs(dz) === 1 &&
+        isOnewideSeamEdge(mob, prevSc[0], prevSc[1], dx, dz)) {
+        const pt = seamPoint(prevSc[0], prevSc[1], dx, dz);
+        lockSeamPoint(mob, pt.x, pt.z);
+      }
+    }
+    mob._seamLastCell = [scx, scz];
+  }
+  // General landing watch (any install source): settling on a
+  // seam-corner cell arms the corner-cycle guard below.
+  {
+    const pl = mob._pendingLand;
+    if (pl) {
+      const pcx = Math.floor(mob.pos.x), pcz = Math.floor(mob.pos.z);
+      if (pcx === pl.lx && pcz === pl.lz && Math.abs(commitStanceCellY(mob) - pl.y) < 0.01) {
+        // Seam-corner landing, read geometrically (not via the
+        // datum-relative seam topology): a diagonal neighbour at
+        // the SAME level whose two lateral cells sit at other
+        // levels — two pads touching at a point. Stair treads
+        // (diagonal neighbours at other levels) never qualify.
+        const topAt = (x, z) => surfaceAt(x, z, pl.y);
+        const isCorner = [[1, 1], [1, -1], [-1, 1], [-1, -1]].some(([dx, dz]) =>
+          topAt(pl.lx + dx, pl.lz + dz) === pl.y &&
+          topAt(pl.lx + dx, pl.lz) !== pl.y && topAt(pl.lx, pl.lz + dz) !== pl.y);
+        if (isCorner) mob._lastDoorLand = { x: pl.lx, z: pl.lz, t: now };
+        mob._pendingLand = null;
+      } else if (!isStepCommit(mob)) mob._pendingLand = null;
+    }
+  }
+  const seen = mob._ledgeSeen ??= new Map();
+  resolvePendingFaces(mob, seen);
   if (!fairGame || !canStepDraw(mob) || isStepCommit(mob) || mob.hop || mob.liquid) {
     return false;
   }
   const held = hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw) || mobFloatDrive(mob);
   if (!held) return false;
-  const now = mob._ledgeClock;
-  const cellKey = `${Math.floor(mob.pos.x)},${Math.floor(mob.pos.z)}`;
-  const seen = mob._ledgeSeen ??= new Map();
+  const cellX = Math.floor(mob.pos.x), cellZ = Math.floor(mob.pos.z);
+  const cellKey = `${cellX},${cellZ}`;
   const scanNow = mob._ledgeCell !== cellKey;
   let cands = mob._ledgeCands;
+  // Usable lip: the mob's own cell, or — for a straight-ahead edge
+  // only — the next cell in the approach direction. A long-nosed
+  // body turning at a lane head stops in the penultimate cell and
+  // would otherwise never confront (count or take) the end edge it
+  // keeps turning in front of; the straight edge takes from here
+  // instead, the commit drive walking the extra cell. Virtual
+  // encounters count on arrival like own-lip ones, but one pass
+  // never counts the same edge twice (the own-lip arrival right
+  // after a virtual count from the previous cell is skipped).
+  const atOwnLip = (f) => f.lipX === cellX && f.lipZ === cellZ;
+  const atVirtualLip = (f) => {
+    const ay = mob._approachYaw ?? mob.yaw;
+    return f.lipX === cellX + Math.round(Math.sin(ay)) &&
+      f.lipZ === cellZ + Math.round(Math.cos(ay)) && escapeTier(ay, f) === 0;
+  };
+  const atUsableLip = (f) => atOwnLip(f) || atVirtualLip(f);
   if (scanNow) {
     cands = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true });
     mob._ledgeCands = cands;
-    mob._ledgeCell = cellKey;
-    // Visit log: cell entries with timestamps, window-pruned.
-    const visits = mob._visits ??= [];
-    const prevCell = visits.length ? visits[visits.length - 1] : null;
-    if (prevCell) {
-      const [px, pz] = prevCell.cell.split(",").map(Number);
-      mob._visitDist = (mob._visitDist ?? 0) +
-        Math.hypot(Math.floor(mob.pos.x) - px, Math.floor(mob.pos.z) - pz);
+    // Approach heading: direction of entry into this cell, the
+    // stable reference for exit preference (immune to in-cell turns).
+    if (mob._ledgeCell == null) mob._approachYaw = mob.yaw;
+    else {
+      const [px, pz] = mob._ledgeCell.split(",").map(Number);
+      if (px !== cellX || pz !== cellZ) mob._approachYaw = Math.atan2(cellX - px, cellZ - pz);
     }
-    visits.push({ cell: cellKey, t: now, dist: mob._visitDist ?? 0 });
-    while (visits.length && now - visits[0].t > VISIT_WINDOW) visits.shift();
-    while (visits.length > 256) visits.shift();
-    const counts = new Map();
-    for (const v of visits) counts.set(v.cell, (counts.get(v.cell) ?? 0) + 1);
-    const maxRepeat = counts.size ? Math.max(...counts.values()) : 0;
-    const windowDist = visits.length > 1
-      ? visits[visits.length - 1].dist - visits[0].dist : 0;
-    mob._stagnant = maxRepeat >= VISIT_REPEAT && windowDist >= 4;
-    // Pocket read for the basin door, refreshed with the scan (only
-    // worth its flood when a basin candidate actually stands here).
-    mob._sameLevelPocket = cands.some((f) => f.quality === "basin")
-      ? sameLevelPocket(mob) : false;
-    // Tiny-pocket read for the stagnation waiver below: revisiting a
-    // component of a few cells in a loop is itself the blocked proof
-    // (no disc-exit failure can ever register inside it). The small
-    // cap keeps ordinary ground (pen interiors included) out.
-    mob._tinyPocket = cands.length > 0 && mob._stagnant === true
-      ? sameLevelPocket(mob, 32) : false;
-    mob._ledgeCellSince = now;
-  }
-  // Stationary boxed proof: a mob that never leaves its cell (a 1x1
-  // pit — no revisit, no disc exit, and decide keeps resetting the
-  // stuck clock) still accumulates stuck failures at its lip, one per
-  // contact cooldown of dwell. Walking mobs change cells well inside
-  // the cooldown; holders never reach here (fairGame gate above).
-  let dwellStuck = false;
-  if (!scanNow && (cands?.length ?? 0) > 0 &&
-    now - (mob._ledgeCellSince ?? now) > LEDGE_CONTACT_COOL) {
-    dwellStuck = true;
-    mob._ledgeCellSince = now;
-  }
-  const present = new Set((cands ?? []).map(ledgeKey));
-  // Failed encounters: an edge that leaves the scan disc untaken, a
-  // stuck episode at its lip, or a full cooldown spent dwelling in one
-  // cell with the edge standing (front hemisphere, spaced by cooldown).
-  for (const [key, rec] of seen) {
-    if (rec.present && !present.has(key)) rec.fails++;
-    rec.present = present.has(key);
-    if (now - rec.lastT > LEDGE_TTL) seen.delete(key);
+    const prevCellKey = mob._ledgeCell;
+    mob._ledgeCell = cellKey;
+    mob._cellSince = now;
+    // Lip arrivals: entering the takeoff cell of a standing edge is
+    // one encounter, whatever the heading — a pacer crossing the lip
+    // mid-lane, a U-turn on it, and a loop passing it backwards all
+    // confront the edge the same number of times. A straight edge
+    // also counts (virtual) from the penultimate cell — but the
+    // same pass must not count it twice: arriving at its lip cell
+    // right after the virtual count skips the own count.
+    for (const f of cands) {
+      if (atOwnLip(f)) {
+        const rec = seen.get(ledgeKey(f));
+        if (rec?.lastKind === "virtual" && rec.lastCellKey === prevCellKey) continue;
+        countFace(mob, f, now, "own");
+      } else if (atVirtualLip(f)) countFace(mob, f, now, "virtual");
+    }
+  } else {
+    // Dwell encounters: a mob boxed on its lip (a 1x1 pit — no cell
+    // change ever arrives, and the stuck clock keeps resetting)
+    // still confronts the edge once per contact cooldown of presence.
+    // Virtual-lip edges join only after that same presence has
+    // lasted a full cooldown in the penultimate cell (the head turn).
+    for (const f of cands ?? []) {
+      const own = atOwnLip(f);
+      if (!own && !atVirtualLip(f)) continue;
+      if (!own && (mob._cellSince == null || now - mob._cellSince < LEDGE_CONTACT_COOL)) continue;
+      const rec = seen.get(ledgeKey(f));
+      if (!rec || now - rec.lastT >= LEDGE_CONTACT_COOL) countFace(mob, f, now, own ? "own" : "virtual");
+    }
   }
   if (!cands?.length) return false;
-  const eligible = [];
+  // Only edges at a usable lip can install (above): a qualified
+  // edge seen cells ahead does not preempt the walk to it (or past
+  // it), and a conclusion latched elsewhere never fires here.
+  const lipCands = cands.filter((f) => atUsableLip(f));
+  if (!lipCands.length) { pruneSeen(seen); return false; }
+  const soleLip = lipCands.length === 1;
   // Mound exits (+1 then -1 over a 1-wide obstacle) are last-class:
   // taken only when no flight or ledge candidate stands present.
   const hasPlainExit = cands.some((f) => f.quality === "flight" || f.quality === "ledge");
-  // Basin entries (-1 then +1) are stricter still: never a shortcut.
-  // The sole unblock below requires no other step exit of any quality
-  // standing present (mound included) on top of the pocket read.
+  // Basin entries (-1 then +1) are stricter still: never a shortcut —
+  // the sole non-trap exit standing, from a bounded pocket.
   const hasOtherExit = cands.some((f) =>
     f.quality === "flight" || f.quality === "ledge" || f.quality === "mound");
+  // First pass: encounter-qualified edges (meeting aside).
+  const pre = [];
+  let basinAllowed = null;
+  for (const f of lipCands) {
+    const key = ledgeKey(f);
+    const rec = seen.get(key);
+    if (!rec) continue;
+    const escalated = soleLip && rec.n >= STEP_FACE_ESCALATE;
+    // Virtual-lip (penultimate) installs fire only into a 1-wide
+    // lip (a lane head the long nose turns in front of: there the
+    // penultimate cell IS the dock). In open ground a pass-through
+    // must not take from the penultimate cell — it drives to the
+    // lip itself and installs aligned.
+    if (!atOwnLip(f) && !isOnewideCell(mob, f.lipX, f.lipZ)) continue;
+    if (!escalated) {
+      if (rec.n < STEP_FACE_TAKE) continue;
+      if (f.quality === "trap") continue;
+      if (f.quality === "basin") {
+        basinAllowed ??= basinOk(mob, cands.filter((g) => g.quality !== "trap"));
+        if (!basinAllowed || hasOtherExit) continue;
+      } else if (f.quality === "mound" && hasPlainExit) continue;
+    }
+    pre.push({ f, rec });
+  }
+  if (!pre.length) { pruneSeen(seen); return false; }
   // Meeting install gate: a live meeting/yield blocks the take while
   // it is making its way — waived in a tiny pocket (a meeting there
-  // can never clear: bodies cannot pass) and once a meeting has
-  // stuck open past MEETING_STUCK_T. Geometry and meeting age decide,
-  // never the mob count: one mob and twenty take steps alike.
+  // can never clear: bodies cannot pass, computed only when an
+  // eligible edge is actually blocked) and once a meeting has stuck
+  // open past MEETING_STUCK_T. Past STEP_MEETING_DEFERS spaced
+  // reports at the lip the gate lifts for that edge: qualification
+  // cannot be deferred forever by meetings that keep reforming.
+  // Geometry and meeting age decide, never the mob count.
   const meet = onewideMeetingLive(mob, MEETING_STUCK_T);
-  const meetingWaived = mob._tinyPocket === true || meet.stuckLong;
-  for (const f of cands) {
-    const key = ledgeKey(f);
-    let rec = seen.get(key);
-    if (!rec) {
-      rec = { fails: 0, stuckFails: 0, lastIncT: -1e9, lastT: now, present: true };
-      seen.set(key, rec);
+  let meetingWaived = meet.stuckLong === true;
+  if (meet.live && !meetingWaived && sameLevelPocket(mob, 32) === true) meetingWaived = true;
+  const eligible = [];
+  for (const { f, rec } of pre) {
+    if (meet.live && !meetingWaived) {
+      if (now - (rec.lastDeferT ?? -1e9) >= LEDGE_CONTACT_COOL) {
+        rec.defers = (rec.defers ?? 0) + 1;
+        rec.lastDeferT = now;
+      }
+      if (rec.defers < STEP_MEETING_DEFERS) continue;
     }
-    rec.present = true;
-    rec.lastT = now;
-    // Turn against the LIVE yaw, not the scan-time one cached on the
-    // candidate: a mob that turned in place since its cell scan (a
-    // dead-end U-turn at a stair head) faces the edge now — failures
-    // counted against the stale facing would never accumulate.
-    if ((stuck || dwellStuck) && Math.abs(normYaw(f.yaw - mob.yaw)) <= Math.PI / 2 && now - rec.lastIncT >= LEDGE_CONTACT_COOL) {
-      rec.fails++;
-      rec.stuckFails = (rec.stuckFails ?? 0) + 1;
-      rec.lastIncT = now;
-    }
-    if (f.quality === "trap") continue;
-    if (f.quality === "basin") {
-      // Hard unblock only: sole step exit standing, bounded pocket, and
-      // the hard trigger (repeated failures incl. a stuck episode at
-      // the lip) — stagnation alone never enters a basin. Exiting one
-      // (chainStepCommit from the bottom) is untouched.
-      const hardTrigger = rec.fails >= LEDGE_FAIL_TAKE && (rec.stuckFails ?? 0) >= 1;
-      if (!hardTrigger || hasOtherExit || mob._sameLevelPocket !== true) continue;
-    } else {
-      const triggered = (mob._stagnant && rec.fails >= 1) || rec.fails >= LEDGE_FAIL_TAKE ||
-        (mob._stagnant && mob._tinyPocket === true);
-      if (!triggered) continue;
-      if (f.quality === "mound" && hasPlainExit) continue;
-    }
-    if (meet.live && !meetingWaived) continue;
     eligible.push(f);
   }
-  while (seen.size > 16) seen.delete(seen.keys().next().value);
-  const chosen = pickEscapeStep(mob, eligible);
+  pruneSeen(seen);
+  let chosen = pickEscapeStep(mob, eligible);
+  if (!chosen) {
+    // The picker refuses traps by design; an escalated sole trap is
+    // the one case this door takes it deliberately.
+    chosen = eligible.find((f) => f.quality === "trap" && soleLip &&
+      (seen.get(ledgeKey(f))?.n ?? 0) >= STEP_FACE_ESCALATE) ?? null;
+  }
   if (!chosen) return false;
-  const best = { f: chosen, rec: seen.get(ledgeKey(chosen)) ?? { fails: 0, stuckFails: 0, present: false } };
+  // Straight-first deferral: a better-tier edge visited recently
+  // (even once, not yet qualified) outranks installing a lesser exit
+  // here — keep walking toward it; it qualifies on arrival. Only
+  // recent visits defer (STEP_TRAIL_T window): a straight edge seen
+  // long ago across the grounds does not block a side exit forever.
+  {
+    const refYaw = mob._approachYaw ?? mob.yaw;
+    const chosenTier = escapeTier(refYaw, chosen);
+    if (chosenTier > 0) {
+      for (const [key, rec] of seen) {
+        if (key === ledgeKey(chosen) || rec.n < 1 || rec.yaw == null || rec.quality === "trap") continue;
+        if (rec.lipX === cellX && rec.lipZ === cellZ) continue;
+        if (now - rec.lastT >= STEP_TRAIL_T) continue;
+        // Only a better edge still AHEAD defers: one behind (just
+        // passed on a lap circuit) would defer forever as laps keep
+        // refreshing its recency.
+        const ahead = (rec.lipX + 0.5 - mob.pos.x) * Math.sin(refYaw) +
+          (rec.lipZ + 0.5 - mob.pos.z) * Math.cos(refYaw);
+        if (ahead <= 0) continue;
+        if (escapeTier(refYaw, rec) < chosenTier) return false;
+      }
+      // Geometry ahead defers too, visited or not: a better-tier
+      // edge within scan reach straight ahead (a trench end the
+      // mob spawned mid-way toward, or never counted because its
+      // lip is the next cell) outranks this lesser exit. Wide
+      // scan only at install moments — rare and cheap.
+      const wide = scanStepAll(mob, 8, Infinity, null, false, { ignoreTrail: true });
+      for (const f of wide) {
+        if (f.quality === "trap" || ledgeKey(f) === ledgeKey(chosen)) continue;
+        if (escapeTier(refYaw, f) >= chosenTier) continue;
+        const aheadF = (f.lipX + 0.5 - mob.pos.x) * Math.sin(refYaw) +
+          (f.lipZ + 0.5 - mob.pos.z) * Math.cos(refYaw);
+        if (aheadF > 0) return false;
+      }
+    }
+  }
   // Revalidate on a fresh scan if this install comes from a cached
   // candidate (world edits since the cell scan).
-  let cand = best.f;
+  let cand = chosen;
   if (!scanNow) {
-    cand = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true }).find((s) => ledgeKey(s) === ledgeKey(best.f));
-    if (!cand || cand.quality === "trap") return false;
+    cand = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true }).find((s) => ledgeKey(s) === ledgeKey(chosen));
+    if (!cand) return false;
+    const rec0 = seen.get(ledgeKey(chosen));
+    if (cand.quality === "trap" && !(soleLip && (rec0?.n ?? 0) >= STEP_FACE_ESCALATE)) return false;
   }
+  // Anti-bounce: never install back down the flight/step the mob
+  // just landed from while its trail is fresh — at two-visit
+  // qualification the counts accrued on the approach would
+  // otherwise re-install the tread just climbed, and the mob dances
+  // up/down instead of leaving. (A tread that merely belongs to
+  // some detected flight is NOT blocked: the flight door may refuse
+  // it on heading while this door is the only way out.)
+  const tail = mob.stepTrail?.[mob.stepTrail.length - 1];
+  if (tail?.f && cand.lipX === Math.floor(tail.x) && cand.lipZ === Math.floor(tail.z) &&
+    now - tail.t < STEP_TRAIL_T) return false;
+  // Corner-cycle guard (cornerCycleBlocked above): installs near
+  // a just-settled seam corner defer while in its episode radius.
+  if (cornerCycleBlocked(mob, cand, now)) return false;
+  const rec = seen.get(ledgeKey(cand)) ?? countFace(mob, cand, now);
+  rec.pending = { lx: cand.cx, lz: cand.cz, y: cand.y };
   installStepCommit(mob, cand, cand.yaw);
-  clearLedgeMemory(mob);
   return true;
 }
 
 // Deterministic failed encounter, registered by an ordinary drive whose
 // datum gate refused the step (roamStep aborts the commit the same tick
 // — see step.js groundStepOk): the front-most non-trap edge in scan
-// range gains one failure, so repeated returns to the same lip escalate
-// to the exposure take in a counted number of encounters instead of
-// waiting out cooldowns. One call per abort (the commit drops with it).
+// range gains one encounter on the shared counter, so repeated returns
+// to the same lip reach qualification in a counted number of
+// encounters instead of waiting out cooldowns. One call per abort
+// (the commit drops with it).
 export function noteLedgeFailure(mob) {
   const cands = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true });
   mob._ledgeCands = cands;
@@ -1048,20 +1284,7 @@ export function noteLedgeFailure(mob) {
     if (!best || f.turn < best.turn - 1e-9) best = f;
   }
   if (!best) return false;
-  const now = mob._ledgeClock ?? 0;
-  const seen = mob._ledgeSeen ??= new Map();
-  const key = ledgeKey(best);
-  let rec = seen.get(key);
-  if (!rec) {
-    rec = { fails: 0, stuckFails: 0, lastIncT: -1e9, lastT: now, present: true };
-    seen.set(key, rec);
-  }
-  // A datum refusal is a failed encounter, not a stuck episode: it
-  // counts toward the total, never toward the basin hard trigger.
-  rec.fails++;
-  rec.lastIncT = now;
-  rec.lastT = now;
-  rec.present = true;
+  countFace(mob, best, mob._ledgeClock ?? 0);
   return true;
 }
 
@@ -1090,6 +1313,11 @@ export function chainStepCommit(mob) {
     maxTurn: STEP_TURN_MAX, refYaw, allowEnd: true, ignoreTrail: true, minCells: 1,
   });
   if (flight) {
+    // Corner-cycle guard on chain continuations that are NOT the
+    // queued treads of a detected flight (those ride unguarded
+    // above): a re-detected hop is the loop engine around a seam
+    // corner — each landing re-arms the guard for the next face.
+    if (cornerCycleBlocked(mob, flight, mob._ledgeClock ?? 0)) return false;
     installStepCommit(mob, flight, flight.turn <= STEP_STRAIGHT ? refYaw : flight.yaw, flight.flightCells);
     return true;
   }
@@ -1100,6 +1328,7 @@ export function chainStepCommit(mob) {
       (a.turn - b.turn) || (a.d - b.d));
   const found = cands[0];
   if (!found) return false;
+  if (cornerCycleBlocked(mob, found, mob._ledgeClock ?? 0)) return false;
   const keep = found.turn <= STEP_STRAIGHT;
   installStepCommit(mob, found, keep ? refYaw : found.yaw);
   return true;

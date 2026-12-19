@@ -21,7 +21,7 @@ import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
 import { NO_EXPIRY, aabbIntersectsSolid, segmentWalkable, datumFlatAt } from "../../../src/mobs/step.js";
-import { scanStep, scanStepAll, offerLevelChange, maybeTakeStair, detectStairFlight, detectStairFlights, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, stairDiagonal, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
+import { scanStep, scanStepAll, offerLevelChange, maybeTakeStair, detectStairFlight, detectStairFlights, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, stairDiagonal, pickEscapeStep, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
 import { neighborEdges } from "../../../src/mobs/moves.js";
 import { wallQuitCommit } from "../../../src/mobs/roam.js";
 import { assignNav, planPath } from "../../../src/mobs/nav.js";
@@ -313,6 +313,29 @@ console.log("PASS straight");
   assert.ok(trace[trace.length - 1].x > 10, "wet: regular movement walks on after release");
 }
 console.log("PASS wet-tread");
+
+// --- trough rim is no sawtooth flight: a dry floor, a +1 rim stone
+// and shallow water flush with the rim top, the water cell stepping
+// onward to dry floor beyond — pointed at from 3 cells away the
+// mob must NOT go yellow: a wet landing is not a pad tread, so the
+// up-over-down pair never assembles into a flight. (The rim climb
+// stays available through the counted encounter door as a mound.)
+{
+  const h = { ...platform(-6, 6, -6, 6, 2), "2,-1": 3, "2,0": 3, "2,1": 3 };
+  buildRig(h, { floor: 1 }); // dry floor tops y=2, rim strip top y=3
+  setBlock(1, 2, -1, WATER); setBlock(1, 2, 0, WATER); // trough water, surface y=3 flush with the rim
+  const mob = makeMob(5.5, 2, 0.5, -Math.PI / 2, mulberry32(7));
+  mob.floatCapable = true;
+  mob.capabilities = { walk: true, float: true };
+  assert.ok(scanStepAll(mob).some((f) => f.cx === 2 && f.cz === 0),
+    "trough: the rim stone reads as a step candidate (rig is live)");
+  assert.equal(detectStairFlight(mob, { refYaw: mob.yaw }), null,
+    "trough: rim + shallow water never assembles a sawtooth flight");
+  assert.equal(offerLevelChange(mob, () => 0), false,
+    "trough: pointing at the trough from afar never goes yellow");
+  assert.equal(mob.roam, null, "trough: no commit installed");
+}
+console.log("PASS trough-no-flight");
 
 // --- diagonal stairs: commit on the diagonal, walk it with no axis snap.
 {
@@ -1162,21 +1185,20 @@ console.log("PASS episode-deterministic");
 }
 console.log("PASS trajectory-gate");
 
-// --- exposure: failed encounters + revisit stagnation take a ledge
-// (down here), deterministically; mere transit alongside it does not.
-// A closed rail is no longer excluded: between meetings its pacer
-// accumulates encounters like open ground, but a live meeting (or a
-// running yield) blocks the take outright.
+// --- exposure: counted lip visits take a ledge (down here),
+// deterministically; sightings from cells away never count. A closed
+// rail is no longer excluded: between meetings its pacer accumulates
+// lip visits like open ground, but a live meeting (or a running
+// yield) blocks the take outright (bounded reports, below).
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
   buildRig(h, { floor: 1 });
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   const go = (x, stuck = false) => { mob.pos.x = x; return tickLedgeExposure(mob, 0.1, stuck); };
-  assert.equal(go(0.5), false, "exposure: first sight is not a failure");
-  assert.equal(go(-1.5), false, "exposure: leaving the disc untaken is one failed encounter");
-  assert.equal(go(0.5), false, "exposure: returning with one failure is not yet stagnation");
-  assert.equal(go(-1.5), false, "exposure: leaving again is a second failure");
-  assert.equal(go(0.5), true, "exposure: third entry into the same cell with failures stagnates and takes");
+  assert.equal(go(0.5), false, "exposure: sighting the ledge from away is not an encounter");
+  assert.equal(go(2.5), false, "exposure: first lip visit counts one");
+  assert.equal(go(-1.5), false, "exposure: leaving the lip untaken keeps the count");
+  assert.equal(go(2.5), true, "exposure: second lip visit qualifies and takes");
   assert.equal(mob.roam?.step, true, "exposure: the ledge commit installs");
   assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5], "exposure: target is the ledge landing");
 }
@@ -1186,11 +1208,9 @@ console.log("PASS trajectory-gate");
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   mob._onewide = { closed: true, meetings: new Map() };
   const go = (x, stuck = false) => { mob.pos.x = x; return tickLedgeExposure(mob, 0.1, stuck); };
-  assert.equal(go(0.5), false, "rail-exposure: first sight is not a failure");
-  assert.equal(go(-1.5), false, "rail-exposure: leaving the disc untaken is one failed encounter");
-  assert.equal(go(0.5), false, "rail-exposure: returning with one failure is not yet stagnation");
-  assert.equal(go(-1.5), false, "rail-exposure: leaving again is a second failure");
-  assert.equal(go(0.5), true, "rail-exposure: a closed rail (no live meeting) takes like open ground");
+  assert.equal(go(2.5), false, "rail-exposure: first lip visit counts one");
+  assert.equal(go(-1.5), false, "rail-exposure: leaving keeps the count");
+  assert.equal(go(2.5), true, "rail-exposure: a closed rail (no live meeting) takes like open ground");
   assert.equal(mob.roam?.step, true, "rail-exposure: the ledge commit installs off the rail");
   assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5], "rail-exposure: target is the ledge landing");
 }
@@ -1202,15 +1222,15 @@ console.log("PASS trajectory-gate");
   const meeting = { active: true };
   mob._onewide = { closed: true, meetings: new Map([[peer, meeting]]) };
   const go = (x, stuck = false) => { mob.pos.x = x; return tickLedgeExposure(mob, 0.1, stuck); };
-  for (const x of [0.5, -1.5, 0.5, -1.5, 0.5, 2.5]) {
+  for (const x of [2.5, -1.5, 2.5, -1.5, 2.5, -1.5, 2.5]) {
     assert.equal(go(x), false, "rail-meeting: a live meeting blocks every take");
   }
-  assert.equal(go(0.5, true), false, "rail-meeting: even a stuck episode cannot take mid-meeting");
+  assert.equal(go(2.5, true), false, "rail-meeting: even a stuck episode cannot take mid-meeting");
   assert.equal(mob.roam, null, "rail-meeting: no commit while the meeting owns the pair");
-  // Meeting clears: tracking accumulated THROUGH the meeting, so the
-  // already-triggered take lands on the first free tick.
+  // Meeting clears: visits accumulated THROUGH the meeting, so the
+  // already-qualified take lands on the first free tick.
   meeting.active = false;
-  assert.equal(go(0.5), true, "rail-meeting: between meetings the rail is exitable again");
+  assert.equal(go(2.5), true, "rail-meeting: between meetings the rail is exitable again");
   assert.equal(mob.roam?.step, true, "rail-meeting: the ledge commit installs after the meeting");
 }
 {
@@ -1218,7 +1238,7 @@ console.log("PASS trajectory-gate");
   buildRig(h, { floor: 1 });
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   mob._onewide = { closed: true, meetings: new Map(), yieldT: 1 };
-  for (const x of [0.5, -1.5, 0.5, -1.5, 0.5]) {
+  for (const x of [2.5, -1.5, 2.5, -1.5, 2.5]) {
     mob.pos.x = x;
     assert.equal(tickLedgeExposure(mob, 0.1, false), false, "rail-yield: a running yield blocks the take");
   }
@@ -1233,52 +1253,82 @@ console.log("PASS trajectory-gate");
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   mob._onewide = { closed: true, meetings: new Map([[{ alive: true }, { active: true, openT: 11 }]]) };
   const go = (x) => { mob.pos.x = x; return tickLedgeExposure(mob, 0.1, false); };
-  assert.equal(go(0.5), false, "rail-stucklong: first sight is not a failure");
-  assert.equal(go(-1.5), false, "rail-stucklong: leaving is one failed encounter");
-  assert.equal(go(0.5), false, "rail-stucklong: return is not yet stagnation");
-  assert.equal(go(-1.5), false, "rail-stucklong: leaving again is a second failure");
-  assert.equal(go(0.5), true, "rail-stucklong: a stuck-open meeting waives the block");
+  assert.equal(go(2.5), false, "rail-stucklong: first lip visit counts one");
+  assert.equal(go(-1.5), false, "rail-stucklong: leaving keeps the count");
+  assert.equal(go(2.5), true, "rail-stucklong: a stuck-open meeting waives the block");
   assert.equal(mob.roam?.step, true, "rail-stucklong: the ledge commit installs mid-meeting");
 }
 {
-  // Stationary boxed mob: never changes cell (no revisit, no disc
-  // exit, decide keeps resetting the stuck clock) — dwell failures at
-  // the lip accumulate one per contact cooldown and take the ledge.
+  // Bounded meeting reports: a meeting that never clears and never
+  // sticks open long still cannot defer a qualified edge forever —
+  // spaced reports at the lip lift the gate and the take lands.
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
   buildRig(h, { floor: 1 });
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  mob._onewide = { closed: true, meetings: new Map([[{ alive: true }, { active: true }]]) };
+  let took = false;
+  for (let i = 0; i < 14 && !took; i++) {
+    mob.pos.x = i % 2 === 0 ? 2.5 : -1.5;
+    took = tickLedgeExposure(mob, 1.0, false);
+  }
+  assert.equal(took, true, "rail-defers: three spaced meeting reports lift the gate");
+  assert.equal(mob.roam?.step, true, "rail-defers: the ledge commit installs past the meeting");
+}
+{
+  // Stationary boxed mob on its lip: never changes cell (no arrival
+  // ever repeats, decide keeps resetting the stuck clock) — dwell
+  // encounters at the lip accumulate one per contact cooldown.
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(2.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   let tookAt = null;
   for (let i = 0; i < 200; i++) {
     if (tickLedgeExposure(mob, 0.1, false)) { tookAt = i; break; }
   }
-  assert.ok(tookAt != null, "dwell: a stationary mob accumulates failures and takes");
-  assert.ok(tookAt > 20, "dwell: the take waits out repeated cooldowns, not first sight");
+  assert.ok(tookAt != null, "dwell: a stationary mob accumulates encounters and takes");
+  assert.ok(tookAt > 10, "dwell: the take waits out a cooldown, not first sight");
   assert.equal(mob.roam?.step, true, "dwell: the ledge commit installs");
   assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5], "dwell: target is the ledge landing");
 }
-// --- straight preference: two triggered ledges (east straight ahead,
-// north to the side) — the prolongation wins both through the
-// exposure door and the generic escape step; a basin on open ground
-// is refused by the generic door, taken from its pocket.
+// --- straight preference: two qualified ledges sharing one lip
+// (east straight ahead, north to the side) — the prolongation wins
+// through the exposure door; the generic escape step agrees below.
 {
-  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
-  for (let x = -3; x <= 3; x++) for (let z = -6; z <= -3; z++) h[`${x},${z}`] = 3;
+  const h = { ...platform(-14, 2, -14, 2), "3,2": 3, "4,2": 3, "2,3": 3, "2,4": 3 };
   buildRig(h, { floor: 1 });
-  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  const mob = makeMob(2.5, TOP, 2.5, Math.PI / 2, mulberry32(7));
   const qs = scanStepAll(mob).map((f) => `${f.quality}@${f.cx},${f.cz}`).join(" ");
-  assert.ok(qs.includes("ledge@3,0") && qs.includes("ledge@0,-3"), `pref: both ledges candidate (${qs})`);
+  assert.ok(qs.includes("ledge@3,2") && qs.includes("ledge@2,3"), `pref: both ledges candidate (${qs})`);
   const go = (x, z) => { mob.pos.x = x; mob.pos.z = z; return tickLedgeExposure(mob, 0.1, false); };
-  assert.equal(go(0.5, 0.5), false, "pref: first sight does not take");
-  assert.equal(go(-3.5, 0.5), false, "pref: leaving is one failed encounter");
-  assert.equal(go(0.5, 0.5), false, "pref: return is not yet stagnation");
-  assert.equal(go(-3.5, 0.5), false, "pref: leaving again is a second failure");
-  assert.equal(go(0.5, 0.5), true, "pref: stagnation takes a ledge");
-  assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5],
+  assert.equal(go(2.5, 2.5), false, "pref: first lip visit does not take");
+  assert.equal(go(-1.5, 2.5), false, "pref: leaving keeps the counts");
+  assert.equal(go(2.5, 2.5), true, "pref: second lip visit qualifies both ledges and takes");
+  assert.deepEqual([mob.target.x, mob.target.z], [3.5, 2.5],
     "pref: the straight-ahead (prolongation) ledge beats the side ledge");
-  assert.equal(mob._ledgeSeen.size, 0, "pref: taking the exit forgets every remembered lip");
-  assert.deepEqual(mob._visits, [], "pref: taking the exit forgets the visit log");
-  assert.equal(mob._stagnant, false, "pref: taking the exit clears stagnation");
-  assert.ok(mob.stepTrail?.length > 0, "pref: the anti-orbit step trail survives the forget");
+  // The install arms a pending record (not a forget): the crossing
+  // settles it once the mob stands on the landing.
+  const armed = [...mob._ledgeSeen.values()].some((r) => r.pending != null);
+  assert.ok(armed, "pref: taking the exit arms a pending crossing, counters retained");
+  assert.ok(mob.stepTrail?.length > 0, "pref: the anti-orbit step trail survives the take");
+  mob.pos.x = 3.5; mob.pos.y = 3; mob.pos.z = 2.5;
+  tickLedgeExposure(mob, 0.1, false);
+  assert.ok(!mob._ledgeSeen.has("2,2>3,2@3"),
+    "pref: standing on the landing settles (forgets) the crossed edge");
+}
+{
+  // Aborted install: the commit drops before any crossing — the
+  // qualification is KEPT, so the next lip visit installs again
+  // instead of re-earning its encounters from zero.
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(2.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  const go = (x) => { mob.pos.x = x; return tickLedgeExposure(mob, 0.1, false); };
+  assert.equal(go(2.5), false, "abort: first lip visit counts one");
+  assert.equal(go(-1.5), false, "abort: leaving keeps the count");
+  assert.equal(go(2.5), true, "abort: second lip visit installs");
+  mob.roam = null; // the commit drops (stall abort) before crossing
+  assert.equal(go(-1.5), false, "abort: settling the abort does not itself install");
+  assert.equal(go(2.5), true, "abort: qualification survived — next lip visit reinstalls at once");
 }
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
@@ -1305,52 +1355,107 @@ console.log("PASS trajectory-gate");
 }
 console.log("PASS exposure");
 
-// --- basin entry (-1 then +1) is forbidden as a shortcut: stagnation
-// alone never takes it, and even the hard trigger (repeated failures
-// incl. a stuck episode at the lip) refuses it on open same-level
-// ground — walking away is always available there. It is allowed only
-// as the sole unblock: bounded same-level pocket, no other step exit
-// standing, hard trigger met. (Exiting a basin once inside is the
-// chain's business and stays untouched. Down-run-up is never a
-// witness flight either.)
+// --- preference tiers are approach-relative and quantized: straight
+// (0°) > right angle (90°) > diagonals (45°/135°) > backward (180°),
+// judged against the approach heading — a mob mid-U-turn (live yaw
+// turned away) still prefers its straight exit, never a diagonal
+// that happens to face its turned head.
+{
+  const mk = (yawDeg, tag) => ({ tag, yaw: yawDeg * Math.PI / 180, turn: 0, quality: "ledge", onward: 1, marches: 1, d: 0.1 });
+  const east = mk(90, "east"), north = mk(180, "north"), ne = mk(135, "ne"), west = mk(-90, "west");
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI, mulberry32(1)); // live yaw north (mid-turn)
+  mob._approachYaw = Math.PI / 2; // approached heading east
+  assert.equal(pickEscapeStep(mob, [west, ne, north, east])?.tag, "east",
+    "tiers: straight wins over right angle from the approach heading, live yaw irrelevant");
+  assert.equal(pickEscapeStep(mob, [west, ne, north])?.tag, "north",
+    "tiers: right angle beats diagonal and backward");
+  assert.equal(pickEscapeStep(mob, [west, ne])?.tag, "ne",
+    "tiers: diagonal beats backward");
+  assert.equal(pickEscapeStep(mob, [east, north], Math.PI)?.tag, "north",
+    "tiers: an explicit reference re-aims the order (north straight)");
+}
+console.log("PASS preference-tiers");
+
+// --- basin entry (-1 then +1) is forbidden as a shortcut: on open
+// same-level ground qualification alone still refuses it (walking
+// away is always available there) — only the sole-candidate
+// escalation at six encounters takes it, since a mob that keeps
+// returning to the same lip six times is demonstrably not walking
+// away. From a bounded pocket it is the sole unblock at qualification.
+// (Exiting a basin once inside is the chain's business and stays
+// untouched. Down-run-up is never a witness flight either.)
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3, "5,0": 4 };
   buildRig(h, { floor: 1 });
-  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  const mob = makeMob(2.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   assert.equal(scanStep(mob)?.quality, "basin", "basin-open: down-run-up classifies basin");
-  const go = (x, stuck = false) => { mob.pos.x = x; return tickLedgeExposure(mob, 0.1, stuck); };
-  assert.equal(go(0.5), false, "basin-open: first sight does not take");
-  assert.equal(go(-1.5), false, "basin-open: leaving is one failed encounter");
-  assert.equal(go(0.5), false, "basin-open: return is not yet stagnation");
-  assert.equal(go(-1.5), false, "basin-open: leaving again is a second failure");
-  assert.equal(go(0.5), false, "basin-open: stagnation alone never enters a basin");
-  assert.equal(go(-1.5), false, "basin-open: third failure leaves the disc untaken");
-  assert.equal(go(0.5, true), false, "basin-open: hard trigger still refuses on open ground (not pocketed)");
-  assert.equal(mob.roam, null, "basin-open: no commit ever installed");
+  const go = (x, stuck = false) => { mob.pos.x = x; mob.pos.y = TOP; return tickLedgeExposure(mob, 0.1, stuck); };
+  for (let v = 1; v <= 5; v++) {
+    assert.equal(go(2.5), false, `basin-open: lip visit ${v} refuses the basin on open ground`);
+    assert.equal(go(-1.5), false, `basin-open: leaving after visit ${v} keeps the count`);
+  }
+  assert.equal(go(2.5), true, "basin-open: sixth visit escalates the sole candidate");
+  assert.equal(mob.roam?.step, true, "basin-open: the descent commit installs at escalation");
+  assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5], "basin-open: target is the basin landing");
 }
 {
   // The pocket: a 5x3 same-level pad ringed by a 3-deep fall (ineligible
-  // drops), sole step exit the basin east. Stagnation still refuses;
-  // the hard unblock (3+ failures incl. one stuck at the lip) takes it.
+  // drops), sole step exit the basin east — taken at qualification.
   const h = { ...platform(-2, 2, -1, 1), "3,0": 3, "4,0": 3, "5,0": 4, "6,0": 4 };
   buildRig(h, { floor: 1 });
-  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  const mob = makeMob(2.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
   assert.equal(scanStep(mob)?.quality, "basin", "basin-pocket: down-run-up classifies basin");
   const go = (x, stuck = false) => { mob.pos.x = x; return tickLedgeExposure(mob, 0.1, stuck); };
-  assert.equal(go(0.5), false, "basin-pocket: first sight does not take");
-  assert.equal(go(-1.5), false, "basin-pocket: leaving is one failed encounter");
-  assert.equal(go(0.5), false, "basin-pocket: return is not yet stagnation");
-  assert.equal(go(-1.5), false, "basin-pocket: leaving again is a second failure");
-  assert.equal(go(0.5), false, "basin-pocket: stagnation alone never enters even the sole basin");
-  assert.equal(go(-1.5), false, "basin-pocket: third failure leaves the disc untaken");
-  assert.equal(go(0.5, true), true, "basin-pocket: hard unblock takes the sole basin exit");
+  assert.equal(go(2.5), false, "basin-pocket: first lip visit does not take");
+  assert.equal(go(-1.5), false, "basin-pocket: leaving keeps the count");
+  assert.equal(go(2.5), true, "basin-pocket: qualification takes the sole basin exit");
   assert.equal(mob.roam?.step, true, "basin-pocket: the descent commit installs");
   assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5], "basin-pocket: target is the basin landing");
 }
 
+{
+  // Reverse re-earn: after a successful crossing settles the edge,
+  // the inverse edge starts from zero — it takes two visits to the
+  // far lip before the way back installs (no instant ping-pong).
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(2.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  const go = (x, y) => { mob.pos.x = x; mob.pos.y = y; return tickLedgeExposure(mob, 0.1, false); };
+  assert.equal(go(2.5, TOP), false, "reverse: first lip visit counts one");
+  assert.equal(go(-1.5, TOP), false, "reverse: leaving keeps the count");
+  assert.equal(go(2.5, TOP), true, "reverse: second lip visit installs the crossing");
+  mob.pos.x = 3.5; mob.pos.y = 3; mob.pos.z = 0.5;
+  tickLedgeExposure(mob, 0.1, false); // settle: standing on the landing
+  assert.ok(!mob._ledgeSeen.has("2,0>3,0@3"), "reverse: the crossed edge is forgotten on settle");
+  mob.roam = null;
+  assert.equal(go(3.5, 3), false, "reverse: first far-lip visit counts one (no instant return)");
+  assert.equal(go(4.5, 3), false, "reverse: stepping aside keeps the count");
+  assert.equal(go(3.5, 3), true, "reverse: second far-lip visit reinstalls the way back");
+  assert.deepEqual([mob.target.x, mob.target.z], [2.5, 0.5], "reverse: target is the way-back landing");
+}
+{
+  // Sole-candidate escalation: a trap-classified landing (its only
+  // continuation is a same-sign drop behind the scan's turning cone,
+  // so onward counts zero) is refused at qualification, but six
+  // visits to the lip take it when it is the only candidate — the
+  // constrained mob's last counted way out.
+  const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "2,-1": 2 };
+  buildRig(h, { floor: 1 });
+  const mob = makeMob(2.5, TOP, 0.5, Math.PI / 2, mulberry32(7));
+  assert.equal(scanStep(mob)?.quality, "trap", "trap-esc: the isolated landing classifies trap");
+  const go = (x) => { mob.pos.x = x; return tickLedgeExposure(mob, 0.1, false); };
+  for (let v = 1; v <= 5; v++) {
+    assert.equal(go(2.5), false, `trap-esc: lip visit ${v} refuses the trap`);
+    assert.equal(go(-1.5), false, `trap-esc: leaving after visit ${v} keeps the count`);
+  }
+  assert.equal(go(2.5), true, "trap-esc: sixth visit escalates the sole trap candidate");
+  assert.equal(mob.roam?.step, true, "trap-esc: the descent commit installs at escalation");
+  assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5], "trap-esc: target is the isolated landing");
+}
+
 // --- mound crossing (+1 then -1 over a 1-wide wall) is allowed in all
-// 8 directions through the exposure door: repeated failed encounters
-// + stagnation install the climb onto the wall top from any side.
+// 8 directions through the exposure door: counted lip visits install
+// the climb onto the wall top from any side.
 {
   const DIRS8 = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
   for (const [dx, dz] of DIRS8) {
@@ -1360,11 +1465,9 @@ console.log("PASS exposure");
     assert.equal(scanStep(mob)?.quality, "mound", `mound8 ${dx},${dz}: up-run-down classifies mound`);
     const base = [0.5, 0.5], far = [0.5 - dx * 5, 0.5 - dz * 5];
     const go = ([x, z]) => { mob.pos.x = x; mob.pos.z = z; return tickLedgeExposure(mob, 0.1, false); };
-    assert.equal(go(base), false, `mound8 ${dx},${dz}: first sight does not take`);
-    assert.equal(go(far), false, `mound8 ${dx},${dz}: leaving is one failed encounter`);
-    assert.equal(go(base), false, `mound8 ${dx},${dz}: return is not yet stagnation`);
-    assert.equal(go(far), false, `mound8 ${dx},${dz}: leaving again is a second failure`);
-    assert.equal(go(base), true, `mound8 ${dx},${dz}: stagnation takes the mound`);
+    assert.equal(go(base), false, `mound8 ${dx},${dz}: first lip visit does not take`);
+    assert.equal(go(far), false, `mound8 ${dx},${dz}: leaving keeps the count`);
+    assert.equal(go(base), true, `mound8 ${dx},${dz}: second lip visit takes the mound`);
     assert.equal(mob.roam?.step, true, `mound8 ${dx},${dz}: the climb commit installs`);
     assert.deepEqual([mob.target.x, mob.target.z], [dx + 0.5, dz + 0.5],
       `mound8 ${dx},${dz}: target is the wall-top landing`);
@@ -1383,6 +1486,37 @@ console.log("PASS exposure");
   assert.equal(offerLevelChange(mob, () => 0), true, "long tread: a 4-run flight is taken deterministically");
 }
 console.log("PASS basin-mound-policy");
+
+// --- constant blue break: a touch ride that never stalls (laps of a
+// wall face) still accumulates lip visits while moving; at two
+// visits to a lip the qualified edge installs and the step commit
+// tears the ride down (lane + followLine cleared).
+{
+  const h = {};
+  for (let x = 0; x <= 7; x++) h[`${x},-1`] = 2;
+  buildRig(h, { floor: 1 }); // ground tops y=1, wall tops y=2 at z=-1
+  const mob = makeMob(0.5, 1, 0.5, Math.PI / 2, mulberry32(71));
+  mob.pinWallRide = true; mob.wanderT = 1e9; mob.target = null;
+  mob.lane = { axis: Math.PI / 2, entry: Math.PI / 2, lockX: 0, lockZ: 0 };
+  mob.followLine = {
+    axis: Math.PI / 2, line: 0.5, side: 1, rel: 1,
+    virtual: true, touch: true, fresh: 0, face: -1, t: 0, wallSpan: 8,
+  };
+  mob.yaw = Math.PI / 2; mob.yawTarget = Math.PI / 2;
+  let rodeBlue = false, brokeAt = null;
+  for (let t = 0; t < 5400; t++) {
+    tickFarmMob(mob, DT, () => null, mob.rand);
+    if (mob.lane != null && mob.followLine?.touch === true) rodeBlue = true;
+    if (mob.roam?.step === true) { brokeAt = t; break; }
+  }
+  assert.ok(rodeBlue, "blue-break: the mob really rode touch blue before breaking");
+  assert.ok(brokeAt != null, "blue-break: counted lip visits break a constant blue ride");
+  assert.ok(brokeAt > 600, "blue-break: the break waits for repeated laps, not first sight");
+  assert.equal(mob.lane, null, "blue-break: the step install clears the lane");
+  assert.equal(mob.followLine, null, "blue-break: the step install clears the touch line");
+  assert.equal(mob.target.z, -0.5, "blue-break: the taken step lands on the wall top");
+}
+console.log("PASS blue-break");
 
 // --- 2-wide trough descent: a channel of width 2 between walls,
 // bottom one level down running east. The mob must descend promptly
