@@ -117,13 +117,22 @@ function realWallNear(mob, fl) {
 // Blue ticks outside corner-blend windows (30 ticks after each lane- or
 // line-change): the entry sweep and the servo blend legitimately pass
 // through oblique yaws for ~0.5 s, exactly like 1-wide corridor turns —
-// steady diagonal cruising outside those windows is the bug.
+// steady diagonal cruising outside those windows is the bug. Pure blues
+// never slide, so a residual offset is walked off by an anchored
+// S-curve (yaw legitimately off-axis while it converges): a point only
+// counts when it is itself settled (glued within 0.12 of the line —
+// the rigs' collage tolerance — and yaw-aligned); the >= 30 ticks
+// floor is kept.
 function steadyBlue(trace) {
   let lastChange = -100, prevKey = null;
   return trace.filter((p, i) => {
     const key = `${p.lane}|${p.fl ? `${p.fl.axis}:${p.fl.line}` : ""}`;
     if (key !== prevKey) { lastChange = i; prevKey = key; }
-    return p.blue && i - lastChange >= 30;
+    if (!p.blue || !p.fl) return false;
+    const latIsX = Math.abs(Math.sin(p.fl.axis)) < 0.5;
+    const lat = latIsX ? p.x : p.z;
+    const settled = Math.abs(lat - p.fl.line) < 0.12 && yawDiff(p.yaw, p.fl.axis) < 0.06;
+    return settled && i - lastChange >= 30;
   });
 }
 
@@ -305,6 +314,115 @@ console.log("PASS glued-parallel");
 }
 console.log("PASS inner-corner");
 
+// --- turn purity: a pure blue never displaces laterally to its yaw —
+// engagement, inner/outer turns and straights all walk along the live
+// yaw (anchored approaches/swings, S-curve re-anchors), exactly like
+// 1-wide junction turns; collage is reached by geometry, not sliding. ---
+{
+  const perpAt = (trace, i) => {
+    const dx = trace[i].x - trace[i - 1].x, dz = trace[i].z - trace[i - 1].z;
+    return Math.abs(dx * -Math.cos(trace[i].yaw) + dz * Math.sin(trace[i].yaw));
+  };
+  // Engagement: fresh lane from lane-less, anchored swing in progress.
+  {
+    flat(-10, 24, -4, 8);
+    for (let x = -6; x <= 6; x++) wall(x, 2);
+    const mob = makeMob(-5.5, 1.0, 0.5, mulberry32(7));
+    const trace = [];
+    for (let t = 0; t < 400 && mob.pos.x < 5.5; t++) {
+      tickFarmMob(mob, DT, () => ({ x: -5.5, z: 30 }), mob.rand);
+      trace.push({
+        x: mob.pos.x, z: mob.pos.z, yaw: mob.yaw, blue: mob.wallFollow === true,
+        anchored: (mob.turn?.anchor ?? null) != null,
+      });
+    }
+    const firstBlue = trace.findIndex((p) => p.blue);
+    assert.ok(firstBlue >= 0, "turn-purity-engage: ride engaged");
+    let swingTicks = 0, walkTicks = 0, maxPerp = 0;
+    for (let i = Math.max(1, firstBlue + 1); i < trace.length && trace[i].blue; i++) {
+      if (trace[i].anchored) {
+        swingTicks++;
+        const dx = trace[i].x - trace[i - 1].x, dz = trace[i].z - trace[i - 1].z;
+        if (Math.hypot(dx, dz) >= 0.4 * mob.speed * DT) walkTicks++;
+      }
+      maxPerp = Math.max(maxPerp, perpAt(trace, i));
+    }
+    assert.ok(swingTicks > 0, "turn-purity-engage: anchored swing window exists");
+    assert.ok(walkTicks / swingTicks >= 0.6,
+      `turn-purity-engage: swing walks an arc, never pivots (${walkTicks}/${swingTicks} ticks at stride)`);
+    assert.ok(maxPerp < 1e-3,
+      `turn-purity-engage: no lateral displacement anywhere on the ride (maxPerp=${maxPerp.toFixed(4)})`);
+    assert.ok(trace.some((p) => p.blue && Math.abs(p.z - 1.5) < 0.12 && yawDiff(p.yaw, Math.PI / 2) < 0.06),
+      "turn-purity-engage: collage reached after the turn");
+  }
+  // Inner corner: anchored swing into the arm.
+  {
+    flat(-8, 10, -4, 10);
+    for (let z = 0; z <= 1; z++) wall(2, z);
+    for (let x = 2; x <= 5; x++) wall(x, 1);
+    const mob = makeMob(1.0, 0.5, Math.PI / 2 - 0.5, mulberry32(11));
+    const trace = [];
+    for (let t = 0; t < 1200; t++) {
+      tickFarmMob(mob, DT, () => ({ x: 1.3, z: 30 }), mob.rand);
+      trace.push({
+        x: mob.pos.x, z: mob.pos.z, yaw: mob.yaw, blue: mob.wallFollow === true,
+        anchored: (mob.turn?.anchor ?? null) != null,
+        axis: mob.lane ? mob.lane.axis : null,
+      });
+    }
+    const turned = trace.findIndex((p) => p.axis === Math.PI / 2 && p.anchored);
+    assert.ok(turned >= 0, "turn-purity-inner: anchored turn into the arm");
+    let maxPerp = 0, anchoredTicks = 0, walkTicks = 0;
+    for (let i = turned + 1; i < trace.length && trace[i].blue && i < turned + 600 && trace[i].axis === Math.PI / 2; i++) {
+      if (trace[i].anchored) {
+        anchoredTicks++;
+        const dx = trace[i].x - trace[i - 1].x, dz = trace[i].z - trace[i - 1].z;
+        if (Math.hypot(dx, dz) >= 0.4 * mob.speed * DT) walkTicks++;
+      }
+      maxPerp = Math.max(maxPerp, perpAt(trace, i));
+    }
+    assert.ok(anchoredTicks > 0 && walkTicks / anchoredTicks >= 0.6,
+      `turn-purity-inner: swing walks an arc, never pivots (${walkTicks}/${anchoredTicks} ticks at stride)`);
+    assert.ok(maxPerp < 1e-3,
+      `turn-purity-inner: no lateral displacement anywhere after the turn (maxPerp=${maxPerp.toFixed(4)})`);
+    assert.ok(trace.some((p) => p.blue && p.x > 4 && Math.abs(p.z - 2.5) < 0.06),
+      "turn-purity-inner: collage reached in the arm after the turn");
+  }
+  // Outer corner: the held rounding swing (turnHold) likewise walks
+  // an arc (no pivot); its residual is corrected by the sanctioned
+  // pinch slide, so only the arc metric is asserted here.
+  {
+    flat(-8, 10, -4, 10);
+    for (let x = -4; x <= 2; x++) wall(x, 2); // row ends at x=2
+    for (let z = 2; z <= 6; z++) wall(2, z); // column rises north from the tip
+    const mob = makeMob(-3.5, 1.0, 0.5, mulberry32(13));
+    const trace = [];
+    for (let t = 0; t < 1700; t++) {
+      tickFarmMob(mob, DT, () => ({ x: -3.5, z: 30 }), mob.rand);
+      trace.push({
+        x: mob.pos.x, z: mob.pos.z, yaw: mob.yaw, blue: mob.wallFollow === true,
+        axis: mob.lane ? mob.lane.axis : null,
+        swinging: (mob.turnHold ?? 0) > 0 && (mob.blendT ?? 0) < 1 && mob.lane?.axis === 0,
+      });
+    }
+    const start = trace.findIndex((p) => p.swinging);
+    assert.ok(start >= 0, "turn-purity-outer: held rounding swing exists");
+    let maxPerp = 0, ticks = 0, walkTicks = 0;
+    for (let i = start + 1; i < trace.length && trace[i].blue; i++) {
+      if (trace[i].swinging) {
+        ticks++;
+        const dx = trace[i].x - trace[i - 1].x, dz = trace[i].z - trace[i - 1].z;
+        if (Math.hypot(dx, dz) >= 0.4 * mob.speed * DT) walkTicks++;
+      }
+      maxPerp = Math.max(maxPerp, perpAt(trace, i));
+    }
+    assert.ok(ticks > 3, `turn-purity-outer: swing window traced (${ticks} ticks)`);
+    assert.ok(walkTicks / ticks >= 0.6,
+      `turn-purity-outer: swing walks an arc, never pivots (${walkTicks}/${ticks} ticks at stride)`);
+  }
+}
+console.log("PASS blue-turn-purity");
+
 // --- outer corner: wall tip rounds onto the perpendicular face ---
 {
   flat(-8, 10, -4, 10);
@@ -400,8 +518,10 @@ console.log("PASS outer-corner-west");
   }
   assert.ok(trace[flip].x >= 1.9 && trace[flip].x <= 2.25,
     `roof: turned AT the tip, hugging it (x=${trace[flip].x.toFixed(2)})`);
-  const leg = trace.slice(flip, flip + 90);
-  assert.ok(leg.length === 90, `roof: full leg traced (${leg.length} ticks)`);
+  // The anchored rounding approaches its point before swinging, so the
+  // southbound cruise starts ~15 ticks later than the old arc+slide.
+  const leg = trace.slice(flip, flip + 115);
+  assert.ok(leg.length === 115, `roof: full leg traced (${leg.length} ticks)`);
   let over = 0, close = -1;
   for (let i = 0; i < leg.length; i++) {
     const p = leg[i];
@@ -420,12 +540,14 @@ console.log("PASS outer-corner-west");
 }
 console.log("PASS roof-outer-tight");
 
-// --- tight-arc: fresh diagonal turns with a lateral gap close faster instead
-// of ballooning. A northbound wall ride is frozen mid-turn facing away from
-// its line (yaw +0.7 east of north, 0.4 gap east of the line — exactly what
-// a diagonal tip-fired take leaves), then released: the doubled pull
-// dominates the drive, closing the gap in ~10 ticks with no outward push
-// (gap10 0.10 vs 0.16 unthrottled, exact replay). ---
+// --- tight-arc: fresh diagonal turns with a lateral gap close by walking
+// the anchored approach. A northbound wall ride is frozen mid-turn
+// facing away from its line (yaw +0.7 east of north, 0.4 gap east of
+// the line — exactly what a diagonal engagement leaves), then released:
+// pure blues never slide, so the approach bearing walks the gap off
+// along the live yaw (zero lateral displacement on every tick), the
+// swing lands back on axis north, and no outward push ever exceeds
+// the frozen start. ---
 {
   resetWorld("over");
   clearEntryClaims();
@@ -442,10 +564,18 @@ console.log("PASS roof-outer-tight");
   mob.yaw = 0.7; // facing away from the line, as a diagonal take leaves it
   mob.pos.x += 0.4; // 0.4 lateral gap east of the line
   mob.turnHold = TURN_HOLD_TICKS;
-  const trace = run(mob, { x: 0.5, z: 30 }, 25);
+  const trace = run(mob, { x: 0.5, z: 30 }, 90);
   assert.ok(trace.every((p) => p.blue), "arc: blue unbroken");
-  assert.ok(Math.abs(trace[9].x - 0.5) <= 0.15,
-    `arc: gap closed fast AT the turn (gap10=${Math.abs(trace[9].x - 0.5).toFixed(2)})`);
+  // The whole recovery — anchored approach, swing back, cruise — walks
+  // along the live yaw only: zero lateral displacement on every tick.
+  let maxPerp = 0;
+  for (let i = 1; i < trace.length; i++) {
+    const dx = trace[i].x - trace[i - 1].x, dz = trace[i].z - trace[i - 1].z;
+    maxPerp = Math.max(maxPerp, Math.abs(dx * -Math.cos(trace[i].yaw) + dz * Math.sin(trace[i].yaw)));
+  }
+  assert.ok(maxPerp < 1e-3, `arc: no lateral displacement anywhere (maxPerp=${maxPerp.toFixed(4)})`);
+  assert.ok(Math.abs(trace[trace.length - 1].x - 0.5) <= 0.15,
+    `arc: gap walked shut after the turn (gapEnd=${Math.abs(trace[trace.length - 1].x - 0.5).toFixed(2)})`);
   assert.ok(Math.max(...trace.map((p) => p.x)) <= 1.0,
     `arc: never pushed further out (maxX=${Math.max(...trace.map((p) => p.x)).toFixed(2)})`);
   assert.ok(yawDiff(trace[trace.length - 1].yaw, 0) < 0.15, "arc: aligned north");

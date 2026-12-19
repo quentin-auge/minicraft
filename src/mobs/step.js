@@ -277,8 +277,8 @@ export function setMobExtraSolid(fn) { mobExtraSolid = fn; }
 // blend state (blend is only ever read under a lane, so resetting it here
 // is invisible everywhere else).
 export function dropLane(mob) {
-
-  mob.lane = null; mob.blendFrom = null; mob.blendT = 0;
+  mob.lane = null;
+  if (mob.turn) { mob.turn.from = null; mob.turn.t = 0; mob.turn.anchor = null; mob.turn.pinch = false; }
 }
 
 export function aabbIntersectsSolid(px, py, pz, hw, h) {

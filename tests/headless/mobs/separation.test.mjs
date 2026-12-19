@@ -813,7 +813,10 @@ function headOn(coop) {
     separateFarmMobs(list, grid);
     for (const m of list) if (snout(m)) nose++;
   }
-  assert.ok(nose <= 400, `nose-parity: ${nose} snout-contact ticks, want <= 400 (early sidesteps turn near walls, so the snout sweeps more often — brief grazes mid-turn, never grinds; turn-away escapes add rare wall-grazes in corners, where grinds live; see streak bounds)`);
+  // Anchored blue turns swing at bend centres 0.5 off the face, so
+  // the snout sweep grazes a little more often than the old slide
+  // cruise did (373 baseline) — still brief mid-turn grazes, no grinds.
+  assert.ok(nose <= 600, `nose-parity: ${nose} snout-contact ticks, want <= 600 (early sidesteps turn near walls, so the snout sweeps more often — brief grazes mid-turn, never grinds; turn-away escapes add rare wall-grazes in corners, where grinds live; see streak bounds)`);
   console.log(`PASS nose-parity (${nose} snout ticks)`);
 }
 

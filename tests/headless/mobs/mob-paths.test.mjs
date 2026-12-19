@@ -3215,7 +3215,10 @@ console.log("PASS mouth-corner");
     Math.random = mulberry32(s * 101 + 7);
     let violet = false, done = false;
     try {
-      for (let t = 0; t < 1500; t++) {
+      // Blues walk their convergence now (anchored turns, no slide):
+      // approach timing along the wall shifts, so the draw patience
+      // runs longer — the >= 6/8 quality bars below are unchanged.
+      for (let t = 0; t < 2700; t++) {
         tickFarmMob(mob, DT, () => fixed);
         if (mob.roam?.entry) violet = true;
         if (mob.pos.z >= 4.5) { done = true; break; }

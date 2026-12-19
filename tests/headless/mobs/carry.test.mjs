@@ -152,7 +152,7 @@ assert.equal(staysHullPinned(rider), false, "latch hands the frame to the hook")
     target: P, path: P, pathKey: "k", blockedT: 3,
     lane: P, followLine: P, followRel: 1, followCool: 2, turnHold: 1, noseTurn: P,
     _onewide: P, passage: P, inPassage: true, oneWide: true, tunnelPass: true, wallFollow: true,
-    blendFrom: 0, blendT: 1, entryScanT: 1, entryCoolT: 1, entryCoolKey: "k",
+    turn: { from: 0, t: 1, key: "k", anchor: P, pinch: true }, entryScanT: 1, entryCoolT: 1, entryCoolKey: "k",
     roam: { mode: "commit", step: true }, stepping: true,
     hop: P, hopCd: 1, liquid: P, nav: { plan: [] },
     _detour: true, _turnAway: 1, _peerHold: true, _peerHoldAxis: 0, _peerHoldT: 1, _holdTurn: true,
@@ -165,7 +165,7 @@ assert.equal(staysHullPinned(rider), false, "latch hands the frame to the hook")
     stepTrail: [{ x: 0, z: 0, t: 0 }],
     _ledgeSeen: new Map([["k", { fails: 3 }]]), _visits: [P], _visitDist: 5,
     _stagnant: true, _tinyPocket: true, _sameLevelPocket: true,
-    _ledgeCands: [P], _ledgeCell: "k", _ledgeCellSince: 1, _ledgeDraws: new Map([["k", { t: 0 }]]),
+    _ledgeCands: [P], _ledgeCell: "k", _approachYaw: 1, _seamLock: P, _seamLastCell: P, _seamLastPos: P, _seamTravel: 9, _lastDoorLand: P, _pendingLand: P, _ledgeDraws: new Map([["k", { t: 0 }]]),
     _soakQueue: [P], _soakResume: new Map([["a", 1]]), _soakRefused: new Map([["a", 1]]),
     _soakLegs: [P], _soakDwell: 1, _soakDwellExt: 1, _soakGone: "k", _soakFace: true, _soakFaceT: 1,
     _soakPivot: true, _soakPivotT: 1, _soakLeave: P, _soakSwapT: 1, _soakSwapRev: 9,
@@ -182,7 +182,7 @@ assert.equal(staysHullPinned(rider), false, "latch hands the frame to the hook")
     target: null, path: null, pathKey: null, blockedT: 0,
     lane: null, followLine: null, followRel: 0, followCool: 0, turnHold: 0, noseTurn: null,
     _onewide: null, passage: null, inPassage: false, oneWide: false, tunnelPass: false, wallFollow: false,
-    blendFrom: null, blendT: 0, entryScanT: 0, entryCoolT: 0, entryCoolKey: null,
+    entryScanT: 0, entryCoolT: 0, entryCoolKey: null,
     roam: null, stepping: false, hop: null, hopCd: 0, liquid: null, nav: null,
     _detour: false, _turnAway: 0, _peerHold: false, _peerHoldAxis: null, _peerHoldT: 0, _holdTurn: false,
     _plan: null, _planFree: 0, _planHold: null, _prevForce: null, _rebase: false,
@@ -192,7 +192,7 @@ assert.equal(staysHullPinned(rider), false, "latch hands the frame to the hook")
     _prog: null, _progTgt: null, _progAge: 0, _progD: 0, _progBad: 0,
     _liquidCapY: null, _liquidConfined: false, _liquidRearmT: 0, _liqLastY: null, _liquidQueued: false,
     stepTrail: null, _visitDist: 0, _stagnant: false, _tinyPocket: false, _sameLevelPocket: false,
-    _ledgeCands: null, _ledgeCell: null,
+    _ledgeCands: null, _ledgeCell: null, _approachYaw: null, _seamLock: null, _seamLastCell: null, _seamLastPos: null, _seamTravel: 0, _lastDoorLand: null, _pendingLand: null,
     _soakQueue: null, _soakLegs: null, _soakDwell: 0, _soakDwellExt: 0, _soakGone: null,
     _soakFace: false, _soakFaceT: 0, _soakPivot: false, _soakPivotT: 0, _soakLeave: null,
     _soakSwapT: 0, _soakSwapRev: null,
@@ -205,7 +205,7 @@ assert.equal(staysHullPinned(rider), false, "latch hands the frame to the hook")
   for (const [field, want] of Object.entries(cleared)) {
     assert.equal(dirty[field], want, `inventory: ${field} cleared (got ${dirty[field]})`);
   }
-  assert.equal(dirty._ledgeCellSince, 42, "inventory: ledge cell dwell re-based on the clock");
+  assert.deepEqual(dirty.turn, { from: null, t: 0, key: "k", anchor: null, pinch: false }, "inventory: turn state cleared (latch key survives, like _centreKey did)");
   assert.equal(dirty._ledgeSeen.size, 0, "inventory: ledge seen forgotten");
   assert.equal(dirty._ledgeDraws.size, 0, "inventory: ledge draws forgotten");
   assert.deepEqual(dirty._visits, [], "inventory: visits forgotten");

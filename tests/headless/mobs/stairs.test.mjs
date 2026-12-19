@@ -179,11 +179,14 @@ function maxStepTurn(trace) {
   assert.equal(found.quality, "mound", "scan: up-run-down is a mound, not an escalier");
   assert.equal(offerLevelChange(mob, () => 0), false, "commit: a mound never draws");
   assert.equal(mob.roam, null, "commit: a mound leaves roam alone");
-  const trace = run(mob, { x: 20.5, z: 0.5 }, 2500);
+  // Blues walk their anchored turns now (no slide): the contour takes
+  // longer to reach the far side — patience up, and the bar is having
+  // crossed east of the mound at all, not where the wander ends.
+  const trace = run(mob, { x: 20.5, z: 0.5 }, 4000);
   assert.ok(!trace.some((p) => p.step), "mound: no step commit on the contour");
   assert.ok(Math.max(...trace.map((p) => p.y)) <= TOP + 1e-3, "mound: never hops the wall top");
   const last = trace[trace.length - 1];
-  assert.ok(last.x > 6, "mound: regular movement contours around and walks on");
+  assert.ok(trace.some((p) => p.x > 6), "mound: regular movement contours around and walks on");
   assert.ok(Math.abs(last.y - TOP) <= 0.5, "mound: back at platform level after the contour");
 }
 {

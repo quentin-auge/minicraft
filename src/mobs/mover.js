@@ -82,6 +82,23 @@ export const SERVO_SPIN = 1.2;
 // nose-overlap per turn), long enough that the drive never spins in
 // place: at farm stride ~0.4 m of travel per swing, inside one cell.
 export const BLEND_T = 0.2;
+// Engagement anchor ahead offset: the point on the fresh line the
+// turn-in is built around, measured along the new axis from the mob.
+export const ENGAGE_ANCHOR_AHEAD = 0.4;
+// Blue turn anchors are approached to this tolerance before the swing:
+// the turn lands on the follow line, so no lateral slide is ever needed
+// to converge (pure blues never take centerPull — see blueSlideAllowed).
+export const TURN_ANCHOR_TOL = 0.06;
+// Anchor approach time-box (s): an anchor the probes refuse to reach
+// (a corner-touching pinch) must not hold the turn open forever — time
+// converges regardless of position, so the swing starts anyway.
+export const TURN_ANCHOR_TIMEOUT = 0.35;
+// Anchor approach stop offset: blue anchors sit this far *behind* the
+// line intersection along the old travel axis — the swing's forward
+// drift lands the mob on the line instead of past it. Anchored swings
+// run at the same BLEND_T as 1-wide junctions (a walked arc, never a
+// pivot — a fast target would tank-turn the rear train sideways).
+export const TURN_ANCHOR_BACK = 0.2;
 // Fresh-turn hold: after a touch-ride turn the router holds the new lane
 // this many ticks while the blend arc completes (~0.5 s ≈ 1 m of travel
 // onto the new line), so it never re-decides mid-arc.
@@ -633,7 +650,7 @@ function inPlaceTurn(mob) {
 // Pure: yaw, lane axis and blend state only.
 function midSweepTurn(mob) {
   if (mob.lane == null) return false;
-  if (!((mob.blendT ?? 0) > 0 && (mob.blendT ?? 0) < 1)) return false;
+  if (!(turnState(mob).t > 0 && turnState(mob).t < 1)) return false;
   return Math.abs(normYaw(mob.yaw - mob.lane.axis)) > 0.6;
 }
 // Peers a waiter yields to: in-place turners always; mid-sweep blenders
@@ -796,7 +813,7 @@ function passScan(mob, peers) {
     if (along > PASS_HIT || along < -PASS_BACK) continue;
     const lat = Math.abs(dx * -az + dz * ax);
     const oa = o._adv;
-    const blending = (o.blendT ?? 0) > 0 && (o.blendT ?? 0) < 1;
+    const blending = turnState(o).t > 0 && turnState(o).t < 1;
     const inTurn = inPlaceTurn(o);
     const advancing = oa == null || oa >= (o.speed ?? mob.speed) * SERVO_STEP * 0.1;
     const mobile = blending || inTurn || advancing;
@@ -1133,7 +1150,7 @@ function passAnticipate(mob, dt, peers) {
     // Wide lateral gate: corner meetings converge far off-axis (the
     // flood-fill connectivity below still gates through-wall pairs).
     if (Math.abs(dx * -az + dz * ax) > PRE_LAT) continue;
-    const blending = (o.blendT ?? 0) > 0 && (o.blendT ?? 0) < 1;
+    const blending = turnState(o).t > 0 && turnState(o).t < 1;
     const oa = o._adv;
     if (!blending && !inPlaceTurn(o) && oa != null && oa < (o.speed ?? mob.speed) * SERVO_STEP * 0.1) continue;
     // Closing courses: each approach projected on its own heading, so a
@@ -1160,8 +1177,8 @@ function passAnticipate(mob, dt, peers) {
   if (!mob._passSide) mob._passSide = 1;
   // Turn meeting: hug the wall early; open corridor: hover mid. Blends,
   // dead-end tips, corners ahead, or a rotating peer all read as turn.
-  const peerBlending = (best.peer.blendT ?? 0) > 0 && (best.peer.blendT ?? 0) < 1;
-  mob._passHug = ((mob.blendT ?? 0) > 0 && (mob.blendT ?? 0) < 1) || peerBlending ||
+  const peerBlending = turnState(best.peer).t > 0 && turnState(best.peer).t < 1;
+  mob._passHug = (turnState(mob).t > 0 && turnState(mob).t < 1) || peerBlending ||
     inPlaceTurn(best.peer) || mob.noseTurn != null || hasTurnAhead(mob, mob.lane.axis);
 }
 // Meeting over: drop the window (the settle tail below glides the body
@@ -1457,6 +1474,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // erected as a touch ride. Non-members — and latent seam traffic —
   // keep tryPreLane (shore hops, frontal/flank latches, guided handoffs).
   const pre = (mob._onewide && !seamLatent) ? undefined : tryPreLane(mob, dt, supported, floating, sense, rand);
+  let engagedNow = false;
   if (pre === "touch") {
     // Contact latch erected the lane: sense again along it, virtual wall up.
     sense = senseLane(mob, supported, floating);
@@ -1477,6 +1495,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
       mob.followCool = FOLLOW_COOL;
       return false;
     }
+    engagedNow = true;
   } else if (pre !== undefined) return pre;
   // Junction draws come from the mob's own stream (seeded once below), not
   // the ambient rand: roam refactors can never reshuffle junction outcomes.
@@ -1520,7 +1539,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
     const back = ow.yieldAxis ?? oppositeWind(ahead);
     mob.lane = { axis: back, entry: ahead, lockX: cx, lockZ: cz };
     mob.noseTurn = { axis: back, lockX: cx, lockZ: cz, x: mob.pos.x, z: mob.pos.z };
-    mob.blendFrom = null; mob.blendT = 0;
+    { const turn = turnState(mob); turn.from = null; turn.t = 0; }
   }
   const reversing = mob._onewide?.closed || (ow?.yieldT ?? 0) > 0;
   const turning = reversing && mob.noseTurn && mob.lane && yawDiff(mob.yaw, mob.noseTurn.axis) > 0.1;
@@ -1697,7 +1716,32 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
         keepKey != null ? { key: keepKey } : undefined);
     }
   }
-  if (res.event === "uturn") {
+  // Anchored turn approach in progress: hold the lane and let
+  // blendTurn walk the approach bearing — take re-decisions frozen
+  // so the approach cannot cross a decision boundary mid-turn (on
+  // corner-touching geometry that flip picks the wrong arm). The same
+  // freeze covers the tick a swing lands off-line: re-anchor there
+  // first, or the follow-exit re-decide below drops the ride before
+  // the straight-line stamp further down ever runs.
+  const approaching = anchorApproaching(mob);
+  const swinging = !!turnState(mob).anchor && turnState(mob).t < 1 && turnState(mob).from != null &&
+    Math.abs(normYaw(mob.lane.axis - turnState(mob).from)) > 1e-6;
+  const landedOffLine = !approaching && !swinging && pureBlue(mob, floating) && turnState(mob).anchor &&
+    turnState(mob).t >= 1 && blueLineOffset(mob) > TURN_ANCHOR_TOL * 2 &&
+    !blueSlideAllowed(mob, peers, floating);
+  if (approaching || swinging || landedOffLine) {
+    if (landedOffLine) {
+      if (steppedFaceAhead(mob) ||
+          !wallContinuesAhead(mob, mob.lane.axis, normYaw(mob.lane.axis - (mob.followLine.rel ?? 1) * Math.PI / 2), mob.followLine.face)) {
+        { const turn = turnState(mob); turn.anchor = null; turn.pinch = true; }
+      } else {
+        const [rax, raz] = stepVec(mob.lane.axis);
+        beginTurn(mob, reanchorPoint(mob), mob.lane.axis, rax, raz, { floating, clearTol: 0.02 });
+      }
+    }
+    res.event = "lock-turn";
+    res.lane = mob.lane;
+  } else if (res.event === "uturn") {
     // A committed mob never flips 180°: convert to a hole-ward guided
     // ride (violet survives on the guide key), else release to the direct
     // walk and keep pushing — the stall path converts it next, the
@@ -1726,6 +1770,10 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
     const inner = touchRide ? innerTurn(mob, prevAxis, supported, floating) : null;
     if (inner == null) return seekDeadEnd(mob, dt, supported, floating, peers, rand);
     mob.lane = { axis: inner.axis, entry: oppositeWind(inner.axis), lockX: cx, lockZ: cz };
+    if (inner.anchorPt) {
+      const [pdx, pdz] = stepVec(prevAxis);
+      beginTurn(mob, inner.anchorPt, inner.axis, pdx, pdz, { continues: !inner.pinchTurn, floating });
+    }
     mob.followLine = inner.followLine;
     mob.stuckT = 0;
     mob.turnHold = TURN_HOLD_TICKS;
@@ -1799,7 +1847,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
         dropRail(mob);
         return false;
       }
-      adoptCornerTurn(mob, corner, cx, cz, res);
+      adoptCornerTurn(mob, corner, cx, cz, res, floating);
     } else if (sense.fwdOpen) {
         // A liquid-faced ride never U-turns or holds straight here: drop
         // and re-decide, so the corner can face the mob into the water.
@@ -1886,7 +1934,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
           dropRail(mob);
           return false;
         }
-        adoptCornerTurn(mob, corner, cx, cz, res);
+        adoptCornerTurn(mob, corner, cx, cz, res, floating);
       } else {
         // Plan priority: the wall's own exit must serve the planned line
         // — a ride that would walk off the plan ends here instead.
@@ -1895,6 +1943,10 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
           return false;
         }
         mob.lane = { axis: keep.axis, entry: oppositeWind(keep.axis), lockX: cx, lockZ: cz };
+        if (keep.anchorPt) {
+          const [pdx, pdz] = stepVec(prevAxis);
+          beginTurn(mob, keep.anchorPt, keep.axis, pdx, pdz, { continues: !keep.pinchTurn, floating });
+        }
         mob.followLine = keep.followLine;
       }
     }
@@ -1906,6 +1958,39 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   if (planVetoesRail(mob, mob.lane?.axis)) {
     dropRail(mob);
     return false;
+  }
+  // Fresh engagement (a lane erected this tick from lane-less): build
+  // the turn-in as a junction-style anchored turn onto the new line
+  // (see blendTurn/beginTurn) — the anchor sits on the line a short
+  // stride ahead of the mob's projection, backed off along the exact
+  // heading so the arc's lateral drift lands on the line, not past
+  // it. Stepped face ahead (teeth/diagonal steps within a few cells):
+  // the anchored approach lands off-line there and the straight keep
+  // collapses — pinch mode (marker swing + legacy slide) instead.
+  if (engagedNow && mob.lane && mob.followLine?.touch === true && !turnState(mob).anchor) {
+    const [ax, az] = stepVec(mob.lane.axis);
+    const line = mob.followLine.line + (mob._lineOff ?? 0);
+    const pt = ax !== 0
+      ? { x: mob.pos.x + ax * ENGAGE_ANCHOR_AHEAD, z: line }
+      : { x: line, z: mob.pos.z + az * ENGAGE_ANCHOR_AHEAD };
+    const hx = Math.sin(mob.yaw), hz = Math.cos(mob.yaw);
+    beginTurn(mob, pt, mob.lane.axis, hx, hz, { continues: !steppedFaceAhead(mob), floating });
+  } else if (pureBlue(mob, floating) && mob.lane && mob.followLine?.touch === true && !turnState(mob).anchor &&
+             !blueSlideAllowed(mob, peers, floating)) {
+    // Straight-line re-anchor: a pure ride never slides back onto its
+    // line, so an offset past twice the anchor tolerance (swing drift,
+    // a shove) is walked off as a small anchored S-curve instead — an
+    // approach to a point on the line ahead, then the swing back onto
+    // the axis there. Displacement stays along the yaw throughout.
+    if (blueLineOffset(mob) > TURN_ANCHOR_TOL * 2) {
+      if (steppedFaceAhead(mob) ||
+          !wallContinuesAhead(mob, mob.lane.axis, normYaw(mob.lane.axis - (mob.followLine.rel ?? 1) * Math.PI / 2), mob.followLine.face)) {
+        turnState(mob).pinch = true;
+      } else {
+        const [rax, raz] = stepVec(mob.lane.axis);
+        beginTurn(mob, reanchorPoint(mob), mob.lane.axis, rax, raz, { floating, clearTol: 0.02 });
+      }
+    }
   }
   blendTurn(mob, dt, res);
   return cruiseLane(mob, dt, supported, floating, res, rand, peerGate, peers, turnGate);
@@ -2818,10 +2903,16 @@ function innerTurn(mob, prevAxis, supported, floating) {
     // Parallel rides keep their offset across the rounding, never sliding.
     const gentle = mob.followLine.gentle === true || mob.followLine.guideKey != null;
     const noSlide = mob.followLine.noSlide === true;
+    const newLine = m.face - m.dirSign * (VIRTUAL_W / 2);
+    const continues = wallContinuesAhead(mob, Q, check, m.face);
     return {
       axis: Q,
+      // Anchor point for beginTurn (eligibility there decides
+      // approach vs pinch vs legacy).
+      anchorPt: lineIntersectionPt(prevAxis, mob.followLine.line, newLine),
+      pinchTurn: !continues,
       followLine: {
-        axis: Q, line: m.face - m.dirSign * (VIRTUAL_W / 2), side: -m.dirSign,
+        axis: Q, line: newLine, side: -m.dirSign,
         rel, virtual: true, touch: true,
         fresh: gentle ? GENTLE_FRESH_TICKS : TURN_HOLD_TICKS, face: m.face,
         t: mob.followLine.t ?? 0, wallSpan: mob.followLine.wallSpan,
@@ -2836,10 +2927,18 @@ function innerTurn(mob, prevAxis, supported, floating) {
 // tip take: carry the line onto the perpendicular and hold the new lane
 // while the blend arc completes (the router would otherwise re-decide
 // mid-arc and flip back onto the old wall).
-function adoptCornerTurn(mob, corner, cx, cz, res) {
+function adoptCornerTurn(mob, corner, cx, cz, res, floating = false) {
   const { axis, face, dirSign, sideDir } = corner;
   const rel = yawDiff(sideDir, normYaw(axis - Math.PI / 2)) < 1e-9 ? 1 : -1;
+  // Anchored turn (approach + swing, takes frozen meanwhile — see
+  // anchorApproaching): the rounding lands on the new line, so pure
+  // blues never slide onto it after. Guided and parallel (noSlide)
+  // rides keep their legacy swing + slide.
+  const continues = wallContinuesAhead(mob, axis, normYaw(axis - rel * Math.PI / 2), face);
+  const pt = lineIntersectionPt(mob.lane.axis, mob.followLine.line, face - dirSign * (VIRTUAL_W / 2));
+  const [odx, odz] = stepVec(mob.lane.axis);
   mob.lane = { axis, entry: oppositeWind(axis), lockX: cx, lockZ: cz };
+  beginTurn(mob, pt, axis, odx, odz, { continues, floating, clearTol: 0.04 });
   // Gentle rides stay gentle across the rounding (a full fresh here
   // would reintroduce mid-ride the yank the latch softened), and so do
   // hole-ward (guide-carrying) lines mid-commit.
@@ -3003,11 +3102,17 @@ function followExit(mob, prevAxis, supported, floating) {
     // Hole-ward (guide-carrying) lines converge gently too: a take mid-commit
     // must never yank the mob sideways off its hole-ward slide.
     const gentle = mob.followLine.gentle === true || mob.followLine.guideKey != null;
+    const newLine = win.m.face - win.m.dirSign * (VIRTUAL_W / 2);
+    const continues = E !== prevAxis && wallContinuesAhead(mob, E, normYaw(E - rel * Math.PI / 2), win.m.face);
     return {
       axis: E,
+      pinchTurn: !continues,
+      // Turn takes carry an anchor point for beginTurn (eligibility
+      // and approach-vs-pinch decided there).
+      anchorPt: E !== prevAxis ? lineIntersectionPt(prevAxis, mob.followLine.line, newLine) : null,
       followLine: {
         axis: E,
-        line: win.m.face - win.m.dirSign * (VIRTUAL_W / 2),
+        line: newLine,
         side: -win.m.dirSign,
         rel, virtual: true,
         touch: mob.followLine.touch === true,
@@ -3040,6 +3145,9 @@ function carriedRide(mob) {
 function dropFollowLine(mob) {
   mob.followLine = null;
   mob.turnHold = 0;
+  const turn = turnState(mob);
+  turn.anchor = null;
+  turn.pinch = false;
 }
 
 // Liquid-faced touch rides never round corners: at the first inner or
@@ -3169,7 +3277,7 @@ function seekDeadEnd(mob, dt, supported, floating, peers = null, rand = Math.ran
   upkeepPassing(mob, dt, supported, floating, peers);
   applyPassRamp(mob, dt, supported, floating);
   mob._yieldHold = peers != null && turnYieldHold(mob, peers);
-  const recentered = centerPull(mob, dt, supported, floating, true, peers);
+  const recentered = blueSlideAllowed(mob, peers, floating) ? centerPull(mob, dt, supported, floating, true, peers) : 0;
   // Dead-end seek refuses pit descents (see descendOk): the pit lip is
   // the end of the line — touch it, turn, leave. Peer-gated like every
   // other drive: the seek walks nose-to-the-end, so without the gate it
@@ -3258,56 +3366,290 @@ function seekDeadEnd(mob, dt, supported, floating, peers = null, rand = Math.ran
   return true;
 }
 
+// The one turn driver for every laned turn — 1-wide junctions, wall-
+// follow engagements and corner roundings alike: an optional approach
+// to the turn anchor along the yaw, then a timed swing onto the lane
+// axis. The drive (cruiseLane) only ever walks along the live yaw, so
+// no turn displaces laterally to the facing while it swings.
+// Anchor sources, in precedence order:
+// - a diagonal seam junction: the membership cell centre, approached
+//   to its legacy 0.22 tolerance (void corner cells, no wall face to
+//   clear, and the bit-identical seam traces depend on it);
+// - `mob.turn.anchor`, stamped by the blue takes (inner-corner and
+//   outer-rounding line intersections, fresh engagements' line point):
+//   approached to TURN_ANCHOR_TOL before the swing, with take decisions
+//   frozen meanwhile (anchorApproaching in servoTick) and a time-boxed
+//   latch for probe-refused pinches — the turn lands on the line, so
+//   pure blues never need the cruise slide. It rides on the mob, not
+//   the lane object (lane objects are rebuilt per tick by the takes).
+// The one turn state: swing progress (`from`/`t`), the approach latch
+// (`key`), the stamped anchor and the pinch flag. Lazily created so
+// lane-less mobs and bare test factories carry none of it.
+function turnState(mob) {
+  return mob.turn ??= { from: null, t: 0, key: null, anchor: null, pinch: false };
+}
+function laneAnchorOf(mob) {
+  const cell = mob._onewide?.atSeam ? mob._onewide?.cell : null;
+  if (cell && mob.lane) {
+    const [oax, oaz] = stepVec(mob.lane.axis);
+    if (oax && oaz) {
+      return { x: cell[0] + 0.5, z: cell[1] + 0.5, tol: 0.22, key: `${cell[0]},${cell[1]}:${mob.lane.axis}` };
+    }
+  }
+  return turnState(mob).anchor;
+}
+function makeTurnAnchor(x, z, axis, dx = 0, dz = 0, tol = TURN_ANCHOR_TOL) {
+  return { x, z, tol, key: `${x.toFixed(2)},${z.toFixed(2)}:${axis}`, dx, dz };
+}
+// Stamp a turn anchor, or flag the pinch turn when the anchor is not
+// approachable from here (corner-touching geometry: approaching it
+// crosses take-decision boundaries mid-turn and the ride unravels).
+// Pinch turns swing by time from the take position like the legacy
+// rounds, with the slide allowed until the next anchored turn.
+function stampAnchor(mob, anchor, forcePinch = false, clearTol = 0.15) {
+  const turn = turnState(mob);
+  if (anchor && !forcePinch && anchorReachable(mob, anchor, clearTol)) {
+    turn.anchor = anchor;
+    turn.pinch = false;
+  } else {
+    turn.anchor = anchor;
+    turn.pinch = anchor != null;
+  }
+}
+// Is the mob still short of its stored anchor along the direction it
+// was travelling when the anchor was stamped? Past it, the approach
+// would walk backwards — latch and swing by time instead.
+function anchorAhead(mob, a) {
+  return (a.x - mob.pos.x) * a.dx + (a.z - mob.pos.z) * a.dz > a.tol;
+}
+// Intersection of the old and new follow lines — the bend point a corner
+// turn is built around. Old/new axes are perpendicular, so each line
+// supplies one coordinate of the point.
+function lineIntersectionPt(oldAxis, oldLine, newLine) {
+  const [oax] = stepVec(oldAxis);
+  return oax !== 0 ? { x: newLine, z: oldLine } : { x: oldLine, z: newLine };
+}
+// The one stamp entry for every blue turn (engagement, inner/outer
+// corners, follow-exit turns, straight-line re-anchors): eligibility
+// and the approach-vs-pinch decision live here, nowhere else. Sites
+// only construct the anchor point; `continues` (the new face runs on)
+// and `clearTol` (approach clearance) are the caller-supplied geometry.
+function beginTurn(mob, pt, axis, dx, dz, { continues = true, floating = false, clearTol = 0.15 } = {}) {
+  const fl = mob.followLine;
+  const eligible = pt && mob.lane && fl?.touch === true && fl.guideKey == null &&
+    fl.gentle !== true && fl.noSlide !== true && fl.liquidFace !== true &&
+    !liquidGated(mob, floating);
+  if (!eligible) { const turn = turnState(mob); turn.anchor = null; turn.pinch = false; return; }
+  const anchor = makeTurnAnchor(pt.x - dx * TURN_ANCHOR_BACK, pt.z - dz * TURN_ANCHOR_BACK, axis, dx, dz,
+    continues ? TURN_ANCHOR_TOL : Infinity);
+  stampAnchor(mob, anchor, !continues, clearTol);
+}
+// Pure wall-follows never slide laterally — not in cruise, not in a
+// seek, not in a hold. Their turns land them on the line by geometry
+// (anchored approach + swing in blendTurn, like 1-wide junctions
+// landing on the cell centre), and any residual offset from a
+// disturbance simply persists in parallel until the next anchored
+// turn re-centres it. Two sanctioned exceptions keep the legacy slide:
+// entry-owned rides (guided hole-ward slide, pending erect — the entry
+// machinery rides its line) and live peer meetings (the sidestep is a
+// lateral maneuver by design; there is no forward room to walk out of
+// a nose-to-nose pair). Red rails are not touch rides and keep their
+// centering slide untouched.
+// Liquid gate for the zero-slide regime: only water the mob is about
+// to ENTER keeps the legacy slide (and never stamps anchors) —
+// floating in it, already in the liquid regime, or an accessible tall
+// column straight ahead (the entry probe: surface above the step-up
+// window, pools and shallow troughs never arm it). A walled column —
+// solid face between mob and water — probes null and rides as the
+// plain wall it is; liquid drives own their graze allowances and
+// deterministic exit latches around rims and pillars, and the walked
+// convergence reshuffles column metering past what those absorb
+// (liquidcolumn crowd/stress rigs).
+function liquidGated(mob, floating = false) {
+  if (floating || mob.liquid != null || liquidEntryProbe(mob, floating) != null) return true;
+  // Tall water nearby (a column beside a solid face, which the frontal
+  // probe cannot see): dry approaches to its mouth still reshape
+  // column metering, so the legacy regime covers the neighbourhood —
+  // shallow water (troughs, pools) never gates.
+  if (!liquidOverlapAt(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw + 3.0, mob.h + 1)) return false;
+  for (const [ox, oz] of [[0, 0], [2.5, 0], [-2.5, 0], [0, 2.5], [0, -2.5], [2.5, 2.5], [2.5, -2.5], [-2.5, 2.5], [-2.5, -2.5]]) {
+    const span = liquidSpanAt(mob.pos.x + ox, mob.pos.z + oz, mob.pos.y, mob.h);
+    if (span && span.top - span.bottom >= 3) return true;
+  }
+  return false;
+}
+function pureBlue(mob, floating = false) {
+  // Gentle rides (2-wide mouth exits) converge by their soft slide by
+  // design — passage threading machinery, like guided rides.
+  return !liquidGated(mob, floating) && mob.followLine?.touch === true && mob.followLine.guideKey == null &&
+    mob.roam?.entry !== true && mob.followLine.liquidFace !== true &&
+    mob.followLine.gentle !== true;
+}
+function meetingAhead(mob, peers) {
+  if (!peers || !mob.lane) return false;
+  const [ax, az] = stepVec(mob.lane.axis);
+  for (const o of peers) {
+    if (o === mob || !o.alive || Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
+    const along = dx * ax + dz * az, lat = dx * -az + dz * ax;
+    if (along > -1.0 && along < 2.2 && Math.abs(lat) < 1.2) return true;
+  }
+  return false;
+}
+function blueSlideAllowed(mob, peers, floating = false) {
+  if (!pureBlue(mob, floating)) return true;
+  if (turnState(mob).pinch) return true;
+  if (mob._lineOff) return true;
+  return meetingAhead(mob, peers);
+}
+// Lateral distance from the follow line (pure rides carry no sidestep
+// offset here — _lineOff rides are slide-exempt and never re-anchor).
+function blueLineOffset(mob) {
+  if (!mob.lane || !mob.followLine) return 0;
+  const [ax] = stepVec(mob.lane.axis);
+  return ax !== 0 ? Math.abs(mob.followLine.line - mob.pos.z) : Math.abs(mob.followLine.line - mob.pos.x);
+}
+// Fresh re-anchor point on the line ahead of the mob (straight-line
+// S-curve stamp, dir = current lane axis).
+function reanchorPoint(mob) {
+  const [ax, az] = stepVec(mob.lane.axis);
+  const line = mob.followLine.line;
+  return ax !== 0
+    ? { x: mob.pos.x + ax * ENGAGE_ANCHOR_AHEAD, z: line }
+    : { x: line, z: mob.pos.z + az * ENGAGE_ANCHOR_AHEAD };
+}
+// Stepped face ahead: the wall face measured 2–3 cells ahead along
+// the lane differs from the followed face plane (teeth, diagonal
+// steps). Anchored approaches/S-curves there land off-line and the
+// straight keep collapses into seam/red drops — those corners ride
+// the pinch mode (marker swing + legacy slide) instead.
+function steppedFaceAhead(mob) {
+  if (!mob.lane || !mob.followLine || mob.followLine.face == null) return false;
+  const [ax, az] = stepVec(mob.lane.axis);
+  const check = normYaw(mob.lane.axis - (mob.followLine.rel ?? 1) * Math.PI / 2);
+  for (const ahead of [2.0, 3.0]) {
+    const m = measureWallTake(mob, mob.lane.axis, check,
+      { x: mob.pos.x + ax * ahead, z: mob.pos.z + az * ahead }, 2.2, true);
+    if (m && Math.abs(m.face - mob.followLine.face) > 1e-9) return true;
+  }
+  return false;
+}
+// Does the wall face continue on the same plane two cells ahead
+// along the new axis? Anchored approaches settle only on continuing
+// faces; at a 1-cell face (corner-touching steps) the turn rides the
+// pinch mode instead (marker swing + legacy slide).
+function wallContinuesAhead(mob, axis, checkYaw, face) {
+  const [ax, az] = stepVec(axis);
+  const m = measureWallTake(mob, axis, checkYaw,
+    { x: mob.pos.x + ax * 2.0, z: mob.pos.z + az * 2.0 }, 2.2, true);
+  return m != null && Math.abs(m.face - face) < 1e-9;
+}
+// Is a stored anchor approach still walking to its point (unlatched,
+// yaw far from the lane axis)? While true, servoTick freezes take
+// re-decisions — the approach path must not cross a take-decision
+// boundary mid-turn (the corner-touching failure of the naive
+// approach). The lane holds; blendTurn drives the bearing.
+function anchorApproaching(mob) {
+  const a = turnState(mob).anchor;
+  return !!a && !!mob.lane && turnState(mob).key !== a.key && anchorAhead(mob, a) &&
+    anchorReachable(mob, a) &&
+    (Math.abs(normYaw(mob.lane.axis - mob.yaw)) > Math.PI / 8 ||
+     Math.hypot(a.x - mob.pos.x, a.z - mob.pos.z) > a.tol);
+}
+// Can the body actually walk the straight segment to the anchor? At a
+// corner-touching pinch the anchor sits across the inflated corner
+// square — approaching it stalls against the diagonal cells and the
+// take decisions flip; there the turn latches and swings by time from
+// the take position instead (the baseline corner behaviour).
+function anchorReachable(mob, a, clearTol = 0.15) {
+  if (Math.hypot(a.x - mob.pos.x, a.z - mob.pos.z) <= a.tol) return true;
+  if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, a.x, a.z)) return false;
+  // Inflated-clearance samples along the segment: a bare-walkable
+  // segment can still thread a corner-touching pinch, where
+  // approaching changes which takes measure valid mid-turn — swing
+  // by time there instead. Only a substantial overlap on BOTH axes
+  // counts (the pinch corner); a shallow graze along one face
+  // (correction toward a pressed wall) still approaches.
+  const hw2 = mob.hw + 0.12;
+  const solidAt = makeCellSolid(mob);
+  for (const t of [0.25, 0.5, 0.75]) {
+    const mx = mob.pos.x + (a.x - mob.pos.x) * t, mz = mob.pos.z + (a.z - mob.pos.z) * t;
+    for (let bx = Math.floor(mx - hw2); bx <= Math.floor(mx + hw2); bx++) {
+      for (let bz = Math.floor(mz - hw2); bz <= Math.floor(mz + hw2); bz++) {
+        if (!solidAt(bx, bz)) continue;
+        const ox = Math.min(mx + hw2, bx + 1) - Math.max(mx - hw2, bx);
+        const oz = Math.min(mz + hw2, bz + 1) - Math.max(mz - hw2, bz);
+        if (ox > clearTol && oz > clearTol) return false;
+      }
+    }
+  }
+  return true;
+}
 // Junction turning: timed blend swinging from the entry heading toward the
 // exit axis over BLEND_T, starting exactly at the current yaw — never a
 // snap, so the drive never spins in place. Distance-based blending
 // deadlocks (the target converges only as the mob nears the cell centre,
 // but the nose-footing probe can refuse that very approach); time
 // converges regardless of position, and the drive probes keep every arc
-// honest. Every other tick holds the lane axis directly.
+// honest. Seam turns carrying an approach anchor first walk to it along
+// the yaw (the approach bearing) — a blend starting off-anchor swings the body over
+// the lateral corner cells (poses there refuse on footing, the lane
+// stalls at the corner point and drops). Every other tick holds the
+// lane axis directly.
 function blendTurn(mob, dt, res) {
-  if (res.event === "junction" || res.event === "lock-turn") {
-    // Diagonal junction turns happen at the membership cell CENTRE: a
-    // blend starting at the cell-entry corner swings the body over the
-    // lateral void corner cells (poses there refuse on footing, the
-    // lane stalls at the corner point and drops) — drive to the centre
-    // first (along the incoming axis the centrePull line already
-    // follows), then blend from there. Cardinal turns keep the timed
-    // blend from entry (corridor walls hold the pose inside the cell).
-    const cell = mob._onewide?.atSeam ? mob._onewide?.cell : null;
-    const [oax, oaz] = cell ? stepVec(mob.lane.axis) : [0, 0];
-    if (cell && oax && oaz) {
-      const dcx = cell[0] + 0.5 - mob.pos.x, dcz = cell[1] + 0.5 - mob.pos.z;
-      // Latched per junction: once centred, the blend owns the turn —
-      // re-seeking on overshoot would ping-pong around the centre and
-      // never finish the swing. Straight-through junctions (no real
-      // turn) never seek at all: the lane already runs through centre.
-      const ckey = `${cell[0]},${cell[1]}:${mob.lane.axis}`;
-      if (mob._centreKey !== ckey && Math.abs(normYaw(mob.lane.axis - mob.yaw)) > Math.PI / 8) {
-        if (Math.hypot(dcx, dcz) > 0.22) {
-          mob.yawTarget = Math.atan2(dcx, dcz);
-          mob.blendFrom = null; mob.blendT = 0;
-          return;
-        }
-        mob._centreKey = ckey;
+  const turn = turnState(mob);
+  let anchor = mob.lane ? laneAnchorOf(mob) : null;
+  // A stored anchor is consumed the tick *after* its swing completes,
+  // so the final swing tick still reads as turning in cruiseLane.
+  if (anchor && anchor === turn.anchor && turn.key === anchor.key &&
+      turn.t >= 1 && turn.from != null) {
+    turn.anchor = null;
+    anchor = null;
+  }
+  if (res.event === "junction" || res.event === "lock-turn" || turn.anchor) {
+    // Latched per turn: once centred, the blend owns the turn —
+    // re-seeking on overshoot would ping-pong around the anchor and
+    // never finish the swing. Straight-through junctions (no real
+    // turn) never seek at all: the lane already runs through centre.
+    // Stored anchors approach regardless of yaw error (a straight-line
+    // re-anchor starts yaw-aligned); derived seam anchors keep the
+    // legacy far-yaw gate.
+    if (anchor?.tol != null && turn.key !== anchor.key &&
+        (anchor === turn.anchor ||
+         Math.abs(normYaw(mob.lane.axis - mob.yaw)) > Math.PI / 8)) {
+      const dcx = anchor.x - mob.pos.x, dcz = anchor.z - mob.pos.z;
+      // Stored anchors carry the approach clock (derived seam anchors
+      // are rebuilt per tick and keep the pure distance rule).
+      const stored = anchor === turn.anchor;
+      if (stored) anchor.t = (anchor.t ?? 0) + dt;
+      if (Math.hypot(dcx, dcz) > anchor.tol && anchorAhead(mob, anchor) &&
+          (!stored || anchorReachable(mob, anchor)) &&
+          !(stored && anchor.t > TURN_ANCHOR_TIMEOUT)) {
+        mob.yawTarget = Math.atan2(dcx, dcz);
+        turn.from = null; turn.t = 0;
+        return;
       }
+      turn.key = anchor.key;
     }
     // Restart the swing only for a fresh junction (blend finished or never
     // started): re-resetting from the live yaw every tick turns the 0.3 s
     // ease into a permanent creep, so the drive marches diagonally instead
     // of turning — open-field wall rides would parade instead of rounding.
     // A persistent junction rides out one single blend, like a one-tick one.
-    if (res.event === "junction" && ((mob.blendT ?? 0) >= 1 || mob.blendFrom == null)) {
-      mob.blendFrom = mob.yaw; mob.blendT = 0;
+    // Anchor turns restart on the fresh anchor alone (turn.from cleared
+    // by the approach phase or the lane-less drop before it).
+    if ((res.event === "junction" && (turn.t >= 1 || turn.from == null)) ||
+        (anchor && turn.anchor && turn.from == null)) {
+      turn.from = mob.yaw; turn.t = 0;
     }
-    const from = mob.blendFrom ?? mob.yaw;
-    const t = Math.min(1, (mob.blendT ?? 0) + dt / BLEND_T);
-    mob.blendT = t;
+    const from = turn.from ?? mob.yaw;
+    const t = Math.min(1, turn.t + dt / BLEND_T);
+    turn.t = t;
     const s = t * t * (3 - 2 * t);
     mob.yawTarget = from + normYaw(mob.lane.axis - from) * s;
   } else {
-    mob.blendFrom = null;
-    mob.blendT = 0;
+    turn.from = null;
+    turn.t = 0;
     mob.yawTarget = mob.lane.axis;
   }
 }
@@ -3767,6 +4109,9 @@ function cruiseLane(mob, dt, supported, floating, res, rand = Math.random, peerG
   // rotates ahead — the waiter keeps its line so the post-turn handoff is
   // the ordinary passing instead of a re-rail lottery.
   mob._yieldHold = peers != null && turnYieldHold(mob, peers);
+  // Pure wall-follows never slide (see blueSlideAllowed): their turns
+  // land them on the line by geometry, any residual offset persists.
+  const slideOK = blueSlideAllowed(mob, peers, floating);
   const cruiseBase = makeStepOk(mob, supported, floating, 0, mob.yaw, 0, wallShrink(mob));
   const cruiseOk = wrapStepOk(mob, cruiseBase);
   // Peer-stall discipline: a sustained grind breaks into the mutual
@@ -3808,7 +4153,7 @@ function cruiseLane(mob, dt, supported, floating, res, rand = Math.random, peerG
         mob._peerHold = false; mob._peerStall = 0;
         if (peerGrindEscape(mob, dt, supported, floating, peers, null)) return true;
       } else {
-        centerPull(mob, dt, supported, floating, false, peers);
+        if (slideOK) centerPull(mob, dt, supported, floating, false, peers);
         mob.stuckT = 0;
         return true;
       }
@@ -3852,11 +4197,15 @@ function cruiseLane(mob, dt, supported, floating, res, rand = Math.random, peerG
   // Lateral centering on straights: yaw stays locked on the corridor
   // axis (no hunting), the body slides toward the lane middle when free —
   // the cell centre in a true 1-wide corridor, the virtual-lane middle
-  // while wall-following. Turns and seeks centre through centerPull above.
-  const recentered = res.event === "cruise"
+  // while wall-following. Turns and seeks centre through centerPull above,
+  // except pure blues (see slideOK above): their anchored turns already
+  // land them on the line, so there is nothing to slide.
+  const recentered = !slideOK || res.event === "cruise"
     ? 0
     : centerPull(mob, dt, supported, floating, true, peers);
-  if (dist === 0 && recentered === 0 && err < SERVO_SPIN) mob.servoStall = (mob.servoStall ?? 0) + dt;
+  // An anchored turn in progress (approach or swing) legitimately
+  // pivots with dist 0 for stretches — never read that as a stall.
+  if (dist === 0 && recentered === 0 && err < SERVO_SPIN && !turnState(mob).anchor) mob.servoStall = (mob.servoStall ?? 0) + dt;
   else mob.servoStall = 0;
   // A held passing meeting (or its settle tail) never trips the stall
   // release: refusing a brush inside the passing budget is the crossing
@@ -3871,7 +4220,7 @@ function cruiseLane(mob, dt, supported, floating, res, rand = Math.random, peerG
   // the shared escape owns the maneuver, the stall below owns the state
   // after it.
   if (grindWatchTick(mob, dt, supported, floating, peers, null)) return true;
-  if (res.event === "cruise") centerPull(mob, dt, supported, floating, false, peers);
+  if (res.event === "cruise" && slideOK) centerPull(mob, dt, supported, floating, false, peers);
   mob.stuckT = 0;
   return true;
 }

@@ -900,7 +900,11 @@ function seamCrossRun(mobSeed = 31) {
   });
   assert.ok(meetSeen, "seam pair: a meeting opens on the seam");
   assert.ok(swaps >= 1, `seam pair: the bodies get past each other (swaps=${swaps})`);
-  assert.ok(Math.max(...maxStills) < 300, `seam pair: no job-long freeze (${maxStills})`);
+  // Anchored blue turns pace the platform perimeter slower than the
+  // old slide cruise (approach + swing per corner) — the bound is a
+  // job-long freeze guard, not a speed assertion: the mob keeps
+  // moving within the cell throughout.
+  assert.ok(Math.max(...maxStills) < 400, `seam pair: no job-long freeze (${maxStills})`);
   console.log("PASS onewide-seam-pair");
 }
 {

@@ -123,8 +123,7 @@ export function resetMobMotion(mob) {
   mob.oneWide = false;
   mob.tunnelPass = false;
   mob.wallFollow = false;
-  mob.blendFrom = null;
-  mob.blendT = 0;
+  if (mob.turn) { mob.turn.from = null; mob.turn.t = 0; mob.turn.anchor = null; mob.turn.pinch = false; }
   mob.entryScanT = 0;
   mob.entryCoolT = 0;
   mob.entryCoolKey = null;
