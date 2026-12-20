@@ -193,6 +193,11 @@ const SEEDS = [1, 2, 7, 42, 31337];
   const seed = 7;
   setPlanetSeed(seed);
   const p0 = bodyByKey("p0");
+  // Section 4 wiped p0 after building it: a built-then-gone body drops out
+  // of the geometric pick, so rebuild it for the pick assertions below.
+  generateBody(p0, seed, setBlock, getBlock);
+  markBodyBuilt(seed, "p0");
+  markBodiesDirty();
   const norm = (x, y, z) => {
     const l = Math.hypot(x, y, z);
     return { x: x / l, y: y / l, z: z / l };
@@ -422,4 +427,28 @@ const SEEDS = [1, 2, 7, 42, 31337];
   resetPlanets();
   assert.equal(bodyWiped(seed, key), false, "reset clears wiped flags");
   console.log("PASS planets-cone-wiped");
+}
+
+// 13. Built-then-destroyed bodies drop out of the geometric pick (no ghost
+// surface to place on or grapple); unbuilt bodies keep first-touch picks,
+// and debris touches do not resurrect a wiped body.
+{
+  const seed = 7;
+  setPlanetSeed(seed);
+  resetWorld("over");
+  resetPlanets();
+  markBodiesDirty();
+  const eye = { x: 0, y: 2000, z: 0 };
+  const down = { x: 0, y: -1, z: 0 };
+  assert.equal(rayBodyHit(eye, down)?.spec.key, "moon", "unbuilt moon still picks geometrically");
+  markBodyBuilt(seed, "moon");
+  markBodiesDirty();
+  assert.equal(isBodyGone("moon"), true, "built empty moon reads gone");
+  assert.equal(rayBodyHit(eye, down), null, "destroyed moon drops out of the pick");
+  noteBodyWiped(seed, "moon");
+  noteBodyInteract(seed, "moon");
+  assert.equal(bodyWiped(seed, "moon"), true, "debris touch keeps the wipe");
+  assert.equal(bodyTouched(seed, "moon"), false, "debris touch does not pin the body");
+  resetPlanets();
+  console.log("PASS planets-cone-gonepick");
 }

@@ -1195,6 +1195,13 @@ function explodeBand(cx, cy, cz, kind, refresh) {
     if (onBlast) onBlast(cx, cy, cz, R, kind.key);
     return [];
   }
+  // Ring ignition (proximity gate passed, wipe ball missed): the carve only
+  // touches the ball, so consume the spent block itself or it re-ignites.
+  if (!volumeContains(vol, cx, cy, cz)) {
+    const spent = [];
+    clearCell(cx, cy, cz, spent);
+    queueBlastRefresh(spent);
+  }
   const u = dimUltra(dim);
   // Gone-flag invalidation is deferred across the whole wipe (flushed once
   // in finishBandJob): per-cell bumps would rescan the full map plus every

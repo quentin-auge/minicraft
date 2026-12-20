@@ -372,7 +372,8 @@ function advanceBodyFill(h) {
   if (f.phase === 2) {
     if (joinBodyLakeWaterSlice(spec, f.seed, setBlock, getBlock, f.join)) {
       markBodyBuilt(f.seed, spec.key);
-      purgeUnsupportedKeeps(spec, f.seed, setBlock, getBlock);
+      const purgedKeeps = purgeUnsupportedKeeps(spec, f.seed, setBlock, getBlock);
+      if (purgedKeeps.length) refreshBuiltQueueCelestial(purgedKeeps);
       f.chunks = bodyChunkCenters(spec);
       f.phase = 3;
     }

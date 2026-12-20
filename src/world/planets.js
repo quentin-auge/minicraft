@@ -120,6 +120,9 @@ export function proxyTierFor(dist, current, { touched = false, isMoon = false } 
 // everything else on reset.
 const touchedBodies = new Set();
 export function noteBodyInteract(seed, key) {
+  // A built body with no voxel left stays gone/wiped: edits on its remains
+  // must not resurrect the intact proxy (unbuilt bodies still touch).
+  if (bodyReady(seed, key) && isBodyGone(key)) return;
   touchedBodies.add((seed | 0) + ":" + key);
   wipedBodies.delete((seed | 0) + ":" + key); // re-touched: alive again
 }
@@ -561,6 +564,10 @@ export function bodyRepickBudget(t) {
 export function rayBodyHit(origin, dir, maxDist = Infinity, seed = activeSeed) {
   let best = null;
   for (const b of bodySpecs(seed)) {
+    // Built-then-destroyed bodies hold no surface to pick (unbuilt bodies
+    // keep the geometric first-touch path): a wrecked body must not keep
+    // projecting placements and grapples onto its old cap.
+    if (bodyReady(seed, b.key) && isBodyGone(b.key)) continue;
     const ox = origin.x - b.cx, oz = origin.z - b.cz;
     // Embedded origin (inside the tight volume): skip — the eye never sits
     // in solid, and a stuck-inside ray must not self-latch at t=0.

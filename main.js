@@ -682,7 +682,8 @@ async function buildWorld() {
         }
         markBodyBuilt(seed, spec.key);
         bootProbe("body", spec.key);
-        purgeUnsupportedKeeps(spec, seed, setBlock, getBlock);
+        const purgedKeeps = purgeUnsupportedKeeps(spec, seed, setBlock, getBlock);
+        if (purgedKeeps.length) queueCelestialChunks(purgedKeeps);
         queueCelestialChunks(bodyChunkCenters(spec));
         await bootYield();
       }
@@ -1110,8 +1111,10 @@ async function fillBodyUnder(seed, spec) {
     }
     markDone();
     // In-fill placements that ended up floating are removed now that real
-    // support decides; the centers refresh below covers the cleared cells.
-    purgeUnsupportedKeeps(spec, seed, setBlock, getBlock);
+    // support decides; refresh their own chunks explicitly instead of
+    // trusting the centers pass below alone to cover a purged cell.
+    const purgedKeeps = purgeUnsupportedKeeps(spec, seed, setBlock, getBlock);
+    if (purgedKeeps.length) refreshBuiltQueueCelestial(purgedKeeps);
     // Nearest-first so the pop residue reads as a focus pull, not random
     // tiles (insertion order is the drain order). The spawn neighborhood
     // remeshes synchronously, one center per frame — a tall moon chunk
@@ -1194,7 +1197,8 @@ function tickPlanetStream() {
     const spec = pick.spec;
     generateBody(spec, seed, setBlock, getBlock);
     markBodyBuilt(seed, spec.key);
-    purgeUnsupportedKeeps(spec, seed, setBlock, getBlock);
+    const purgedKeeps = purgeUnsupportedKeeps(spec, seed, setBlock, getBlock);
+    if (purgedKeeps.length) refreshBuiltQueueCelestial(purgedKeeps);
     refreshBuiltQueueCelestial(bodyChunkCenters(spec));
     return;
   }

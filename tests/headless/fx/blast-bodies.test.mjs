@@ -19,4 +19,9 @@ assert.ok(tntSrc.includes("noteBlastBodies(members.map((m) => [m.x, m.y, m.z]).c
 assert.ok(tntSrc.includes("noteBlastBodies([[cx, cy, cz]]);"), "normal blast notes its ignition body");
 // Ultra band path keeps its own noting (unchanged).
 assert.ok(tntSrc.includes("noteBodyInteract(seed, body.key);"), "band path noting untouched");
+// Ring ignition: the proximity gate passes but the wipe ball misses the
+// spent block itself — it must still be consumed or it re-ignites forever.
+assert.ok(tntSrc.includes("if (!volumeContains(vol, cx, cy, cz)) {"), "ring ignition outside the ball is consumed");
+assert.ok(tntSrc.includes("clearCell(cx, cy, cz, spent);"), "spent ultra clears its own cell");
+assert.ok(tntSrc.includes("queueBlastRefresh(spent);"), "spent ultra refreshes its chunk");
 console.log("PASS blast-bodies-wiring");
