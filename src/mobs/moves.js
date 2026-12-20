@@ -24,7 +24,6 @@ import {
 import { mobCanFloat } from "./registry.js";
 import { floatTargetY } from "./livestock.js";
 import { stairDiagonal } from "./stairs.js";
-import { seamPoint, seamLocked } from "./onewide.js";
 
 // 8-way neighbour order: cardinals first, then diagonals — fixed, so two
 // plans over the same world always return the same path.
@@ -224,14 +223,6 @@ export function neighborEdges(ctx, node) {
           const cornerOffDatum = (c) => !c || (!c.wet && c.y !== node.y);
           seam = cornerOffDatum(ox) && cornerOffDatum(oz)
             && diagSweepSupportOk(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz);
-          // Seam-point episode lock (onewide.js): a point this mob
-          // just crossed is not re-planned through until it strays
-          // out of the episode radius — pads touching at a corner
-          // otherwise ping-pong the plan across the seam forever.
-          if (seam) {
-            const spt = seamPoint(node.x, node.z, dx, dz);
-            if (seamLocked(ctx.mob, spt.x, spt.z)) continue;
-          }
           const cornersGood = ox && oz && ox.y === node.y && oz.y === node.y && !ox.wet && !oz.wet;
           if (!seam && !cornersGood
             && !diagonalSweepFree(ctx.mob, node.x, node.z, node.y, node.x + dx, node.z + dz, to.y)) {

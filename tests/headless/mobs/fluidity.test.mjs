@@ -18,7 +18,9 @@ import assert from "node:assert/strict";
 import { STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { clearEntryClaims } from "../../../src/mobs/entry.js";
-import { tickFarmMob, FARM_WALK, worstPairPen } from "../../../src/mobs/mover.js";
+import { tickFarmMob, FARM_WALK, worstPairPen, peerPenAt, mobBlockedAt } from "../../../src/mobs/mover.js";
+import { peerYOverlap, mobVolumeY } from "../../../src/mobs/collide.js";
+import { extrapolate } from "../../../src/mobs/forecast.js";
 import {
   turnWalk, TURN_FADE_END, SPIN, governStride, GOVERNOR, aabbIntersectsSolid,
   shoreExitTarget, stepShoreHop, NO_EXPIRY,
@@ -173,5 +175,72 @@ function pin(mob, target) {
   assert.equal(mobMode({ ...base(), roam: { mode: "commit" } }), "roam");
   assert.equal(mobMode({ ...base() }), "wander");
   console.log("PASS modes");
+}
+// --- 3D peer volumes: conflicts read body/commit volumes, not a
+// same-level point test — a step commit's volume spans stance to
+// landing at any Δ, so a peer at the landing level conflicts
+// during the step even though the takeoff pose is levels away.
+{
+  const pig = (x, y, z, seed) => makeFarmMob("pig", x, y, z, 0, seed);
+  const a = pig(0.5, 1, 0.5, 201);
+  const above1 = pig(0.5, 2, 0.5, 202); // Δ1, same XZ (pig h>1: volumes overlap)
+  const above2 = pig(0.5, 3, 0.5, 203); // Δ2, same XZ (disjoint)
+  const sx = Math.sin(a.yaw), sz = Math.cos(a.yaw);
+  assert.ok(peerYOverlap(a, above1), "volumes: Δ1 bodies overlap (head above next feet)");
+  assert.ok(peerPenAt(a, a.pos.x, a.pos.z, sx, sz, a.pos.y, [above1]) > 0,
+    "volumes: Δ1 same-XZ probe penetrates");
+  assert.ok(!peerYOverlap(a, above2), "volumes: Δ2 bodies are disjoint");
+  assert.equal(peerPenAt(a, a.pos.x, a.pos.z, sx, sz, a.pos.y, [above2]), 0,
+    "volumes: Δ2 same-XZ probe is clear");
+  // Synthetic Δ=2 step commit (stepY two levels up): the volume
+  // bridges takeoff→landing, so the landing-level peer conflicts
+  // throughout, while the takeoff-level probe pose stays clear of
+  // it (approach not blocked prematurely).
+  a.roam = { step: true, stepY: a.pos.y + 2, mode: "commit" };
+  const land = pig(2.5, 3, 0.5, 204);
+  assert.ok(peerYOverlap(a, land), "volumes: Δ2 commit volume reaches the landing level");
+  assert.ok(peerPenAt(a, land.pos.x, land.pos.z, sx, sz, 3, [land]) > 0,
+    "volumes: probe at landing level is blocked by the landing peer");
+  assert.equal(peerPenAt(a, land.pos.x, land.pos.z, sx, sz, 1, [land]), 0,
+    "volumes: probe at takeoff level is not blocked by the landing peer");
+  assert.ok(mobBlockedAt(a, land.pos.x, land.pos.z, 3, [land]),
+    "volumes: mobBlockedAt agrees at the landing level");
+  // Symmetric step-down: volume spans down to the landing level.
+  a.pos.y = 3; a.roam = { step: true, stepY: 1, mode: "commit" };
+  const below = pig(2.5, 1, 0.5, 205);
+  assert.ok(peerYOverlap(a, below), "volumes: Δ2 step-down volume reaches the low peer");
+  assert.ok(mobVolumeY(a)[1] >= 3 + a.h - 1e-9 && mobVolumeY(a)[0] <= 1 + 1e-9,
+    "volumes: step-down span covers stance..landing");
+  console.log("PASS peer-volumes-3d");
+}
+
+// --- 3D predicted samples: the planner's trajectories carry the
+// mob's vertical profile (step stance→landing span during the
+// crossing metre, landing level after; plain stance before), and
+// on flat ground every sample is the legacy body volume — the 2D
+// prediction as the Δ=0 case of the same profile.
+{
+  const walker = makeFarmMob("pig", 0.5, 1, 0.5, 0, 301);
+  const flat = extrapolate(walker, 0, 1.9);
+  assert.ok(flat.length >= 12, "samples: horizon sampled");
+  for (const s of flat) {
+    assert.equal(s.y, 1, "samples: flat mob holds its level");
+    assert.ok(Math.abs(s.lo - 1) < 1e-9 && Math.abs(s.hi - (1 + walker.h)) < 1e-9,
+      "samples: flat volume is the plain body");
+  }
+  const stepper = makeFarmMob("pig", 0.5, 1, 0.5, 0, 302);
+  stepper.target = { x: 0.5, z: 4.5 };
+  stepper.roam = { mode: "commit", step: true, stepY: 3, heading: 0, target: stepper.target, tgt: stepper.target, t: 0, span: 30 };
+  const prof = extrapolate(stepper, 0, 1.9); // landing centre 4 m ahead
+  const pre = prof.find((s) => s.z < 2.5);
+  assert.ok(pre && Math.abs(pre.lo - 1) < 1e-9 && Math.abs(pre.hi - (1 + stepper.h)) < 1e-9,
+    "samples: approach reads stance only (no premature span)");
+  const cross = prof.find((s) => s.z >= 3.4 && s.z <= 4.6);
+  assert.ok(cross && cross.lo <= cross.y + 1e-9 && cross.hi >= 3 + stepper.h - 1e-9,
+    `samples: crossing spans feet→landing (lo=${cross?.lo} y=${cross?.y} hi=${cross?.hi})`);
+  const post = prof[prof.length - 1];
+  assert.ok(Math.abs(post.y - 3) < 1e-9 && Math.abs(post.lo - 3) < 1e-9 &&
+    Math.abs(post.hi - (3 + stepper.h)) < 1e-9, "samples: past the landing the mob walks at stepY");
+  console.log("PASS forecast-samples-3d");
 }
 console.log("fluidity.test.mjs: ALL PASS");

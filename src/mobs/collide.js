@@ -5,6 +5,43 @@
 // construction): noseReach reads plain mob fields.
 export function noseReach(mob) { return mob.nose.along + mob.nose.r; }
 
+// Vertical conflict volume of a body: [feet, head] normally; a step
+// commit widens it to the whole stance→landing span (the step height
+// Δ = stepY − pos.y, any magnitude — the arc flies through every
+// level between), a live hop widens it to its arc span. Two peers
+// conflict vertically iff their volumes overlap — the 3D form of the
+// old |Δy| ≤ SEP_Y point test, which missed step commits entirely
+// (a violet never saw a red rail exiting a lane one step up).
+export const STEP_VOL_CLEARANCE = 0.35;
+export function mobVolumeY(mob) {
+  const h = mob.h ?? 1;
+  let lo = mob.pos.y, hi = mob.pos.y + h;
+  const st = mob.roam;
+  if (st?.step === true && st.stepY != null) {
+    lo = Math.min(lo, st.stepY);
+    hi = Math.max(hi, st.stepY + h + STEP_VOL_CLEARANCE);
+  }
+  if (mob.hop) {
+    const fy = mob.hop.fromY ?? mob.pos.y;
+    lo = Math.min(lo, Math.min(fy, mob.hop.toY));
+    hi = Math.max(hi, Math.max(fy, mob.hop.toY) + h + STEP_VOL_CLEARANCE);
+  }
+  return [lo, hi];
+}
+export function peerYOverlap(a, b) {
+  const va = mobVolumeY(a), vb = mobVolumeY(b);
+  return va[0] < vb[1] && vb[0] < va[1];
+}
+// Probe pose (feet at y) against a peer: the pose body interval
+// against the peer's full commit volume. The probe's own commit
+// span is NOT unioned in — a sample still on the takeoff tread
+// must not be blocked by a peer standing on the landing tread
+// below (its volume is the peer's business when roles reverse).
+export function probeYOverlap(mob, y, peer) {
+  const ov = mobVolumeY(peer);
+  return y < ov[1] && ov[0] < y + (mob.h ?? 1);
+}
+
 export const SEP_GAP = 0.1;
 export const CROSS_BUDGET = 0.15;
 export const PASS_OFF = 0.26;

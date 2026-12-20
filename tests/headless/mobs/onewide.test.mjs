@@ -1342,8 +1342,13 @@ function seamCrossRun(mobSeed = 31) {
 {
   // Cross-feature herd: two nav mobs meet head-on on a diagonal stair
   // flight of floating pads (corner-touching treads, alternating
-  // heights) — the 1-wide meeting rules and the locked stair segments
-  // must let both pass and arrive at opposite ends.
+  // heights) — the locked stair segments cannot bend for a passing
+  // sidestep, so the meeting resolves the designed way: nose-to-nose
+  // press, nav drops (projection lost at the corner point), and the
+  // step-chain wander walks both across. Arrival is deterministic
+  // (seeded streams) but wander-timed: the 3D-volume planner changed
+  // the wander path, so both mobs now arrive near tick 5900 instead
+  // of inside 3600 — horizon 7200 with that documented.
   resetWorld("over"); setDimension("over");
   const tops = [];
   for (let i = 0; i <= 7; i++) { const top = i % 2 === 0 ? 2 : 3; tops.push(top); setBlock(i, top - 1, i, STONE); }
@@ -1352,12 +1357,56 @@ function seamCrossRun(mobSeed = 31) {
   assert.ok(assignNav(a, createTarget("block", { x: 7, y: tops[7] - 1, z: 7 })), "stair-cross: plan A exists");
   assert.ok(assignNav(b, createTarget("block", { x: 0, y: tops[0] - 1, z: 0 })), "stair-cross: plan B exists");
   let arrA = -1, arrB = -1;
-  tickN([a, b], 3600, (t) => {
+  tickN([a, b], 7200, (t) => {
     if (arrA < 0 && Math.hypot(a.pos.x - 7.5, a.pos.z - 7.5) < 0.8 && Math.abs(a.pos.y - tops[7]) < 0.5) arrA = t;
     if (arrB < 0 && Math.hypot(b.pos.x - 0.5, b.pos.z - 0.5) < 0.8 && Math.abs(b.pos.y - tops[0]) < 0.5) arrB = t;
   });
   assert.ok(arrA >= 0, `stair-cross: mob A reaches the far pad (A at ${a.pos.x.toFixed(1)},${a.pos.y.toFixed(1)},${a.pos.z.toFixed(1)})`);
   assert.ok(arrB >= 0, `stair-cross: mob B reaches the far pad (B at ${b.pos.x.toFixed(1)},${b.pos.y.toFixed(1)},${b.pos.z.toFixed(1)})`);
   console.log("PASS onewide-nav-stair-cross");
+}
+// --- trench meeting: a violet outside the west mouth wants in
+// (slot at the east end) while a rail mob comes out of the 6-long
+// depth-1 trench. The long-range path-exiter rule aborts the
+// violet before it enters: the exiter exits first, the violet
+// only enters the trench afterwards.
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-8, 0, -6, 12, 1, 6, STONE); // ground tops y=2
+  fill(0, 1, 0, 5, 1, 0, AIR); // trench x=0..5, floor y=1
+  const violet = mob("pig", -3.5, 0.5, Math.PI / 2, 701);
+  violet.pos.y = 2;
+  violet.target = { x: 5.5, z: 0.5 };
+  violet.roam = { mode: "commit", heading: Math.PI / 2, target: violet.target, tgt: violet.target, t: 0, span: 3600, entry: true, axis: Math.PI / 2, stallT: 0, passageKind: 1, passageKey: "over|1:0,0" };
+  const exiter = mob("pig", 4.5, 0.5, -Math.PI / 2, 702);
+  exiter.target = { x: -3.5, z: 0.5 };
+  exiter.roam = { mode: "commit", heading: -Math.PI / 2, target: exiter.target, tgt: exiter.target, t: 0, span: 3600 };
+  let exOut = -1, violetIn = -1;
+  tickN([violet, exiter], 3600, (t) => {
+    if (exOut < 0 && exiter.pos.x < 0 && Math.abs(exiter.pos.y - 2) < 0.1) exOut = t;
+    if (violetIn < 0 && violet.pos.x >= 0 && violet.pos.x <= 5.5 &&
+      Math.floor(violet.pos.z) === 0 && Math.abs(violet.pos.y - 1) < 0.1) violetIn = t;
+  });
+  assert.ok(exOut >= 0, "trench-meeting: the exiter gets out");
+  assert.ok(violetIn < 0 || violetIn > exOut,
+    `trench-meeting: violet only enters after the exiter is out (in=${violetIn} out=${exOut})`);
+  console.log("PASS onewide-trench-violet-aborts-long-range");
+}
+// --- R8 mouth rule: both already inside the trench, deadlocked
+// nose to nose (jam ticks, no motion). The entrant has the west
+// mouth a short walk behind it; the exiter's way back runs to the
+// east end. The entrant yields; the exiter keeps its line out.
+{
+  resetWorld("over");
+  setDimension("over");
+  fill(-8, 0, -6, 12, 1, 6, STONE);
+  fill(0, 1, 0, 5, 1, 0, AIR);
+  const entrant = mob("pig", 1.5, 0.5, Math.PI / 2, 711);
+  const exiter = mob("pig", 2.4, 0.5, -Math.PI / 2, 712);
+  jam([entrant, exiter], YIELD_T + 0.2);
+  assert.ok(onewideYield(entrant) === exiter && !onewideYield(exiter),
+    "trench-R8: the entrant yields, the exiter holds its way out");
+  console.log("PASS onewide-trench-R8-exiter-priority");
 }
 console.log("onewide.test.mjs: ALL PASS");

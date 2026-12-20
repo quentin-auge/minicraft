@@ -14,8 +14,9 @@ import { buildMobGrid } from "../../../../src/mobs/grid.js";
 import { clearEntryClaims } from "../../../../src/mobs/entry.js";
 import { strideTarget, aabbIntersectsSolid, hasSupport, liquidSurface } from "../../../../src/mobs/step.js";
 import { normYaw } from "../../../../src/mobs/corridor.js";
-import { worstPairPenAt, SEP_GAP } from "../../../../src/mobs/collide.js";
+import { worstPairPenAt, SEP_GAP, peerYOverlap } from "../../../../src/mobs/collide.js";
 import { mobMode } from "../../../../src/mobs/modes.js";
+import { isStepCommit, stepBeforeTakeoff } from "../../../../src/mobs/stairs.js";
 import { onewideGhost } from "../../../../src/mobs/onewide.js";
 
 for (const kind of ["pig", "cow"]) {
@@ -128,6 +129,10 @@ export function createAudit(name, mobs, opts = {}) {
     tracks: mobs.map(newTrack),
     trans: new Map(), flaps: new Map(), byMode: {},
     coreTicks: 0, coreMax: 0, partTicks: 0, partMax: 0, solidCoreMax: 0,
+    // Crowd shape: worst pile-up (bodies within 2 m, volumes
+    // overlapping) and mean nearest-neighbour distance — dispersion
+    // reads here (high pile / low nn = converging on one spot).
+    pileMax: 0, nnSum: 0, nnN: 0,
     ticks: 0, ms: 0, frameMax: 0,
     events: [],
     // 1-wide rule meetings (onewide.js): live meeting objects and the
@@ -248,6 +253,9 @@ function sampleTrack(audit, tr, dt) {
   const nominal = FARM_WALK * dt;
   const mode = mobMode(m);
   tr.modeTime[mode] = (tr.modeTime[mode] ?? 0) + dt;
+  // Yellow phase share: how much step time is still abortable
+  // (pre-takeoff, on the takeoff tread) vs locked (launched/flight).
+  if (isStepCommit(m)) tally(audit, "stepphase", stepBeforeTakeoff(m) ? "pre" : "post");
   if (mode !== tr.mode) {
     if (tr.mode != null) {
       tr.modeChanges++;
@@ -364,10 +372,33 @@ export function auditTick(audit, hooks = null) {
       // purpose), cores must never merge.
       if (!onewideGhost(a, b)) solid = Math.max(solid, c);
       part = Math.max(part, w.pen - SEP_GAP);
+      // Partial brushes per mode pair (pair-ticks, unlike the max-only
+      // partTicks): who actually brushes whom, yellow included.
+      if (w.pen - SEP_GAP > PART_TOL) {
+        const pa = isStepCommit(a) ? `step${stepBeforeTakeoff(a) ? "Pre" : "Post"}` : mobMode(a);
+        const pb = isStepCommit(b) ? `step${stepBeforeTakeoff(b) ? "Pre" : "Post"}` : mobMode(b);
+        tally(audit, "part", `${pa}/${pb}`);
+      }
     }
   }
   if (core > CORE_TOL) { audit.coreTicks++; tally(audit, "core", coreMode); }
   if (part > PART_TOL) audit.partTicks++;
+  // Crowd shape this tick (volume-overlapping neighbours only).
+  for (let i = 0; i < ms2.length; i++) {
+    const a = ms2[i];
+    if (!a.alive) continue;
+    let cnt = 1, nn = Infinity;
+    for (let j = 0; j < ms2.length; j++) {
+      if (j === i) continue;
+      const b = ms2[j];
+      if (!b.alive || !peerYOverlap(a, b)) continue;
+      const d = Math.hypot(a.pos.x - b.pos.x, a.pos.z - b.pos.z);
+      if (d <= 2.0) cnt++;
+      if (d < nn) nn = d;
+    }
+    if (cnt > audit.pileMax) audit.pileMax = cnt;
+    if (nn < Infinity) { audit.nnSum += nn; audit.nnN++; }
+  }
   audit.coreMax = Math.max(audit.coreMax, core);
   audit.solidCoreMax = Math.max(audit.solidCoreMax, solid);
   audit.partMax = Math.max(audit.partMax, part);
@@ -404,6 +435,7 @@ export function finishAudit(audit) {
     spin: { count: eps("spin", SPIN_WIN).length },
     wallTicks: sum((tr) => tr.wallTicks),
     peer: { coreTicks: audit.coreTicks, coreMax: +audit.coreMax.toFixed(3), solidCoreMax: +audit.solidCoreMax.toFixed(3), partTicks: audit.partTicks, partMax: +audit.partMax.toFixed(3) },
+    crowd: { pileMax: audit.pileMax, nnMean: audit.nnN ? +(audit.nnSum / audit.nnN).toFixed(2) : 0 },
     byMode: Object.fromEntries(Object.entries(audit.byMode).map(([k, m]) => [k, Object.fromEntries([...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6))])),
     cost: { usPerMobTick: +((audit.ms * 1000) / (audit.ticks * Math.max(1, audit.mobs.length))).toFixed(1), frameMaxMs: +audit.frameMax.toFixed(2) },
     modeShare,

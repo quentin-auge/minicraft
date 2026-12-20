@@ -4,7 +4,7 @@
 // Shared step physics live in step.js (R0), the directional policy and
 // the gap scan in corridor.js; farm.js owns the meshes, spawning,
 // and lifecycle. Headless rigs drive this module on live voxels.
-import { SEP_GAP, CROSS_BUDGET, PASS_OFF, PASS_BUDGET, WALL_ALLOW, worstPairPenAt } from "./collide.js";
+import { SEP_GAP, CROSS_BUDGET, PASS_OFF, PASS_BUDGET, WALL_ALLOW, worstPairPenAt, peerYOverlap, probeYOverlap } from "./collide.js";
 import { dampFloatEntryVelY } from "../core/floatability.js";
 import { mobXZLimit } from "../world/level.js";
 import { progressTick, holdProgress, unstick } from "./unstick.js";
@@ -32,7 +32,7 @@ import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
 import { navTick, navShadow, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, plannedFallLanding, navAheadCell, navEntryCell, navGoalPoint, navCurrentCell } from "./nav.js";
-import { offerLevelChange, isStepCommit, driveLockedStair, updateStepVia, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, cornerCycleBlocked, STEP_ENCOUNTER_TURN } from "./stairs.js";
+import { offerLevelChange, isStepCommit, stepBeforeTakeoff, driveLockedStair, updateStepVia, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, cornerCycleBlocked, STEP_ENCOUNTER_TURN } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
 import {
   aabbIntersectsSolid, noseHitsSolid, noseOverDrop, hasSupport,
@@ -108,10 +108,12 @@ export const TURN_HOLD_TICKS = 30;
 // instead of waiting out wanderT, so a hole gets used instead of missed.
 export const STUCK_T = 0.5;
 // Push threshold (m): the backstop only corrects penetrations deeper
-// Separation gap added to every circle-pair need, and vertical gate:
-// mobs more than this far apart in Y never interact.
+// Separation gap added to every circle-pair need. Vertical peer
+// conflicts read 3D volumes (collide.js mobVolumeY/peerYOverlap) —
+// a step commit's volume spans stance to landing at any Δ, so a
+// violet sees a red rail exiting a lane one step up exactly as it
+// sees one at its own level.
 export { SEP_GAP, worstPairPenAt };
-export const SEP_Y = 1.2;
 // Progress watchdog: a mob shuffling without closing on its target is
 // stuck even when its feet move — slides and separation shoves reset the
 // stillness clock below while the dance goes nowhere. Sample the target
@@ -317,14 +319,9 @@ const _followNear = [];
 const ACUTE_PACE_COS = 0.5;
 function followsPace(mob, o) {
   if (o === mob || !o.alive) return false;
-  if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) return false;
-  // A peer directly overhead or underfoot (pass-under stack) is never a
-  // file leader: its XZ overlap is vertical geometry, not tailgating. Same
-  // 3D read as the stepper gate and the separation backstop — without it a
-  // climber paces the body above it to a standstill (gap term reads the 2D
-  // overlap as contact) and the stalled drive trips the pocket escape.
-  if (o.pos.y >= mob.pos.y + (mob.h ?? 1) - 0.05
-    || (o.pos.y + (o.h ?? 1)) <= mob.pos.y + 0.05) return false;
+  // Volume overlap only: a peer directly overhead/underfoot (pass-
+  // under stack) has disjoint volumes and never reads as a leader.
+  if (!peerYOverlap(mob, o)) return false;
   const fx = Math.sin(mob.yaw), fz = Math.cos(mob.yaw);
   const rx = -Math.cos(mob.yaw), rz = Math.sin(mob.yaw);
   const ox = o.pos.x - mob.pos.x, oz = o.pos.z - mob.pos.z;
@@ -360,7 +357,7 @@ export function lineClaimedByPeer(mob, peers, grid = null) {
   const list = grid ? queryMobGrid(grid, mob.pos.x, mob.pos.z, 3.0, _penNear) : peers;
   for (const o of list) {
     if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (!peerYOverlap(mob, o)) continue;
     if (o.followLine?.touch !== true || o.lane == null) continue;
     const w = worstPairPenAt(mob.pos.x, mob.pos.z, Math.sin(mob.yaw), Math.cos(mob.yaw),
       mob.hw, mob.nose, mob.tail, o, 0, 0);
@@ -414,7 +411,7 @@ export function peerPenAt(mob, x, z, sx, sz, y, peers, grid = null, extra = 0, e
   let worst = 0;
   for (const o of list) {
     if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - y) > SEP_Y) continue;
+    if (!probeYOverlap(mob, y, o)) continue;
     if (exempt != null && exempt(o)) continue;
     // R9: a ghosting 1-wide partner is passed through, not collided with.
     if (onewideGhost(mob, o)) continue;
@@ -449,7 +446,7 @@ export function peerSqueezeAt(mob, x, z, sx, sz, y, peers, grid = null, exempt =
   let core = 0, any = 0;
   for (const o of list) {
     if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - y) > SEP_Y) continue;
+    if (!probeYOverlap(mob, y, o)) continue;
     if (exempt != null && exempt(o)) continue;
     const ox = o.pos.x - x, oz = o.pos.z - z;
     if (ox * ox + oz * oz > 3 * 3) continue;
@@ -624,13 +621,15 @@ export function pickDetourTarget(mob, rand, peers, grid = null) {
 function isRedRail(mob) {
   return mob.lane != null && mob.followLine?.touch !== true;
 }
-// Meeting candidate: a live red rail on the same level that can move.
+// Meeting candidate: a live red rail whose volume overlaps the
+// mob's (its body height, or the span of a step it is executing)
+// and that can move.
 // Every passing scan (engage, anticipate, brush-hold) filters peers
 // through this one rule; mobility and course reads stay per-call.
 // Pure: reads flags and positions only.
 function redPeer(mob, o) {
   if (o === mob || !o.alive) return false;
-  if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) return false;
+  if (!peerYOverlap(mob, o)) return false;
   if (!isRedRail(o)) return false;
   return (o.speed ?? 0) > 0;
 }
@@ -689,7 +688,7 @@ export function sweepDiscOk(mob, nx, nz, peers, grid = null) {
   if (!list) return true;
   for (const o of list) {
     if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (!peerYOverlap(mob, o)) continue;
     // A 1-wide partner is held for only while it sweeps (yaw far off its
     // lane: a U-turn or a lock-turn, advancing or not) — every other
     // partner move is the crossing itself, which never accordion-stops.
@@ -722,7 +721,7 @@ export function turnYieldHold(mob, peers) {
   const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
   for (const o of peers) {
     if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (!peerYOverlap(mob, o)) continue;
     // A 1-wide partner is held for only while it sweeps (yaw far off its
     // lane: a U-turn or a lock-turn, advancing or not) — every other
     // partner move is the crossing itself, which never accordion-stops.
@@ -778,7 +777,7 @@ function lonelyMeeting(mob, o, peers) {
   const midX = (mob.pos.x + o.pos.x) / 2, midZ = (mob.pos.z + o.pos.z) / 2;
   for (const q of peers) {
     if (q === mob || q === o || !q.alive) continue;
-    if (Math.abs(q.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (!peerYOverlap(mob, q)) continue;
     if (!isRedRail(q)) continue;
     const qdx = q.pos.x - midX, qdz = q.pos.z - midZ;
     if (qdx * qdx + qdz * qdz > 1.5 * 1.5) continue;
@@ -1112,7 +1111,7 @@ function passAnticipate(mob, dt, peers) {
   // the pre-window mid-yield and the meeting restarts from zero.
   if ((mob._yieldHold === true) && mob._passSide && mob._passPrePeer != null) {
     const o = mob._passPrePeer;
-    if (o.alive !== false && Math.abs(o.pos.y - mob.pos.y) <= SEP_Y && yieldTurnPeer(mob, o)) {
+    if (o.alive !== false && peerYOverlap(mob, o) && yieldTurnPeer(mob, o)) {
       mob._passPreT = 0.5;
       mob._passPreD = Math.hypot(o.pos.x - mob.pos.x, o.pos.z - mob.pos.z);
       return;
@@ -3500,7 +3499,7 @@ function meetingAhead(mob, peers) {
   if (!peers || !mob.lane) return false;
   const [ax, az] = stepVec(mob.lane.axis);
   for (const o of peers) {
-    if (o === mob || !o.alive || Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (o === mob || !o.alive || !peerYOverlap(mob, o)) continue;
     const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
     const along = dx * ax + dz * az, lat = dx * -az + dz * ax;
     if (along > -1.0 && along < 2.2 && Math.abs(lat) < 1.2) return true;
@@ -3698,7 +3697,7 @@ const RAIL_FLIP_COOL = 1.0;
 let _flipPeers = null;
 function flipSweepClear(mob) {
   for (const o of _flipPeers ?? []) {
-    if (o === mob || !o.alive || Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (o === mob || !o.alive || !peerYOverlap(mob, o)) continue;
     if (onewideGhost(mob, o)) continue;
     const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
     if (dx * dx + dz * dz > 9) continue;
@@ -3834,7 +3833,7 @@ function grindScan(mob, peers, grid = null) {
   const list = grid ? queryMobGrid(grid, mob.pos.x, mob.pos.z, 3.5, _grindNear) : (peers ?? []);
   for (const o of list) {
     if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (!peerYOverlap(mob, o)) continue;
     // A live 1-wide partner is the rules' business (meeting, R9 ghost, R8
     // yield): no grind escape or courtesy hold drops a member's rail over it.
     if (isOnewidePeer(mob, o)) continue;
@@ -4185,7 +4184,7 @@ function cruiseLane(mob, dt, supported, floating, res, rand = Math.random, peerG
     } else {
       let near = false;
       for (const o of peers ?? []) {
-        if (o === mob || !o.alive || Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+        if (o === mob || !o.alive || !peerYOverlap(mob, o)) continue;
         const ox = o.pos.x - mob.pos.x, oz = o.pos.z - mob.pos.z;
         if (Math.abs(ox * lax + oz * laz) < 2.5 && Math.abs(ox * -laz + oz * lax) < 1.5) { near = true; break; }
       }
@@ -4247,18 +4246,24 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // random draws read identically per sim-second at any speed. Plain
   // recursion, no body re-indent (keeps later diffs clean). Sub-slices
   // share the one-tick group plan; only the outer tick clears it.
+  const clearTick = () => { mob._plan = null; mob._tickPeers = null; };
   if (dt > SERVO_STEP * 1.5) {
     tickFarmMob(mob, SERVO_STEP, pickTarget, rand, peers, grid, false);
     tickFarmMob(mob, dt - SERVO_STEP, pickTarget, rand, peers, grid, false);
-    if (_top) mob._plan = null;
+    if (_top) clearTick();
     return;
   }
+  // Tick peers: the one peers channel for install paths deep in the
+  // cascade (the stairs.js landing veto reads them off the mob),
+  // stamped before any drive in the slice can install a step and
+  // cleared with the one-tick plan.
+  mob._tickPeers = peers;
   // Blast flight owns the whole tick (no ground machinery, no plan): the
   // fixed-step split above already sliced dt, so each slice flies its share.
   if (mob._blast) {
     clearLiquid(mob);
     tickBlastFlight(mob, dt, pickTarget, rand);
-    if (_top) mob._plan = null;
+    if (_top) clearTick();
     return;
   }
   // Support state first (step.js resolveSupport: the one wet/dry/solid
@@ -4395,7 +4400,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     mob.lastZ = mob.pos.z;
     mob.legPhase += dt * mob.speed * 4;
     if (mob.root) mob.root.rotation.y = mob.yaw;
-    if (_top) mob._plan = null;
+    if (_top) clearTick();
     return;
   }
   // Navigation (a latched target): the planner owns the goal, so the
@@ -4766,6 +4771,29 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // below still paces files.
   const plan = !mob.lane && slowPlan && mob.roam?.smooth !== true && mob.roam?.entry !== true ? slowPlan : null;
   if (mob._plan?.abort && mob.roam?.entry === true) mob.roam.giveUp = true;
+  // Step abort (place rule): a step commit still on its takeoff tread
+  // cancels into an ordinary ground commit along the dealt dodge
+  // wind — same validated reach as the blue detach above. Mid-step
+  // commits never reach here (the planner only aborts pre-takeoff).
+  // Roam abort (path-exiter rule): an ordinary commit heading into
+  // an occupied corridor drops its target — the roam decide re-picks
+  // ground on the far side of the dealt away heading this same tick.
+  if (mob._plan?.abort && !mob.nav && !mob.lane && mob.roam?.mode === "commit" &&
+    mob.roam?.entry !== true && !isStepCommit(mob)) {
+    mob.target = null;
+    mob.wanderT = 0;
+    mob.stuckT = 0;
+  }
+  if (mob._plan?.abort && stepBeforeTakeoff(mob) && !mob.nav) {
+    const h = slowPlan ? slowPlan.heading : mob.yaw;
+    const reach = segmentWalkable(mob, mob.pos.x, mob.pos.z,
+      mob.pos.x + Math.sin(h) * 2.4, mob.pos.z + Math.cos(h) * 2.4, true) ? 2.4 : 1.6;
+    const t = { x: mob.pos.x + Math.sin(h) * reach, z: mob.pos.z + Math.cos(h) * reach };
+    mob.target = t;
+    mob.wanderT = NO_EXPIRY;
+    mob.stuckT = 0;
+    mob.roam = { mode: "commit", heading: h, target: t, tgt: t, t: 0, span: roamSpan(rand), runT: 0 };
+  }
   if (mob._plan) mob._plan.abort = false;
   const cruise = mob._detour && !plan && mob.roam?.heading != null ? mob.roam.heading : null;
   // Line rebase (forecast.js flagged the stand-down): the sidestep episode
@@ -5115,7 +5143,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // never carried over, the planner re-runs (and re-latches holds) every
   // tick off live positions. Sub-slices share it; only the outer tick
   // clears it.
-  if (_top) mob._plan = null;
+  if (_top) clearTick();
   if (savedSpeed) mob.speed = savedSpeed;
   // Displacement-mode flags for the ?color=1 tint (farm.js paints,
   // headless rigs assert): derived every tick, never branched on by

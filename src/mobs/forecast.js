@@ -1,22 +1,27 @@
 // Group predictive planner (three-free, pure): every tick, before any mob
 // moves, all mobs rank 0+ reserve space-time along raw-heading tiered
-// intents (lane axis, slot bearing, legacy commit-or-yaw). Planning order
-// IS the priority matrix (see mobRank): holders (4 JAUNE 2-wide exits and
-// threads, 3 SORTIE-1 1-wide exits), then VIOLET commits (2), then BLUE
-// rides (1), then FREE roam (0); RED rails (-1) plan nothing but stand as
-// live-pose obstacles. Most-blocked first inside a tier, so a stuck free
-// mob never reserves ahead of a holder. Pairwise yield cannot see blocking
-// cycles (A holds for B holds for C holds for A) or dense amasses; ordering
-// the whole group over a shared horizon breaks them: the first mob keeps
-// its line, the rest cross slowed when the brush stays shallow and sidestep
+// intents (lane axis, slot bearing, legacy commit-or-yaw), each sample
+// carrying its 3D vertical span (step stance→landing, hop arc; flat
+// ground is the Δ=0 case). Planning order IS the priority matrix (see
+// mobRank): holders (4 JAUNE 2-wide exits and threads, 3 SORTIE-1
+// 1-wide exits), then VIOLET commits (2), then BLUE rides (1), then FREE
+// roam (0); RED rails (-1) plan nothing but stand as live-pose obstacles.
+// Most-blocked first inside a tier, so a stuck free mob never reserves
+// ahead of a holder. Pairwise yield cannot see blocking cycles (A holds
+// for B holds for C holds for A) or dense amasses; ordering the whole
+// group over a shared horizon breaks them: the first mob keeps its line,
+// the rest cross slowed when the brush stays shallow and sidestep
 // narrow-first at full stride only when waiting won't resolve it — speed
 // takes two levels only (full or PLAN_SLOW), the heading bends only for
-// deep contact ahead of the nose, and forced headings stay raw (no wind snap:
-// quantizing the cap up to half a wind off the re-aim is the gauche-droite
-// stutter).
+// deep contact ahead of the nose, and forced headings stay raw (no wind
+// snap: quantizing the cap up to half a wind off the re-aim is the
+// gauche-droite stutter). Who yields is the place rule (yieldsByRoom):
+// more free winds = you move; the constrained side holds its line, so
+// lane exiters keep priority by geometry, not by colour — and a holder
+// with room to spare detaches or aborts its step like anyone else.
 // Nothing here writes a position: it only fills `mob._plan =
 // {heading, slow, forced, detach?, abort?} | null` — detach (blue → free
-// roam) and abort (wedged 1-wide committer → giveUp path) ride ON the
+// roam) and abort (place-rule giveUp / pre-takeoff step cancel) ride ON the
 // plan object, consumed once by the mover the tick they are dealt,
 // consumed by every drive while latched (`mob._planHold`, `PLAN_HOLD` max,
 // dropped only on expiry or a hard wall ahead — never on predicted peer
@@ -30,10 +35,13 @@
 // Deterministic: fixed order, no rand stream. Headless-testable.
 import { prepareOnewide } from "./onewide.js";
 import { normYaw, mobHeadsToCooledMouth } from "./corridor.js";
-import { segmentWalkable } from "./step.js";
+import { segmentWalkable, commitStanceCellY } from "./step.js";
+import { passageCommit } from "./arbiter.js";
 import { queryMobGrid } from "./grid.js";
-import { worstPairPenAt, SEP_Y, PREDICT_T, GATE_ALLOW, CROSS_BUDGET, mobRank } from "./mover.js";
-import { noseReach } from "./collide.js";
+import { worstPairPenAt, PREDICT_T, GATE_ALLOW, CROSS_BUDGET, mobRank } from "./mover.js";
+import { noseReach, peerYOverlap, mobVolumeY, STEP_VOL_CLEARANCE } from "./collide.js";
+import { stepBeforeTakeoff } from "./stairs.js";
+import { worldRevision } from "../core/store.js";
 
 // Trajectory sampling: every quarter second out to the prediction
 // horizon (~12 samples at farm stride — half a stride each, so no blind
@@ -185,7 +193,7 @@ function acuteJamAhead(mob, intent, peers, hit) {
   if (hit == null || hit > STEER_T) return false;
   for (const o of peers) {
     if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (!peerYOverlap(mob, o)) continue;
     const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
     if (dx * dx + dz * dz > ACUTE_R * ACUTE_R) continue;
     if (acuteSameDir(mob, intent, o, dx, dz, hit)) return true;
@@ -222,7 +230,7 @@ function rankPass(o, minRank) {
 function threatPeer(mob, intent, peers, hit = null, coneOnly = false, minRank = null) {
   for (const o of peers) {
     if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (!peerYOverlap(mob, o)) continue;
     const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
     if (dx * dx + dz * dz > 4 * 4) continue;
     if (minRank != null && !rankPass(o, minRank)) continue;
@@ -241,7 +249,7 @@ function threatAhead(mob, intent, peers, hit = null, coneOnly = false) {
 function formationAhead(mob, intent, peers) {
   for (const o of peers) {
     if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (!peerYOverlap(mob, o)) continue;
     const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
     if (dx * dx + dz * dz > 3 * 3) continue;
     if (Math.abs(normYaw(Math.atan2(dx, dz) - intent)) > STEER_CONE) continue;
@@ -257,7 +265,7 @@ function formationAhead(mob, intent, peers) {
 function fileAhead(mob, intent, peers) {
   for (const o of peers) {
     if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (!peerYOverlap(mob, o)) continue;
     const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
     if (dx * dx + dz * dz > 3 * 3) continue;
     if (Math.abs(normYaw(Math.atan2(dx, dz) - intent)) > 0.35) continue;
@@ -297,7 +305,7 @@ function yieldPace(mob, intent, peers, hit) {
   if ((trigger._detachForAge ?? 99) > DETACH_YIELD_T) return null;
   const dx = trigger.pos.x - mob.pos.x, dz = trigger.pos.z - mob.pos.z;
   if (dx * dx + dz * dz > 4 * 4) return null;
-  if (Math.abs(trigger.pos.y - mob.pos.y) > SEP_Y) return null;
+  if (!peerYOverlap(mob, trigger)) return null;
   if (!holdWayFree(mob, intent)) return null;
   const pace = trigger._plan?.slow ?? 1;
   if (dx * dx + dz * dz <= CLOSE_R * CLOSE_R) return Math.min(pace, PLAN_SLOW);
@@ -311,31 +319,15 @@ function yieldPace(mob, intent, peers, hit) {
 function rankedThreatAhead(mob, intent, peers, minRank = 1, hit = null, coneOnly = false) {
   return threatPeer(mob, intent, peers, hit, coneOnly, minRank) != null;
 }
-// 1-wide abort gate: someone already inside the passage coming out —
-// between me and my hole slot and heading outward (opposed to my push).
-// Static wedges (rings, walls) fail every test below and hold slowed
-// instead of aborting; the stall slide or detour owns them. 1-wide only:
-// 2-wide exits are JAUNE holders with untouched steering.
-function exiterBlocking1(mob, peers) {
-  if ((mob.roam?.passageKind ?? 1) !== 1) return false;
-  const t = mob.target;
-  if (!t) return false;
-  const dx = t.x - mob.pos.x, dz = t.z - mob.pos.z;
-  const len = Math.hypot(dx, dz);
-  if (len < 1e-6) return false;
-  const ux = dx / len, uz = dz / len;
-  for (const o of peers) {
-    if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
-    const ox = o.pos.x - mob.pos.x, oz = o.pos.z - mob.pos.z;
-    if (ox * ox + oz * oz > 4 * 4) continue;
-    const s = ox * ux + oz * uz;
-    if (s <= 0 || s > len + 1.5) continue;
-    if (Math.abs(ox * uz - oz * ux) > 0.6) continue;
-    if (Math.sin(o.yaw) * ux + Math.cos(o.yaw) * uz < -0.5) return true;
-  }
-  return false;
-}
+// Place rule (the room-comparison behind the generic yield/abort):
+// a mob's room is how many of the 8 winds around its intent walk
+// free over the dodge segment (voxel geometry only — peers are the
+// trigger's business, reservations order the rest). The constrained
+// mob holds its line; the one with room yields. A lane exiter reads
+// 2–3 winds against an opener's 8 without any colour branch — the
+// old 1-wide-only exiter gate is this rule specialised, now gone.
+// Ties break on the rank matrix (red rails, rank −1, count as the
+// strongest holders — a moving wall never yields to an equal).
 // Formation spacing: a same-heading peer holding abreast inside the
 // comfort gap. Returns a small fixed heading bias away from the peer
 // (about 12°), or null when the file already holds its gap. No episode,
@@ -353,7 +345,7 @@ function formationDrift(mob, intent, peers) {
   const fx = Math.sin(intent), fz = Math.cos(intent);
   for (const o of peers) {
     if (o === mob || !o.alive) continue;
-    if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+    if (!peerYOverlap(mob, o)) continue;
     const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
     const d2 = dx * dx + dz * dz;
     if (d2 > 2 * 2 || d2 < 1e-8) continue;
@@ -400,12 +392,73 @@ function wallAhead(mob, heading) {
   const tz = mob.pos.z + Math.cos(heading) * reach;
   return !segmentWalkable(mob, mob.pos.x, mob.pos.z, tx, tz);
 }
-// Sampled trajectory: [{x, z, yaw}] at each step along heading at speed.
-function extrapolate(mob, heading, speed) {
+// Vertical span of a body posed at feet y, optionally mid-commit
+// toward landing level stepY (the stance→landing span mobVolumeY
+// reads live — same rule, sampled). null stepY = plain stance body.
+function volSpan(mob, y, stepY = null) {
+  const h = mob.h ?? 1;
+  if (stepY == null) return [y, y + h];
+  return [Math.min(y, stepY), Math.max(y + h, stepY + h + STEP_VOL_CLEARANCE)];
+}
+// Two sampled volumes conflict vertically iff they overlap — the
+// per-sample form of peerYOverlap (live mobs keep that read).
+function volsOverlap(a, b) {
+  return a.lo < b.hi && b.lo < a.hi;
+}
+// Live volume as a sample (XZ/yaw at the live pose).
+function liveSample(o) {
+  const v = mobVolumeY(o);
+  return { x: o.pos.x, z: o.pos.z, yaw: o.yaw, y: o.pos.y, lo: v[0], hi: v[1] };
+}
+
+// Sampled trajectory: [{x, z, yaw, y, lo, hi}] at each step along
+// heading at speed (exported for the fluidity volume rigs). The
+// vertical profile follows the mob's own
+// commit: a step commit crosses stance→landing over the last 2 m
+// before the landing centre (volume spanning both levels, feet
+// interpolating), then walks at the landing level; a live hop arcs
+// fromY→toY over its remaining time; everything else holds its
+// level. On flat ground every sample volume is the plain body —
+// the legacy 2D prediction is this profile with Δ = 0.
+export function extrapolate(mob, heading, speed) {
   const sx = Math.sin(heading), sz = Math.cos(heading);
+  const y0 = mob.pos.y;
+  let landS = -1, landY = null;
+  const st = mob.roam;
+  if (st?.step === true && st.stepY != null && mob.target) {
+    const proj = (mob.target.x - mob.pos.x) * sx + (mob.target.z - mob.pos.z) * sz;
+    if (proj > 0) { landS = proj; landY = st.stepY; }
+  }
+  const hop = mob.hop;
+  const hopRemain = hop ? Math.max(0, (hop.dur ?? 0) - (hop.t ?? 0)) : 0;
+  const hopToY = hop ? (hop.toY ?? y0) : y0;
   const out = [];
   for (let t = FORECAST_STEP; t <= PREDICT_T + 1e-9; t += FORECAST_STEP) {
-    out.push({ x: mob.pos.x + sx * speed * t, z: mob.pos.z + sz * speed * t, yaw: heading });
+    const s = speed * t;
+    let y = y0, lo, hi;
+    if (landY != null) {
+      if (s >= landS) { y = landY; [lo, hi] = volSpan(mob, y); }
+      else if (s >= landS - 2.0) {
+        // Crossing zone: the last 2 m before the landing centre
+        // reads the full stance→landing span (the committed volume
+        // mobVolumeY reports live), feet interpolating across it.
+        // Wider than the physical lip-crossing metre on purpose:
+        // conflict prediction must already see the landing level
+        // while the approach is still deciding — a narrower zone
+        // deals a stride late and brushes heads/tails (pen audit).
+        const f = Math.min(1, Math.max(0, (s - (landS - 2.0)) / 2.0));
+        y = y0 + (landY - y0) * f;
+        [lo, hi] = volSpan(mob, y, landY);
+      } else [lo, hi] = volSpan(mob, y);
+    } else if (hop && t < hopRemain) {
+      y = y0 + (hopToY - y0) * (hopRemain > 0 ? t / hopRemain : 1);
+      [lo, hi] = volSpan(mob, y, hopToY);
+    } else if (hop) {
+      y = hopToY; [lo, hi] = volSpan(mob, y);
+    } else {
+      [lo, hi] = volSpan(mob, y);
+    }
+    out.push({ x: mob.pos.x + sx * s, z: mob.pos.z + sz * s, yaw: heading, y, lo, hi });
   }
   return out;
 }
@@ -413,7 +466,7 @@ function extrapolate(mob, heading, speed) {
 // A peer body posed at a trajectory sample, for the shared circle math.
 function poseLike(mob, s) {
   return {
-    pos: { x: s.x, y: mob.pos.y, z: s.z }, yaw: s.yaw,
+    pos: { x: s.x, y: s.y ?? mob.pos.y, z: s.z }, yaw: s.yaw,
     hw: mob.hw, nose: mob.nose, tail: mob.tail,
   };
 }
@@ -475,8 +528,9 @@ function trajHitTime(mob, heading, effSpeed, reservations, grid = null, trajGrid
         if (other === mob || !other.alive) continue;
         const entry = reservations.get(other);
         if (entry && entry.traj) continue; // checked via its samples below
-        const o = poseLike(other, { x: other.pos.x, z: other.pos.z, yaw: other.yaw });
-        if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+        const os = liveSample(other);
+        if (!volsOverlap(s, os)) continue;
+        const o = poseLike(other, os);
         const w = worstPairPenAt(s.x, s.z, sx, sz, mob.hw, mob.nose, mob.tail, o, 0, 0);
         if (w && w.pen > minPen) {
           pairHit = (i + 1) * FORECAST_STEP;
@@ -495,9 +549,9 @@ function trajHitTime(mob, heading, effSpeed, reservations, grid = null, trajGrid
           const entry = reservations.get(other);
           const os = entry && entry.traj
             ? entry.traj[Math.min(i, entry.traj.length - 1)]
-            : { x: other.pos.x, z: other.pos.z, yaw: other.yaw };
+            : liveSample(other);
+          if (!volsOverlap(s, os)) continue;
           const o = poseLike(other, os);
-          if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
           const w = worstPairPenAt(s.x, s.z, sx, sz, mob.hw, mob.nose, mob.tail, o, 0, 0);
           if (w && w.pen > minPen) {
             pairHit = (i + 1) * FORECAST_STEP;
@@ -511,9 +565,9 @@ function trajHitTime(mob, heading, effSpeed, reservations, grid = null, trajGrid
       const s = traj[i];
       for (const r of reservations.values()) {
         if (r.mob === mob || !r.mob.alive) continue;
-        const o = r.traj ? poseLike(r.mob, r.traj[Math.min(i, r.traj.length - 1)])
-          : poseLike(r.mob, { x: r.mob.pos.x, z: r.mob.pos.z, yaw: r.mob.yaw });
-        if (Math.abs(o.pos.y - mob.pos.y) > SEP_Y) continue;
+        const os = r.traj ? r.traj[Math.min(i, r.traj.length - 1)] : liveSample(r.mob);
+        if (!volsOverlap(s, os)) continue;
+        const o = poseLike(r.mob, os);
         const w = worstPairPenAt(s.x, s.z, sx, sz, mob.hw, mob.nose, mob.tail, o, 0, 0);
         if (w && w.pen > minPen) {
           pairHit = (i + 1) * FORECAST_STEP;
@@ -571,6 +625,117 @@ function slotGate(mob, h) {
 const P = Math.PI;
 const PLAN_WINDS = [0, P / 4, -P / 4, P / 2, -P / 2, (3 * P) / 4, -(3 * P) / 4, P];
 
+// Room: free winds around the mob's own intent (see the place rule
+// above). Cached per planGroup call via cx.roomOf — one intent per
+// mob per tick, so the comparison is exact and paid once.
+function roomScore(mob, intent) {
+  let n = 0;
+  for (const dh of PLAN_WINDS) if (dodgeWalkable(mob, normYaw(intent + dh))) n++;
+  return n;
+}
+// Holder strength for the tie-break: red rails (−1) outrank every
+// planner tier (they never plan, never yield); nav (5) next.
+function prioOf(mob) {
+  const r = mobRank(mob);
+  return r < 0 ? 99 : r;
+}
+// The place rule: yield iff strictly more room than the trigger, or
+// equal room and strictly weaker holder strength. Exactly one side
+// of a pair yields (the other reads the same numbers reversed).
+// Equal-room tie-break beyond strength: a trigger coming head-on
+// out of my own path (between me and my target, opposed heading) —
+// pushing in is never the answer at equal room, whoever is stronger.
+function yieldsByRoom(cx, mob, trigger, intent) {
+  if (!trigger) return false;
+  const rm = cx.roomOf(mob), rt = cx.roomOf(trigger);
+  if (rm > rt) return true;
+  if (rm < rt) return false;
+  if (prioOf(mob) < prioOf(trigger)) return true;
+  const ux = Math.sin(intent), uz = Math.cos(intent);
+  const ox = trigger.pos.x - mob.pos.x, oz = trigger.pos.z - mob.pos.z;
+  const t = mob.target;
+  const len = t ? Math.hypot(t.x - mob.pos.x, t.z - mob.pos.z) : 4;
+  const s = ox * ux + oz * uz;
+  // Entry commits only, non-laned: a laned holder at equal room
+  // holds — its lane is geometry the room score cannot see on
+  // synthetic flat rigs, and the opposed peer's own tier (blue
+  // detach, free dodge) yields. A step commit at equal room also
+  // holds: aborting a chained tread onto a pad edge is chaos, not
+  // yielding (its strict-room and rail-tie cases above still fire).
+  return mob.roam?.entry === true && !mob.lane && s > 0 && s <= len + 1.5 &&
+    Math.abs(ox * uz - oz * ux) <= 0.6 &&
+    Math.sin(trigger.yaw) * ux + Math.cos(trigger.yaw) * uz < -0.5;
+}
+// The yield trigger — the one answer to "against whom do I give
+// way": first the room rule (first bearing peer, same scan radius as
+// threatPeer, that makes this mob the yielder by place — the plain
+// first-match scan can attribute the meeting to a ring peer ahead
+// while the exiter coming out stands behind it); failing that, the
+// density rule: a step commit still on its takeoff tread facing
+// deep imminent contact from a non-holder, non-laned peer abandons
+// before takeoff regardless of the room count (in dense small
+// spaces room scores tie low on both sides and neither side ever
+// gave way). Laned and holder triggers stay with the room rule
+// alone; launched steps never reach the second clause.
+function yieldTrigger(cx, mob, intent, peers, hit) {
+  for (const o of peers) {
+    if (o === mob || !o.alive) continue;
+    if (!peerYOverlap(mob, o)) continue;
+    const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
+    if (dx * dx + dz * dz > 4 * 4) continue;
+    if (!bearingHit(mob, intent, o, dx, dz, hit, false)) continue;
+    if (yieldsByRoom(cx, mob, o, intent)) return o;
+  }
+  if (stepBeforeTakeoff(mob) && mob.roam?.smooth !== true && !mob.nav) {
+    const t2 = threatPeerAhead(mob, intent, peers, hit);
+    if (t2 && !t2.lane && mobRank(t2) < 3) return t2;
+  }
+  return null;
+}
+// Away heading from a trigger (last-resort abort direction when no
+// validated wind dealt — the mover's ordinary commit re-validates).
+function awayFrom(mob, trigger) {
+  return Math.atan2(mob.pos.x - trigger.pos.x, mob.pos.z - trigger.pos.z);
+}
+// Long-range path exiter: a lane/passage/step-out mob coming toward
+// me along my own route to my target, at any distance up to the
+// target (the 4 m threat scan and the engage window both miss a
+// sortant deep in a 6-long trench — the entrant walks in past both
+// before either fires, then it is the R8 meeting that decides, and
+// R8 may make the exiter back up instead). Detection is tread
+// geometry, not body volumes: a pig in a depth-1 trench under a pig
+// on the surface overlaps by only 0.02 m (h=1.02 vs Δ1), so volume
+// overlap is a fragile gate for exactly this case; stance-cell
+// levels within one step read the shared corridor instead.
+// Exiter-class only (corridor members, passage commits, live
+// step-outs) — an ordinary roamer or wall ride crossing overhead
+// is not in my corridor.
+function pathExiter(mob, intent, peers) {
+  const t = mob.target;
+  if (!t) return null;
+  const dx = t.x - mob.pos.x, dz = t.z - mob.pos.z;
+  const len = Math.hypot(dx, dz);
+  if (len < 1e-6) return null;
+  const ux = Math.sin(intent), uz = Math.cos(intent);
+  const myLevel = commitStanceCellY(mob);
+  for (const o of peers) {
+    if (o === mob || !o.alive) continue;
+    // Corridor members only (1-wide rail/trench cells, 2-wide
+    // passage commits, live step-outs): a plain touch ride on open
+    // ground heading the other way is traffic, not a sortant from
+    // my corridor — counting it aborted pen entries all day
+    // (measured: crowd-pen part contacts 1 → 17).
+    if (!(o._onewide || passageCommit(o) || o.roam?.step === true)) continue;
+    if (Math.abs(commitStanceCellY(o) - myLevel) > 1) continue;
+    const ox = o.pos.x - mob.pos.x, oz = o.pos.z - mob.pos.z;
+    const s = ox * ux + oz * uz;
+    if (s <= 0.3 || s > len + 1.5) continue;
+    if (Math.abs(ox * uz - oz * ux) > 0.6) continue;
+    if (Math.sin(o.yaw) * ux + Math.cos(o.yaw) * uz < -0.5) return o;
+  }
+  return null;
+}
+
 // A live dodge episode still owns the heading while it stays valid: violet
 // (rank 2) winds must keep the claimed slot reachable, laned winds must
 // stay voxel-walkable and off the cooled mouth. Rank 0 keeps no gate
@@ -619,8 +784,9 @@ function bendAway(winds, trigger) {
 // One dodge deal behind every phase: the narrowest free wind at full stride
 // first (slowed-first for corner-only meetings), strictly free (GATE_ALLOW)
 // so a brush-tolerant dodge never shoves into the next mob. Rank ≥ 1 adds
-// the voxel + slot gates; rank 0 keeps the legacy peer-only deal
-// bit-identical. Returns the deal plus its trigger, or null when wedged.
+// the voxel + slot gates; rank 0 keeps the legacy peer-only deal (the
+// symmetric-pair dispersion swap below is the only ordering change).
+// Returns the deal plus its trigger, or null when wedged.
 function dealDodge(mob, intent, peers, hit, rank, reservations, grid, trajGrids) {
   const minRank = rank >= 2 ? 2 : 1;
   const cone = rank >= 1
@@ -633,9 +799,44 @@ function dealDodge(mob, intent, peers, hit, rank, reservations, grid, trajGrids)
   // re-converge); opposed meetings keep the bend-away preference that
   // breaks mirror symmetry. Same yaw test as bendAway itself.
   const tm = trigger ? (trigger._plan?.forced ? trigger._plan.heading : trigger.yaw) : null;
-  const ordered = (trigger == null || (tm != null && Math.cos(normYaw(tm - intent)) >= 0.5))
+  const baseOrdered = (trigger == null || (tm != null && Math.cos(normYaw(tm - intent)) >= 0.5))
     ? dealWinds(intent, !cone)
     : bendAway(dealWinds(intent, !cone), trigger);
+  // Dispersion: swap the full-stride ±45° wind pair when the second
+  // side's endpoint is much farther from every volume-overlapping
+  // peer — two mobs dodging the same meeting then split to opposite
+  // sides instead of converging on the same free wind. Nothing else
+  // moves: bucket order, speed tiers and bend-away keep their
+  // shipped order exactly (re-sorting buckets wholesale measurably
+  // deepened pen brushes; clearance-first re-mirrored opposed dodges
+  // in the column crowd; swapping slowed/±90 winds delayed the pen
+  // solo exit 7 s → 51 s — all measured, all reverted to this narrow
+  // swap). Skipped under bend-away.
+  const bendApplied = trigger != null &&
+    !(tm != null && Math.cos(normYaw(tm - intent)) >= 0.5);
+  const ordered = [...baseOrdered];
+  if (!bendApplied) {
+    // Volume-overlapping peers once per deal (the clearance reads
+    // only they can crowd an endpoint); per-candidate clearance is
+    // then pure distance — no repeated volume tests in the loop.
+    const nearPeers = peers.filter((o) => o !== mob && o.alive && peerYOverlap(mob, o));
+    const clearance = (c) => {
+      const ex = mob.pos.x + Math.sin(c.h) * 1.5, ez = mob.pos.z + Math.cos(c.h) * 1.5;
+      let m2 = Infinity;
+      for (const o of nearPeers) {
+        const dx = o.pos.x - ex, dz = o.pos.z - ez, d2 = dx * dx + dz * dz;
+        if (d2 < m2) m2 = d2;
+      }
+      return m2;
+    };
+    for (let i = 0; i + 1 < ordered.length; i++) {
+      const a = ordered[i], b2 = ordered[i + 1];
+      if (a.slow !== 1 || b2.slow !== 1) continue; // full-stride deals only
+      const da = normYaw(a.h - intent), db = normYaw(b2.h - intent);
+      if (Math.abs(da + db) > 1e-6 || Math.abs(Math.abs(da) - P / 4) > 1e-6) continue; // ±45° pair only
+      if (clearance(b2) > clearance(a) + 1.0) { ordered[i] = b2; ordered[i + 1] = a; i++; }
+    }
+  }
   for (const c of ordered) {
     if (rank >= 1) {
       if (rank === 2 && !slotGate(mob, c.h)) continue;
@@ -770,6 +971,46 @@ function holdPhase(cx, intent, hit) {
 // for a crosser that passed through on its own. Always decides.
 function freePhase(cx, intent, hit) {
   const { mob, peers, grid, reservations, trajGrids } = cx;
+  // Long-range path exiter (see pathExiter): someone coming out of
+  // the corridor my route runs through, beyond the 4 m scan and the
+  // engage window. Every entrant mode answers now, long before the
+  // mouth: violet gives up, a ride detaches (guided slots survive),
+  // a pre-takeoff step cancels away, a roam commit re-picks, a nav
+  // waits/retreats short of the mouth. Close-range meetings keep
+  // the engage-phase rules below (place rule, detach deals).
+  const ex = pathExiter(mob, intent, peers);
+  if (ex) {
+    // Entrants only: a pure ride already inside its corridor meeting
+    // an opposed ride is the engage-phase detach/turn-away business
+    // (M4b boxed head-on) — long-range pre-emption there would stop
+    // the meeting from ever forming. Lane-less entrants and guided
+    // entry rides answer here; laned pure rides fall through. One
+    // answer shape per entrant mode: place a heading, flag the plan.
+    const answer = (heading, slow, flag = null) => {
+      cx.place(heading, slow);
+      if (flag) (mob._plan ??= { heading: mob.yaw, slow: 1, forced: false })[flag] = true;
+      return true;
+    };
+    if (mob.lane && mob.roam?.entry === true) {
+      mob._detachFor = ex; mob._detachForAge = 0;
+      return answer(intent, PLAN_SLOW, "detach");
+    }
+    if (!mob.lane && mob.roam?.entry === true) return answer(intent, PLAN_SLOW, "abort");
+    if (!mob.lane && stepBeforeTakeoff(mob)) return answer(awayFrom(mob, ex), 1, "abort");
+    if (!mob.lane && mob.nav) {
+      const back = normYaw(intent + P);
+      return answer(dodgeWalkable(mob, back) ? back : intent, PLAN_SLOW);
+    }
+    if (!mob.lane && mob.roam?.mode === "commit") {
+      // Roam responds only when its target lies inside the corridor
+      // itself (a slot in the trench): a stride target beyond a
+      // terrace strip crossing its path is ordinary traffic — the
+      // close-range deal and the lane meeting own that.
+      const cells = ex._onewide?.cells;
+      if (cells && cells.oneAt(Math.floor(mob.target.x), Math.floor(mob.target.z)))
+        return answer(awayFrom(mob, ex), 1, "abort");
+    }
+  }
   // Formation spacing: holding abreast inside the comfort gap crabs
   // gently away — no episode, no memory, no rebase. A pure function
   // of the geometry, identical every tick, fading out as the gap
@@ -828,13 +1069,19 @@ function engagePhase(cx, intent, hit) {
   const { mob, peers, grid, reservations, trajGrids } = cx;
   const rankedFoe = mobRank(mob) === 0 && hit != null && hit <= STEER_T &&
     rankedThreatAhead(mob, intent, peers, 0, hit);
+  // Two plans head-on never sequence slowed through each other: the
+  // slowed crossing creeps nose-to-nose into the gates and freezes
+  // (the stair-cross pads). The rank-5 pair deal below (bend, else
+  // retreat) owns them from the first engage.
+  const navPairFoe = mobRank(mob) === 5 && hit != null &&
+    rankedThreatAhead(mob, intent, peers, 5, hit);
   // Crossing: the direct line slowed at the crossing budget — free for
   // the WHOLE horizon (no contact past the budget at any sample, wall
   // included via trajFree), the mob crosses instead of sidestepping.
   // The crossing records episode memory like any dodge, so flicker
   // around the threshold coasts on the slowed line instead of
   // dithering against the raw re-aim.
-  if (!rankedFoe && trajFree(mob, intent, mob.speed * PLAN_SLOW, reservations, grid, trajGrids, CROSS_BUDGET)) {
+  if (!rankedFoe && !navPairFoe && trajFree(mob, intent, mob.speed * PLAN_SLOW, reservations, grid, trajGrids, CROSS_BUDGET)) {
     cx.place(intent, PLAN_SLOW);
     mob._prevForce = { heading: intent, slow: PLAN_SLOW, age: 0 };
     return true;
@@ -871,7 +1118,7 @@ function engagePhase(cx, intent, hit) {
       reserveTraj(mob, extrapolate(mob, intent, (mob.speed)), reservations, trajGrids);
       return true;
     }
-    if (!rankedFoe && trajFree(mob, intent, mob.speed * PLAN_SLOW, reservations, grid, trajGrids, CROSS_BUDGET)) {
+    if (!rankedFoe && !navPairFoe && trajFree(mob, intent, mob.speed * PLAN_SLOW, reservations, grid, trajGrids, CROSS_BUDGET)) {
       reserveTraj(mob, extrapolate(mob, intent, (mob.speed)), reservations, trajGrids);
       return true;
     }
@@ -890,13 +1137,17 @@ function engagePhase(cx, intent, hit) {
   // sequencing is impossible, so steer early instead of waiting out a
   // line that can never clear. (Hold conversion keeps the raw hit:
   // imminent-only there, stability first.)
-  // Priority cascade (mobRank): 4 JAUNE 2-wide exits/threads and 3
-  // SORTIE-1 1-wide exits never steer (pace slowed side by side, 1-wide
-  // exits hold for violet to abort against); 2 VIOLET steers hole-ward
-  // only and aborts only for a 1-wide exiter coming out; 1 BLUE detaches
-  // to a validated free-roam wind on deep contact (files pace, never
-  // detach); 0 FREE keeps the legacy peer-only deal. Speed never drops
-  // past PLAN_SLOW, headings bend at most ±90° — no freeze, no stops.
+  // Priority cascade (mobRank), place rule on top: holders (4 JAUNE
+  // 2-wide exits/threads, 3 SORTIE-1 exits and step commits) hold
+  // their line by default — they are the constrained side — but a
+  // holder with strictly more room than its trigger yields like
+  // anyone (laned: detach; step before takeoff: abort), and a
+  // constrained trigger facing an opener aborts against it (violet
+  // at a mouth vs the exiter coming out). 2 VIOLET steers hole-ward
+  // only; 1 BLUE detaches to a validated free-roam wind on deep
+  // contact (files pace, never detach); 0 FREE keeps the legacy
+  // peer-only deal. Speed never drops past PLAN_SLOW, headings bend
+  // at most ±90° — no freeze, no stops.
   const rank = mobRank(mob);
   // Two plans meeting: a mob on a plan (rank 5) holds its line against
   // every other tier, but two plans head-on would both hold and grind
@@ -904,10 +1155,37 @@ function engagePhase(cx, intent, hit) {
   // three-tick sawtooth). The plan reserved first keeps its line; this
   // later one bends with a voxel-gated dodge (walkable, off cooled
   // mouths), which the mover expresses over its plan commit.
-  if (rank === 5 && rankedThreatAhead(mob, intent, peers, 5, hit) && cx.dealDetach(intent, hit, 1)) {
-    return true;
+  if (rank === 5 && rankedThreatAhead(mob, intent, peers, 5, hit)) {
+    if (cx.dealDetach(intent, hit, 1)) return true;
+    // No wind free (a 1-wide stair meeting head-on): the later plan
+    // retreats one segment back along its own route while the first
+    // plan walks through — pressing nose-to-nose froze both navs at
+    // their pad centres until the plans dropped and wander decided.
+    // Walkable reverse only: never retreat into the void.
+    const back = normYaw(intent + P);
+    if (dodgeWalkable(mob, back)) {
+      cx.place(back, PLAN_SLOW);
+      mob._prevForce = { heading: back, slow: PLAN_SLOW, age: 0 };
+      return true;
+    }
   }
   if (rank >= 3) {
+    // Holders give way only to their yield trigger (yieldTrigger):
+    // a lane exiter (2–3 winds) never does, a step commit still on
+    // its takeoff tread does (detach/abort by kind — mid-step
+    // commits always finish). Smooth locked crossings never steer.
+    // Everyone else holds slowed.
+    const trigger = yieldTrigger(cx, mob, intent, peers, hit);
+    if (trigger && mob.roam?.smooth !== true && !mob.nav) {
+      if (mob.lane) {
+        if (cx.dealDetach(intent, hit, 1)) return true;
+      } else if (stepBeforeTakeoff(mob)) {
+        const deal = dealDodge(mob, intent, peers, hit, 1, reservations, grid, trajGrids);
+        cx.place(deal ? deal.h : awayFrom(mob, trigger), deal?.slow ?? 1);
+        (mob._plan ??= { heading: mob.yaw, slow: 1, forced: false }).abort = true;
+        return true;
+      }
+    }
     cx.holdLine(intent);
     return true;
   }
@@ -922,10 +1200,16 @@ function engagePhase(cx, intent, hit) {
       }
     }
     cx.holdLine(intent);
-    // 1-wide commits abort only for an exiter already inside coming out
-    // (head-on yield); static wedges hold slowed, holders keep the old
-    // rule (never abort — they already continued above).
-    if (rank === 2 && exiterBlocking1(mob, peers)) (mob._plan ??= { heading: mob.yaw, slow: 1, forced: false }).abort = true;
+    // Generic abort (the place rule, replacing the old 1-wide-only
+    // exiter gate): a lane-less violet with more room than its live
+    // trigger — or equal room against a stronger holder, an exiter
+    // coming out of any-width lane included — gives the entry up
+    // this tick instead of pushing in. Laned guided rides detach
+    // above and keep their slot, never abort here.
+    if (rank === 2 && !laned) {
+      if (yieldTrigger(cx, mob, intent, peers, hit))
+        (mob._plan ??= { heading: mob.yaw, slow: 1, forced: false }).abort = true;
+    }
     return true;
   }
   // Legacy fresh-sidestep deal (rank 0 free roam, bit-identical to before
@@ -948,13 +1232,26 @@ function engagePhase(cx, intent, hit) {
 // then wall rides, then free roam), most-blocked first inside a tier —
 // a stuck free mob never reserves ahead of a holder. Each mob reserves
 // its trajectory for the rest. Red 1-wide rails (rank -1) plan nothing
-// but stand as live-pose obstacles. Holders (rank >= 3) keep the legacy
-// cascade paced slowed — 2-wide steering untouched. Sets mob._plan on
+// but stand as live-pose obstacles. Holders (rank >= 3) keep the slowed
+// cascade unless the place rule hands them the yield (yieldTrigger).
+// Sets mob._plan on
 // every planned mob (null = no override); detach/abort ride on the plan
 // object and are consumed by the mover this same tick.
 export function planGroup(peers, dt, grid = null) {
   prepareOnewide(peers, dt);
   const reservations = new Map();
+  // Room cache for the place rule: keyed by stance cell, level,
+  // intent wind and world revision on the mob itself — a mob walking
+  // inside one cell re-reads the same count, so the 8-wind voxel
+  // scan pays once per cell crossed, not once per tick per mob.
+  const roomOf = (m) => {
+    const intent = planIntent(m);
+    const key = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)},${Math.floor(m.pos.y)},${Math.round(intent / (Math.PI / 4))},${worldRevision}`;
+    if (m._roomKey === key) return m._roomVal;
+    m._roomVal = roomScore(m, intent);
+    m._roomKey = key;
+    return m._roomVal;
+  };
   for (const m of peers) {
     if (!m.alive) continue;
     m._plan = null;
@@ -1036,7 +1333,7 @@ export function planGroup(peers, dt, grid = null) {
       return true;
     };
     // Per-tick rule context for the explicit phases below.
-    const cx = { mob, peers, grid, reservations, trajGrids, dt, place, tryYield, bridgeFree, holdLine, dealDetach };
+    const cx = { mob, peers, grid, reservations, trajGrids, dt, place, tryYield, bridgeFree, holdLine, dealDetach, roomOf };
     // Rule order is the behavior: the latched hold first, then the free
     // or engaged phase on the original line when the hold declines.
     if (mob._planHold) {

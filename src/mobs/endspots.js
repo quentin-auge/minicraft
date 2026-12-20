@@ -8,7 +8,8 @@
 import { WORLD_RADIUS } from "../core/store.js";
 import { CLOUD_MIN_Y, CLOUD_MAX_Y } from "../world/clouds.js";
 import { MOON_MIN_Y } from "../world/moon.js";
-import { worstPairPenAt, SEP_Y, PUSH_T, GATE_ALLOW, FARM_WALK } from "./mover.js";
+import { worstPairPenAt, PUSH_T, GATE_ALLOW, FARM_WALK } from "./mover.js";
+import { mobVolumeY, peerYOverlap } from "./collide.js";
 
 // Staged teleport picker. Stage k ≥ 0 widens the search one axis at a time:
 // even stages widen the XZ ring, odd stages raise the height ceiling —
@@ -33,8 +34,8 @@ export const FAR_FROM_PLAYER = 10;
 // Pre-contact horizon (s): the dodge fires on contact predicted ~two fork
 // samples out — very shortly before contact, never across the map.
 export const DODGE_T = [0.25, 0.5];
-// Player vertical gate (taller than the mob SEP_Y: the player is 1.8 deep).
-export const PLAYER_SEP_Y = 1.5;
+// Player body depth (interval test against the mob volume below).
+export const PLAYER_H = 1.8;
 
 // 16 unit bearings (cardinals, diagonals, half-winds): every ring samples
 // all of them, so a pocket between two cardinal rays is never missed.
@@ -225,7 +226,7 @@ export function shouldDodge({ self, peers = [], player = null, playerHw = 0.3, m
     if (o.dim !== self.dim) return false;
     if (!threatKind(o)) return false;
     if (mobRank && mobRank(o) >= 3) return false;
-    if (Math.abs(o.pos.y - self.pos.y) > SEP_Y) return false;
+    if (!peerYOverlap(self, o)) return false;
     return true;
   };
   for (const o of peers) {
@@ -246,7 +247,8 @@ export function shouldDodge({ self, peers = [], player = null, playerHw = 0.3, m
     }
   }
   if (player) {
-    if (Math.abs(player.y - self.pos.y) <= PLAYER_SEP_Y) {
+    const sv = mobVolumeY(self);
+    if (player.y < sv[1] && sv[0] < player.y + PLAYER_H) {
       const pose = {
         pos: { x: player.x, y: self.pos.y, z: player.z },
         yaw: Math.atan2(player.vx || 0, player.vz || 0),

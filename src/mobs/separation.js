@@ -3,7 +3,7 @@
 // per-tick correction, wall/headroom/support vetoes, tangential slide
 // for wall sandwiches. Extracted from mover.js; mover re-exports
 // separateFarmMobs/sepSpotFree/worstPairPen/PUSH_* for farm and rigs.
-import { worstPairPenAt, PASS_BUDGET } from "./collide.js";
+import { worstPairPenAt, PASS_BUDGET, peerYOverlap } from "./collide.js";
 import { mobXZLimit } from "../world/level.js";
 import { onewideGhost, onewideOwns, onewidePoseOk } from "./onewide.js";
 import { buildMobGrid, queryMobGrid } from "./grid.js";
@@ -13,7 +13,6 @@ import {
   hasSupport, headroomOk, mobFloatDrive,
 } from "./step.js";
 
-const SEP_Y = 1.2;
 const _sepNear = [];
 const _sqParts = new Float64Array(9);
 
@@ -30,7 +29,7 @@ export const PUSH_T = 0.07;
 export const PUSH_CAP = 0.025;
 
 export function worstPairPen(a, b, i = 0, j = 1) {
-  if (Math.abs(a.pos.y - b.pos.y) > SEP_Y) return null;
+  if (!peerYOverlap(a, b)) return null;
   return worstPairPenAt(a.pos.x, a.pos.z, Math.sin(a.yaw), Math.cos(a.yaw),
     a.hw, a.nose, a.tail, b, i, j);
 }

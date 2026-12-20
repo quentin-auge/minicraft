@@ -33,6 +33,7 @@ import {
   NO_EXPIRY, commitStanceCellY, effStepUp, segmentWalkable, dropLane, diagSweepSupportOk,
 } from "./step.js";
 import { dirVec, normYaw } from "./corridor.js";
+import { peerYOverlap } from "./collide.js";
 import { cornerCrossing, VIA_LEAVE_DROP, VIA_REACH_DIST } from "./stairs.js";
 import { ARRIVE_D, ALIGN_T, INTENT_ALIGN_TOL, STAIR_AXIS_TOL, stairAimYaw, stairLat } from "./roam.js";
 import { mobType } from "./registry.js";
@@ -287,7 +288,7 @@ export function peerObstacles(peers, mob) {
   for (const o of peers ?? []) {
     if (!o || o === mob || o.alive === false) continue;
     if (o.dim && mob.dim && o.dim !== mob.dim) continue;
-    if (Math.abs(o.pos.y - mob.pos.y) > 1.2) continue;
+    if (!peerYOverlap(mob, o)) continue;
     const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
     if (dx * dx + dz * dz > 32 * 32) continue;
     out.push({ x: o.pos.x, z: o.pos.z, r: (o.hw ?? 0.32) + 0.18 });

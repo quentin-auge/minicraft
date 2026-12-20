@@ -26,6 +26,7 @@ import { getBlock, worldRevision } from "../core/store.js";
 import { mobCanFloat } from "./registry.js";
 import { dropAllowed } from "./livestock.js";
 import { canStepDraw } from "./arbiter.js";
+import { probeYOverlap, worstPairPenAt, CROSS_BUDGET } from "./collide.js";
 import { onewideMeetingLive, isOnewideCell, isOnewideSeamEdge, seamPoint, lockSeamPoint, SEAM_LOCK_R } from "./onewide.js";
 import { normYaw } from "./corridor.js";
 
@@ -355,6 +356,48 @@ function installStepCommit(mob, found, heading, flightCells = null) {
     flight: flightCells ? [...flightCells] : null,
   };
   applyVia(mob, found);
+}
+
+// Landing peer veto (density rule, every install source): a step
+// whose landing pose already penetrates a volume-overlapping peer
+// past the crossing budget is not installed into the crowd — the
+// caller falls to its next candidate (tier order preserved) or
+// defers the take a tick (qualification stays pinned). The probe
+// pose interval is judged against each peer's full commit volume
+// (probeYOverlap), so Δ is read from the step itself and a peer
+// aloft on its own flight counts. Peers come from the tick context
+// (`mob._tickPeers`, stamped by the mover each tick) or an explicit
+// argument; absent peers (direct unit calls) the veto is off.
+//
+// Two exemptions keep the rules that already own those meetings in
+// charge: no veto at all for a closed 1-wide rail member (R8 yields
+// and the path-exiter abort own its landings) or on an ISOLATED
+// tread — no supported same-level neighbour cell, so the step is
+// the mob's sole issue out of a one-cell pad or a 1x1 pit (support
+// is the test: a fit alone would read a void column as standing);
+// and entrant (violet) peers never count as blockers — the
+// path-exiter rule owns them, and an exiter must not wait on it.
+function vetoExemptMob(mob) {
+  if (mob._onewide?.closed) return true;
+  const L = commitStanceCellY(mob);
+  const cx0 = Math.floor(mob.pos.x), cz0 = Math.floor(mob.pos.z);
+  for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+    if ((dx || dz) && groundBelow(cx0 + dx + 0.5, L + 1, cz0 + dz + 0.5) === L) return false;
+  }
+  return true;
+}
+export function landingBlockedByPeer(mob, found, peers = null) {
+  const list = peers ?? mob._tickPeers;
+  if (!list?.length || vetoExemptMob(mob)) return false;
+  const sx = Math.sin(found.yaw), sz = Math.cos(found.yaw);
+  for (const o of list) {
+    if (o === mob || !o.alive || o.roam?.entry === true) continue;
+    if (Math.abs(o.pos.x - found.x) > 3 || Math.abs(o.pos.z - found.z) > 3) continue;
+    if (!probeYOverlap(mob, found.y, o)) continue;
+    const w = worstPairPenAt(found.x, found.z, sx, sz, mob.hw, mob.nose, mob.tail, o, 0, 0);
+    if (w && w.pen > CROSS_BUDGET) return true;
+  }
+  return false;
 }
 
 // Recency ban: ground stood on lately (takeoffs and landings, expiring
@@ -730,18 +773,27 @@ export function maybeTakeStair(mob, rand = Math.random, ctx = {}) {
   // Detection on the chosen heading, with the facing as second reference
   // (a raycast heading reads a multi-tread flight as blocked at its
   // second tread). Geometry first, trail policy after.
+  const peers = ctx.peers ?? mob._tickPeers;
+  // Flight pick defers whole when its landing is occupied (no
+  // substitute flight): the roam decide retries next tick, and a
+  // substitute side flight measurably crossed lane traffic on
+  // stairs-into-1wide (part brushes 12 → 51).
+  const freeFlight = (opts) => {
+    const f = detectStairFlight(mob, opts);
+    return f && !landingBlockedByPeer(mob, f, peers) ? f : null;
+  };
   let found;
   if (clearOnly) {
     const lip = lipFlight(mob, heading);
-    if (lip) {
+    if (lip && !landingBlockedByPeer(mob, lip, peers)) {
       const cells = extendFlight(mob, lip, { ignoreTrail: true });
       found = { ...lip, cells, flightCells: cells.slice(1) };
     }
   } else {
-    found = detectStairFlight(mob, { maxTurn: turnMax, refYaw: heading, ignoreTrail: true });
+    found = freeFlight({ maxTurn: turnMax, refYaw: heading, ignoreTrail: true });
     if ((!found || found.turn > TRAJECTORY_TURN + 1e-9) &&
       Math.abs(normYaw(mob.yaw - heading)) > 1e-9) {
-      const alt = detectStairFlight(mob, { maxTurn: turnMax, refYaw: mob.yaw, ignoreTrail: true });
+      const alt = freeFlight({ maxTurn: turnMax, refYaw: mob.yaw, ignoreTrail: true });
       if (alt && alt.turn <= TRAJECTORY_TURN + 1e-9) found = alt;
     }
   }
@@ -912,7 +964,7 @@ function basinOk(mob, cands) {
 // tiny pocket or a stuck-open meeting, as exposure), and the basin
 // rule (entry only as the sole candidate from a bounded pocket —
 // the unstick trip itself is the hard evidence of being blocked).
-export function tryEscapeStep(mob) {
+export function tryEscapeStep(mob, peers = null) {
   if (!canStepDraw(mob) || isStepCommit(mob) || mob.hop || mob.liquid) return false;
   if (!hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw) && !mobFloatDrive(mob)) return false;
   const cands = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true }).filter((f) => f.quality !== "trap");
@@ -920,7 +972,9 @@ export function tryEscapeStep(mob) {
   const meet = onewideMeetingLive(mob, MEETING_STUCK_T);
   if (meet.live && sameLevelPocket(mob, 32) !== true && !meet.stuckLong) return false;
   const basinAllowed = cands.some((f) => f.quality === "basin") && basinOk(mob, cands);
-  const eligible = cands.filter((f) => f.quality !== "basin" || basinAllowed);
+  const eligible = cands.filter((f) => f.quality !== "basin" || basinAllowed)
+    .filter((f) => !landingBlockedByPeer(mob, f, peers));
+  if (!eligible.length) return false;
   const best = pickEscapeStep(mob, eligible);
   if (!best) return false;
   // Corner-cycle guard, as in the encounter door: the unstick
@@ -1014,7 +1068,7 @@ function resolvePendingFaces(mob, seen) {
 // edge stands ahead (recently visited, or in wide scan reach), and
 // a straight edge may count/take from the penultimate cell when
 // its lip is 1-wide (below).
-export function tickLedgeExposure(mob, dt = 0, _stuck = false, fairGame = true) {
+export function tickLedgeExposure(mob, dt = 0, _stuck = false, fairGame = true, peers = null) {
   // The clock always advances (encounter spacing reads it, including
   // ticks where no offer stands); pending installs settle on it too,
   // before any gate — a crossing completes or aborts whatever mode
@@ -1195,11 +1249,16 @@ export function tickLedgeExposure(mob, dt = 0, _stuck = false, fairGame = true) 
     eligible.push(f);
   }
   pruneSeen(seen);
-  let chosen = pickEscapeStep(mob, eligible);
+  // Landing peer veto: an occupied landing keeps its qualification
+  // pinned but installs nothing this tick — the next best free edge
+  // (tier order unchanged) takes instead, and if none stands free
+  // the mob simply waits at the lip for the landing to clear.
+  const freeEligible = eligible.filter((f) => !landingBlockedByPeer(mob, f, peers));
+  let chosen = pickEscapeStep(mob, freeEligible);
   if (!chosen) {
     // The picker refuses traps by design; an escalated sole trap is
     // the one case this door takes it deliberately.
-    chosen = eligible.find((f) => f.quality === "trap" && soleLip &&
+    chosen = freeEligible.find((f) => f.quality === "trap" && soleLip &&
       (seen.get(ledgeKey(f))?.n ?? 0) >= STEP_FACE_ESCALATE) ?? null;
   }
   if (!chosen) return false;
@@ -1291,7 +1350,7 @@ export function noteLedgeFailure(mob) {
 // Chain on arrival: queued cells first, then same-sign re-detection
 // (≥1 marche, ±90° of the locked heading). Ends when no same-sign
 // edge continues. Straight continuations keep the heading.
-export function chainStepCommit(mob) {
+export function chainStepCommit(mob, peers = null) {
   // Same priority as the take: a violet, commit-bearing crossing or plan
   // that arrived mid-flight aborts the flight instead of chaining it.
   if (!canStepDraw(mob)) return false;
@@ -1301,6 +1360,11 @@ export function chainStepCommit(mob) {
   const queue = mob.roam?.flight;
   if (Array.isArray(queue) && queue.length) {
     const next = queue[0];
+    // Queued treads ride unvetoed: the flight was validated whole at
+    // install, and a peer standing on the next tread is a meeting
+    // the gates/stall release already own — vetoing the chain here
+    // deadlocks two flights waiting on each other's treads forever
+    // (measured on the onewide stair-cross pads).
     const keepQ = next.turn <= STEP_STRAIGHT;
     installStepCommit(mob, next, keepQ ? refYaw : next.yaw, queue.slice(1));
     return true;
@@ -1312,7 +1376,7 @@ export function chainStepCommit(mob) {
   const flight = detectStairFlight(mob, {
     maxTurn: STEP_TURN_MAX, refYaw, allowEnd: true, ignoreTrail: true, minCells: 1,
   });
-  if (flight) {
+  if (flight && !landingBlockedByPeer(mob, flight, peers)) {
     // Corner-cycle guard on chain continuations that are NOT the
     // queued treads of a detected flight (those ride unguarded
     // above): a re-detected hop is the loop engine around a seam
@@ -1321,8 +1385,9 @@ export function chainStepCommit(mob) {
     installStepCommit(mob, flight, flight.turn <= STEP_STRAIGHT ? refYaw : flight.yaw, flight.flightCells);
     return true;
   }
-  // Fallback: a single continuing step (straight first).
+  // Fallback: a single continuing step (straight first, landing free).
   const cands = scanStepAll(mob, FLIGHT_SCAN, STEP_TURN_MAX, refYaw, true, { ignoreTrail: true })
+    .filter((s) => !landingBlockedByPeer(mob, s, peers))
     .sort((a, b) =>
       ((a.turn > STEP_STRAIGHT ? 1 : 0) - (b.turn > STEP_STRAIGHT ? 1 : 0)) ||
       (a.turn - b.turn) || (a.d - b.d));
@@ -1336,6 +1401,14 @@ export function chainStepCommit(mob) {
 
 // A step commit owns the mob until the stairs run out.
 export const isStepCommit = (mob) => mob.roam?.step === true;
+
+// Before takeoff: the mob still stands on its takeoff tread (stance
+// cell ≠ landing level) — the only phase where abandoning the step
+// reads as a plain ground commit again, never a mid-flight cancel.
+export function stepBeforeTakeoff(mob) {
+  return isStepCommit(mob) && mob.roam.stepY != null &&
+    commitStanceCellY(mob) !== mob.roam.stepY;
+}
 
 // Drive lock for a stair segment already owned by a commit: a step
 // commit, or a plan's stair diagonal (`diag`) / core crossing (`cross`).

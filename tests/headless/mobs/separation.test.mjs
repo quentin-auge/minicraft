@@ -14,6 +14,7 @@ import {
   mobRank, exitFresh1, freshFromMouth, followSlow, lineClaimedByPeer,
 } from "../../../src/mobs/mover.js";
 import { planGroup } from "../../../src/mobs/forecast.js";
+import { peerYOverlap } from "../../../src/mobs/collide.js";
 import { buildMobGrid } from "../../../src/mobs/grid.js";
 import { clearEntryClaims } from "../../../src/mobs/entry.js";
 import { normYaw } from "../../../src/mobs/corridor.js";
@@ -1746,6 +1747,178 @@ function runMerge(active, picks, { ticks = 700, laned = [], setup = null, name =
   assert.ok(r.stuckRun <= 30, `M9: no stuck episode past 0.5 s (stuckRun ${r.stuckRun}, longestRun ${r.longestRun})`);
   assert.ok(r.maxPost < 0.2, `M9: no post-separation violations (maxPost ${r.maxPost.toFixed(3)})`);
   console.log("PASS merge-M9-rail-waiter");
+}
+
+// Place rule rigs: the room comparison generalizes the old
+// 1-wide exiter gate — a violet facing a lane exiter aborts because
+// the exiter's lane leaves it 2 winds against the violet's open 8,
+// with red rails as the strongest holders at equal room.
+
+// Violet at a real 1-wide mouth vs a red exiter inside coming out:
+// the violet (8 winds, open slab) aborts; the rail plans nothing.
+{
+  buildFlat(); clearEntryClaims();
+  for (let z = 3; z <= 9; z++) for (const x of [-1, 1]) {
+    setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE);
+  }
+  const violet = violetTo(tierMob(0, 0.5, 0, 501, 0), 0, 8);
+  violet.roam.passageKind = 1;
+  const exiter = tierMob(0, 3.5, Math.PI, 502, 1);
+  exiter.lane = { axis: Math.PI, entry: 0, lockX: -1, lockZ: -1 };
+  exiter.followLine = { touch: false };
+  const list = [violet, exiter];
+  planGroup(list, DT);
+  assert.equal(exiter._plan, null, "place: red exiter plans nothing");
+  assert.equal(violet._plan?.abort === true, true, "place: violet aborts before the exiting rail");
+  console.log("PASS tiers-place-violet-aborts");
+}
+
+// Step holder (yellow) still on its takeoff tread with the room to
+// spend: aborts against a red rail at equal room (rail prio wins
+// the tie). The same commit once standing at landing level
+// (takeoff done) never aborts — it finishes its step.
+{
+  buildFlat(); clearEntryClaims();
+  const mkStep = (y, seed) => {
+    const m = tierMob(0, 0.5, 0, seed, 0);
+    m.pos.y = y;
+    m.target = { x: 0, z: 2.5 };
+    m.roam = { mode: "commit", heading: 0, target: m.target, tgt: m.target, t: 0, span: 30, step: true, stepY: 2 };
+    return m;
+  };
+  const red = () => {
+    const r = laneRide(tierMob(0, 1.8, Math.PI, 511, 1), Math.PI);
+    r.followLine = { touch: false };
+    return r;
+  };
+  const yellow = mkStep(1, 510);
+  planGroup([yellow, red()], DT);
+  assert.equal(yellow._plan?.abort === true, true, "place: step before takeoff aborts for the rail");
+  assert.ok(yellow._plan?.forced, "place: abort carries the dealt dodge wind");
+  buildFlat(); clearEntryClaims();
+  const launched = mkStep(2, 512);
+  planGroup([launched, red()], DT);
+  assert.equal(launched._plan?.abort === true, false, "place: launched step never aborts");
+  console.log("PASS tiers-place-step-abort");
+}
+
+// Widened pre-takeoff abandon: a yellow still on its takeoff tread
+// facing deep imminent contact from a plain free peer (equal room —
+// the place rule alone would hold) abandons into its dodge wind;
+// the same commit launched (at landing level) holds.
+{
+  buildFlat(); clearEntryClaims();
+  const yellow = tierMob(0, 0.5, 0, 613, 0);
+  yellow.pos.y = 1;
+  yellow.target = { x: 0, z: 2.5 };
+  yellow.roam = { mode: "commit", heading: 0, target: yellow.target, tgt: yellow.target, t: 0, span: 30, step: true, stepY: 2 };
+  const free = tierMob(0, 1.8, Math.PI, 614, 1);
+  free.target = { x: 0, z: -1 };
+  free.roam = { mode: "commit", heading: Math.PI, target: free.target, tgt: free.target, t: 0, span: 30 };
+  planGroup([yellow, free], DT);
+  assert.equal(yellow._plan?.abort === true, true, "step-abort-wide: pre-takeoff yellow abandons at equal room");
+  buildFlat(); clearEntryClaims();
+  const launched = tierMob(0, 0.5, 0, 615, 0);
+  launched.pos.y = 2;
+  launched.target = { x: 0, z: 2.5 };
+  launched.roam = { mode: "commit", heading: 0, target: launched.target, tgt: launched.target, t: 0, span: 30, step: true, stepY: 2 };
+  const free2 = tierMob(0, 1.8, Math.PI, 616, 1);
+  free2.target = { x: 0, z: -1 };
+  free2.roam = { mode: "commit", heading: Math.PI, target: free2.target, tgt: free2.target, t: 0, span: 30 };
+  planGroup([launched, free2], DT);
+  assert.ok(launched._plan?.abort !== true, "step-abort-wide: launched yellow never abandons");
+  console.log("PASS tiers-step-abort-wide");
+}
+
+// Laned exit holder vs a red rail at equal room on open slab: the
+// prio tie-break makes the holder give way (detach) — the backup
+// exit when the other side cannot. (Against a blue at equal room
+// the same holder holds: tiers-blue-avoids-exit1 above.)
+{
+  buildFlat(); clearEntryClaims();
+  const sortie = laneRide(tierMob(-2, -0.5, 0, 521, 0));
+  sortie.target = { x: -2, z: 6 };
+  sortie.entryCoolT = 999; sortie.entryCoolKey = "over|1:9,9";
+  const red = laneRide(tierMob(-2, 2.5, Math.PI, 522, 1), Math.PI);
+  red.followLine = { touch: false };
+  planGroup([sortie, red], DT);
+  assert.equal(sortie._plan?.detach === true, true, "place: exit holder detaches for a rail at equal room");
+  console.log("PASS tiers-place-holder-backs-off");
+}
+
+// Dispersion: a same-direction catch-up deals the wind farther
+// from the abreast peer. Follower at full stride behind a slow
+// leader, third mob holding abreast on the east side — the dodge
+// bends west (away from the abreast mob), not east into it.
+{
+  buildFlat(); clearEntryClaims();
+  const fol = tierMob(0, 0.5, 0, 531, 0);
+  fol.speed = 1.9;
+  fol.target = { x: 0, z: 6 }; fol.wanderT = NO_EXPIRY;
+  fol.roam = { mode: "commit", heading: 0, target: fol.target, tgt: fol.target, t: 0, span: 30 };
+  const lead = tierMob(0, 2.0, 0, 532, 1);
+  lead.speed = 0.2;
+  lead.target = { x: 0, z: 6 }; lead.wanderT = NO_EXPIRY;
+  lead.roam = { mode: "commit", heading: 0, target: lead.target, tgt: lead.target, t: 0, span: 30 };
+  const abreast = tierMob(1.3, 1.2, 0, 533, 2);
+  abreast.target = { x: 1.3, z: 6 }; abreast.wanderT = NO_EXPIRY;
+  abreast.roam = { mode: "commit", heading: 0, target: abreast.target, tgt: abreast.target, t: 0, span: 30 };
+  planGroup([fol, lead, abreast], DT);
+  assert.ok(fol._plan?.forced, "dispersion: the catching follower deals a wind");
+  assert.ok(Math.abs(normYaw(fol._plan.heading - (-Math.PI / 4))) < 0.05,
+    `dispersion: bends west away from the abreast peer (heading ${fol._plan.heading?.toFixed(2)})`);
+  console.log("PASS tiers-dispersion-side");
+}
+
+// Long-range path exiter: a depth-1 trench (6 long), a red rail
+// coming out from the far end, and every entrant mode deciding
+// before the mouth — beyond the 4 m threat scan, across a Δ1 tread
+// where pig volumes overlap by only 0.02 m (detection is tread
+// geometry, not body overlap). Violet aborts, a guided ride
+// detaches, a roam commit aborts (mover re-picks), a nav waits.
+{
+  resetWorld("over");
+  setDimension("over");
+  clearEntryClaims();
+  for (let x = -8; x <= 10; x++) for (let z = -6; z <= 6; z++) {
+    setBlock(x, 0, z, STONE);
+    if (!(z === 0 && x >= 0 && x <= 5)) setBlock(x, 1, z, STONE);
+  }
+  const exiter = () => {
+    const e = tierMob(4.5, 0.5, -Math.PI / 2, 611, 9);
+    e.pos.y = 1;
+    e.lane = { axis: -Math.PI / 2, entry: Math.PI / 2, lockX: null, lockZ: null };
+    e.followLine = { touch: false };
+    return e;
+  };
+  const east = (m) => { m.pos.y = 2; m.target = { x: 5.5, z: 0.5 }; m.wanderT = NO_EXPIRY; return m; };
+  // Violet (entry commit) 8 m from the exiter, still outside.
+  const violet = east(violetTo(tierMob(-3.5, 0.5, Math.PI / 2, 601, 0), 5.5, 0.5));
+  const ex1 = exiter();
+  assert.ok(peerYOverlap(violet, ex1), "path-exiter: pig volumes overlap across Δ1 by only 0.02 m (h=1.02)");
+  planGroup([violet, ex1], DT);
+  assert.equal(violet._plan?.abort === true, true, "path-exiter: violet aborts long-range");
+  // Guided blue ride (laned entry) detaches long-range.
+  const guided = east(laneRide(tierMob(-3.5, 0.5, Math.PI / 2, 602, 0), Math.PI / 2));
+  guided.roam = { mode: "commit", heading: Math.PI / 2, target: guided.target, tgt: guided.target, t: 0, span: 30, entry: true };
+  planGroup([guided, exiter()], DT);
+  assert.equal(guided._plan?.detach === true, true, "path-exiter: guided ride detaches long-range");
+  // Open roam commit aborts; the mover drops its target (re-pick).
+  const roamer = east(tierMob(-3.5, 0.5, Math.PI / 2, 603, 0));
+  roamer.roam = { mode: "commit", heading: Math.PI / 2, target: roamer.target, tgt: roamer.target, t: 0, span: 30 };
+  const oldTarget = roamer.target;
+  const listR = [roamer, exiter()];
+  planGroup(listR, DT);
+  assert.equal(roamer._plan?.abort === true, true, "path-exiter: roam commit aborts long-range");
+  tickFarmMob(roamer, DT, (m) => m.target, roamer.rand, listR);
+  assert.ok(roamer.target !== oldTarget, "path-exiter: mover re-picks the roam commit");
+  // Nav (fake latched plan) waits/retreats short of the mouth.
+  const nav = east(tierMob(-3.5, 0.5, Math.PI / 2, 604, 0));
+  nav.nav = { plan: { x: 1, z: 0 } };
+  nav.roam = { mode: "commit", heading: Math.PI / 2, target: nav.target, tgt: nav.target, t: 0, span: 30 };
+  planGroup([nav, exiter()], DT);
+  assert.ok(nav._plan?.forced && nav._plan.slow < 1, "path-exiter: nav waits/retreats long-range");
+  console.log("PASS tiers-path-exiter-long-range");
 }
 
 console.log("separation.test.mjs: ALL PASS");

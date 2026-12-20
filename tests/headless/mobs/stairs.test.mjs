@@ -21,7 +21,7 @@ import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
 import { NO_EXPIRY, aabbIntersectsSolid, segmentWalkable, datumFlatAt } from "../../../src/mobs/step.js";
-import { scanStep, scanStepAll, offerLevelChange, maybeTakeStair, detectStairFlight, detectStairFlights, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, stairDiagonal, pickEscapeStep, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
+import { scanStep, scanStepAll, offerLevelChange, maybeTakeStair, detectStairFlight, detectStairFlights, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, stairDiagonal, pickEscapeStep, landingBlockedByPeer, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
 import { neighborEdges } from "../../../src/mobs/moves.js";
 import { wallQuitCommit } from "../../../src/mobs/roam.js";
 import { assignNav, planPath } from "../../../src/mobs/nav.js";
@@ -104,6 +104,26 @@ function run(mob, target, ticks = 400, peers = null) {
     });
   }
   return trace;
+}
+
+// Landing peer veto (density rule): a landing pose occupied in
+// depth by a volume-overlapping peer blocks; a peer clear in Y
+// (Δ beyond body height) or far in XZ does not, and absent tick
+// peers the veto is inert (direct unit calls keep legacy behaviour).
+{
+  buildRig(platform(-4, 6, -4, 4));
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2);
+  const found = { x: 2.5, z: 0.5, y: TOP + 1, yaw: Math.PI / 2 };
+  const onLanding = makeMob(2.5, TOP + 1, 0.5, 0, mulberry32(2));
+  const aloft = makeMob(2.5, TOP + 4, 0.5, 0, mulberry32(3));
+  const far = makeMob(-3.5, TOP + 1, 0.5, 0, mulberry32(4));
+  assert.equal(landingBlockedByPeer(mob, found, [onLanding]), true, "landing-veto: occupied landing blocks");
+  assert.equal(landingBlockedByPeer(mob, found, [aloft]), false, "landing-veto: Δ3 peer above does not overlap");
+  assert.equal(landingBlockedByPeer(mob, found, [far]), false, "landing-veto: far peer does not block");
+  assert.equal(landingBlockedByPeer(mob, found, null), false, "landing-veto: no tick peers, no veto");
+  mob._tickPeers = [onLanding];
+  assert.equal(landingBlockedByPeer(mob, found), true, "landing-veto: tick-context peers apply without an argument");
+  console.log("PASS stairs-landing-peer-veto");
 }
 
 const minY = (trace) => Math.min(...trace.map((p) => p.y));

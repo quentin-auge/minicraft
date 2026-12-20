@@ -33,12 +33,12 @@
 //                through each other instead of staying blocked.
 //   R10 rail     a member never leaves its rail while stuck: stall releases
 //                and unstick escapes flip or re-erect the lane instead.
-import { makeCellFree, hasSupport, mobFloatDrive, SERVO_STEP, diagSweepSupportOk, commitStanceCellY } from "./step.js";
+import { makeCellFree, hasSupport, mobFloatDrive, SERVO_STEP, diagSweepSupportOk, commitStanceCellY, datumSupportAt } from "./step.js";
 import { worldRevision } from "../core/store.js";
 import { normYaw, WINDS8, stepVec } from "./corridor.js";
 import {
   worstPairPenAt, noseReach, SEP_GAP, CROSS_BUDGET, PASS_OFF, PASS_BUDGET, WALL_ALLOW,
-  PART_CORE, partRadius,
+  PART_CORE, partRadius, peerYOverlap,
 } from "./collide.js";
 
 const NEIGHBOURS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
@@ -542,7 +542,7 @@ export function prepareOnewide(peers, dt) {
     const lo = Math.min(qa, qb), hi = Math.max(qa, qb);
     p.blockedBetween = false;
     for (const o of peers) {
-      if (o === p.a || o === p.b || !o.alive || Math.abs(o.pos.y - p.a.pos.y) > 0.5) continue;
+      if (o === p.a || o === p.b || !o.alive || !peerYOverlap(p.a, o)) continue;
       const n = nearestOnPath(o, p.path);
       if (n.d < 0.5 && n.q > lo + 0.05 && n.q < hi - 0.05) { p.blockedBetween = true; break; }
     }
@@ -683,10 +683,39 @@ function fileYielder(side, blocker) {
   return null;
 }
 
+// Where a mob stands on a meeting path, mouth-wise: a path end is a
+// MOUTH when it has a standable neighbour outside the 1-wide set
+// (read by `datumSupportAt` — a trench mouth is one step UP from
+// the trench datum, neither datum-flat nor legacy-free, and that
+// stepped mouth is exactly the exit the step doors use), a dead end
+// otherwise. Per mob: exiting = intended course toward a mouth end;
+// behind = path distance back to the end it came from, and whether
+// that end is a mouth. The entrant yields: open ground a short walk
+// behind it, while the exiter's way back runs deep.
+function exitInfo(m, mob) {
+  const L = m.path.length - 1;
+  const cells = m.a._onewide?.cells;
+  const endMouth = (p) => {
+    if (!cells) return false;
+    const cx = Math.floor(p.x), cz = Math.floor(p.z);
+    return NEIGHBOURS.some(([dx, dz]) =>
+      !cells.oneAt(cx + dx, cz + dz) && datumSupportAt(m.a, cx + dx + 0.5, cz + dz + 0.5) != null);
+  };
+  const m0 = endMouth(m.path[0]), m1 = endMouth(m.path[L]);
+  const { q, direction: dir } = nearestOnPath(mob, m.path, intendedAxis(mob));
+  if (dir > 0) return { exiting: m1, behindDist: q, behindMouth: m0 };
+  if (dir < 0) return { exiting: m0, behindDist: L - q, behindMouth: m1 };
+  return { exiting: false, behindDist: Infinity, behindMouth: false };
+}
+
 // Deadlocked meetings pick a yielder: the side with an open way back (the
-// higher stable id when both have one); with both blocked, the yield passes
-// down a file (cascade). A yield that cannot move ends as a failure, and two
-// failures hand the wedge to the progress ledger (onewideHolds).
+// higher stable id when both have one — unless the mouth rule
+// decides: exactly one side exiting toward a mouth end yields the
+// other way, and when both backs are mouths the side with the
+// shorter walk back to open ground yields); with both blocked, the
+// yield passes down a file (cascade). A yield that cannot move ends
+// as a failure, and two failures hand the wedge to the progress
+// ledger (onewideHolds).
 function updateYields(members, dt) {
   for (const mob of members) {
     const ctx = mob._onewide;
@@ -713,7 +742,13 @@ function updateYields(members, dt) {
       if (a._onewide.yieldT > 0 || b._onewide?.yieldT > 0) continue;
       const da = fileYielder(a, b), db = fileYielder(b, a);
       let pick = null;
-      if (da?.depth === 0 && db?.depth === 0) pick = idOf(a) > idOf(b) ? da : db;
+      if (da?.depth === 0 && db?.depth === 0) {
+        const ia = exitInfo(m, a), ib = exitInfo(m, b);
+        if (ia.exiting !== ib.exiting) pick = ia.exiting ? db : da;
+        else if (ia.behindMouth && ib.behindMouth && ia.behindDist !== ib.behindDist)
+          pick = ia.behindDist < ib.behindDist ? da : db;
+        else pick = idOf(a) > idOf(b) ? da : db;
+      }
       else pick = [da, db].filter(Boolean).sort((p, q) => p.depth - q.depth)[0] ?? null;
       if (!pick) { m.impossibleT = (m.impossibleT ?? 0) + dt; continue; }
       startYield(pick.y, pick.from);
