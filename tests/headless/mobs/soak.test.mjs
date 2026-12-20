@@ -15,9 +15,10 @@ import {
 } from "../../../src/world/reactions.js";
 import {
   noteSoakSettled, tickSoak, soakPending, resetSoak, SOAK_DWELL_T,
-  soakRankSlots, soakOwners, SOAK_DEEP_SLICE,
+  soakRankSlots, soakOwners, SOAK_DEEP_SLICE, escapeDir,
 } from "../../../src/mobs/soak.js";
 import { tickPineGrowths, pineGrowthsPending, resetPines } from "../../../src/world/pines.js";
+import { latchMob } from "../../../src/mobs/carry.js";
 import { beginSearch, searchStatus } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 
@@ -104,9 +105,20 @@ for (; ticks < 3000; ticks++) {
 }
 assert.ok(variantAt(0, 1, 0) == null, "handled: the block unsoaks");
 assert.ok(dwelled, "handled: the mob dwelled beside the block first");
-assert.equal(getBlock(0, 1, 0), LOG, "handled: the dirt becomes the pine stump");
+assert.equal(getBlock(0, 1, 0), DIRT, "handled: no stump at the dry tick — the pine waits for departure");
 assert.ok(Math.hypot(near.pos.x - 0.5, near.pos.z - 0.5) < 2.5, "handled: the mob stood by the block");
 assert.ok(near._soakPivot === true, "handled: pivot runs after the dry tick");
+// Growth starts as soon as the leave begins (mob departed, zero overlap
+// with the soil cell) — and never while the pivot still runs.
+let leaveT = -1, stumpT = -1;
+for (let t = 0; t < 3000 && stumpT < 0; t++) {
+  stepAll([near, far]);
+  if (leaveT < 0 && near._soakLeave) leaveT = t;
+  if (leaveT < 0) assert.equal(getBlock(0, 1, 0), DIRT, "handled: still dirt before the leave");
+  if (getBlock(0, 1, 0) === LOG) stumpT = t;
+}
+assert.ok(leaveT >= 0 && stumpT >= leaveT && stumpT - leaveT <= 30,
+  `handled: stump right after the leave begins (leave@${leaveT}, stump@${stumpT})`);
 // The growth files out behind the handling: drive it to the crown.
 for (let t = 0; t < 400 && pineGrowthsPending("over"); t++) tickPineGrowths(0.5, "over");
 assert.equal(pineGrowthsPending("over"), 0, "handled: the growth completes");
@@ -116,6 +128,25 @@ for (let t = 0; t < 400 && near._soakQueue; t++) stepAll([near, far]);
 assert.ok(!near._soakQueue, "handled: the mob is released");
 assert.ok(near._soakDwell === 0, "handled: no dwell residue");
 console.log(`PASS nearest-walk-dwell-grow (${ticks} ticks)`);
+
+// --- chained neighbour: the first pine starts once the mob has left
+// its cell for the second block (departed + zero overlap), even while
+// the second block is still being handled ---
+fresh();
+floor(-20, -10, 20, 10);
+wet(0, 1, 0);
+wet(3, 1, 0);
+const chainPine = makeMob(-4.5, 1, 0.5, 245);
+let chainFirstLogAt = -1;
+for (let t = 0; t < 3000 && chainFirstLogAt < 0; t++) {
+  stepAll([chainPine]);
+  if (getBlock(0, 1, 0) === LOG) chainFirstLogAt = t;
+}
+assert.ok(chainFirstLogAt >= 0, "chainpine: the first pine starts after departure");
+assert.ok(variantAt(3, 1, 0) != null, "chainpine: ...while the second block is still soaked");
+// (The second block's own pine then races the first crown's reserved
+// volume 3 cells away and is legitimately refused there — not asserted.)
+console.log("PASS pine-chain-depart");
 
 // --- dwell lasts ~1.5 s before drying ---
 fresh();
@@ -364,12 +395,242 @@ assert.ok(variantAt(0, 1, 0) == null && variantAt(2, 1, 0) == null && variantAt(
   "route-dist: all dry in route order");
 console.log("PASS route-dist-assign");
 
-// --- pivot picks the freest escape heading when away is blocked ---
+// --- flush row: dirt flush with the ground chains like dirt on the ground ---
+// A flush block has no standing own-level stance (its neighbour cells are
+// ground), so it is handled from rim slots only. The owner leg departure
+// must read rim exactly like the arrival: level-only departures read every
+// flush-to-flush leg impossible and split the row one mob per block.
+fresh();
+floor(-15, -10, 15, 10, 0);
+floor(-15, -10, 15, 10, 1); // deck at y=1: the dirt replaces deck cells, tops flush
+for (let i = 0; i < 4; i++) wet(i, 1, 0);
+const flushWest = makeMob(-2.5, 2, 0.5, 226);
+const flushSouth = [0, 1, 2, 3].map((i) => makeMob(i + 0.5, 2, 2.5, 230 + i));
+const flushMobs = [flushWest, ...flushSouth];
+for (let t = 0; t < 30; t++) stepAll(flushMobs);
+const flushOwner = flushMobs.find((m) => m._soakQueue?.length);
+assert.ok(flushOwner, "flush: an owner takes the row");
+assert.deepEqual(flushOwner._soakQueue.map((c) => c.x).sort((a, b) => a - b), [0, 1, 2, 3],
+  "flush: the nearest mob chains all four flush blocks");
+assert.ok(flushMobs.every((m) => m === flushOwner || !m._soakQueue),
+  "flush: no rival takes a flush block direct");
+for (let t = 0; t < 12000 && [0, 1, 2, 3].some((i) => variantAt(i, 1, 0) != null); t++) stepAll(flushMobs);
+assert.ok([0, 1, 2, 3].every((i) => variantAt(i, 1, 0) == null), "flush: the whole row dries");
+for (let t = 0; t < 600 && flushOwner._soakQueue; t++) stepAll(flushMobs);
+assert.ok(!flushOwner._soakQueue, "flush: the owner is released at the end");
+console.log("PASS flush-row-chain");
+
+// --- flush row under the framed slice: a lone mob still stacks the row ---
+fresh();
+floor(-15, -10, 15, 10, 0);
+floor(-15, -10, 15, 10, 1);
+for (let i = 0; i < 4; i++) wet(i, 1, 0);
+const flushFramed = makeMob(-2.5, 2, 0.5, 227);
+for (let t = 0; t < 120 && (flushFramed._soakQueue?.length ?? 0) < 4; t++) {
+  tickFarmMob(flushFramed, DT, stay, flushFramed.rand, null, null);
+  tickSoak(DT, [flushFramed], 3);
+}
+assert.deepEqual(flushFramed._soakQueue?.map((c) => c.x).sort((a, b) => a - b), [0, 1, 2, 3],
+  "flush-framed: the lone mob stacks all four flush blocks");
+console.log("PASS flush-row-framed");
+
+// --- water over a flush block covers the top edge: no valid stance ---
+fresh();
+floor(-15, -10, 15, 10, 0);
+floor(-15, -10, 15, 10, 1); // flush deck
+wet(0, 1, 0);
+setBlock(0, 2, 0, WATER); // poured over the flush dirt after settling
+const cov = makeMob(-3.5, 2, 0.5, 228);
+for (let t = 0; t < 60; t++) stepAll([cov]);
+assert.ok(!cov._soakQueue, "covered: no mob is assigned under the water cap");
+assert.equal(soakPending("over").length, 1, "covered: the block stays pending");
+assert.equal(variantAt(0, 1, 0), "wet_water", "covered: still soaked");
+setBlock(0, 2, 0, AIR); // edge uncovered: rim contact fits again
+let covTook = -1;
+for (let t = 0; t < 600 && covTook < 0; t++) {
+  stepAll([cov]);
+  if (cov._soakQueue?.length) covTook = t;
+}
+assert.ok(covTook >= 0, "covered: removing the water reopens the block");
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([cov]);
+assert.ok(variantAt(0, 1, 0) == null, "covered: the block dries once uncovered");
+console.log("PASS flush-water-above-excluded");
+
+// --- posed block under shallow water: the surface is its top, so an
+// extra water cell over it covers the only air-exposed surface (the top
+// face) — rim-classified, excluded until uncovered ---
+fresh();
+floor(-10, -10, 10, 10, 0);
+pool(-10, -10, 10, 10, 1);
+wet(0, 1, 0); // dirt in the pool, top flush with the surface
+setBlock(0, 2, 0, WATER); // extra water cell over the posed block
+const posed = makeMob(-4.5, 1, 0.5, 229);
+for (let t = 0; t < 60; t++) stepAll([posed]);
+assert.ok(!posed._soakQueue, "posed-underwater: covered top, no floater assigned");
+assert.equal(soakPending("over").length, 1, "posed-underwater: the block stays pending");
+setBlock(0, 2, 0, AIR); // top face exposed again
+let posedTook = -1;
+for (let t = 0; t < 1200 && posedTook < 0; t++) {
+  stepAll([posed]);
+  if (posed._soakQueue?.length) posedTook = t;
+}
+assert.ok(posedTook >= 0, "posed-underwater: uncovering the top reopens the floater");
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) stepAll([posed]);
+assert.ok(variantAt(0, 1, 0) == null, "posed-underwater: the block dries once uncovered");
+console.log("PASS posed-underwater-above-excluded");
+
+// --- solid ring around a flush block: the mob hops onto a neighbour
+// top (rim stance), stays there through the dwell, never intersects ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+  if (dx || dz) setBlock(dx, 1, dz, STONE); // 1-high ring, tops flush with the dirt top
+}
+const ringMob = makeMob(-4.5, 1, 0.5, 232);
+let ringDwelled = false, ringCell = null, ringMaxPen = 0;
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([ringMob]);
+  if ((ringMob._soakDwell ?? 0) > 0) {
+    ringDwelled = true;
+    ringCell = [Math.floor(ringMob.pos.x), Math.floor(ringMob.pos.z)];
+    const hw = ringMob.hw;
+    const ox = Math.min(ringMob.pos.x + hw, 1) - Math.max(ringMob.pos.x - hw, 0);
+    const oz = Math.min(ringMob.pos.z + hw, 1) - Math.max(ringMob.pos.z - hw, 0);
+    const oy = Math.min(ringMob.pos.y + ringMob.h, 2) - Math.max(ringMob.pos.y, 1);
+    if (ox > 0 && oz > 0 && oy > 0) ringMaxPen = Math.max(ringMaxPen, Math.min(ox, oz));
+  }
+}
+assert.ok(ringDwelled, "ring: the mob dwelled");
+assert.ok(Math.abs(ringCell[0]) + Math.abs(ringCell[1]) === 1,
+  `ring: dwelled on a neighbour top cell (got ${ringCell})`);
+assert.equal(ringMaxPen, 0, "ring: body never intersects the dirt cell during the dwell");
+assert.ok(variantAt(0, 1, 0) == null, "ring: the block unsoaks from the neighbour top");
+// The quit walk owns the step back down: from leave start the mob is back
+// at ground level within the walk itself (no datum stall at the lip).
+let ringLeaveT = -1, ringDownT = -1;
+for (let t = 0; t < 600 && ringMob._soakQueue; t++) {
+  stepAll([ringMob]);
+  if (ringLeaveT < 0 && ringMob._soakLeave) ringLeaveT = t;
+  if (ringLeaveT >= 0 && ringDownT < 0 && ringMob.pos.y < 1.5) ringDownT = t;
+}
+assert.ok(!ringMob._soakQueue, "ring: the mob is released after");
+assert.ok(ringLeaveT >= 0 && ringDownT >= 0 && ringDownT - ringLeaveT <= 90,
+  `ring: step back down inside the leave walk (leave@${ringLeaveT}, down@${ringDownT})`);
+console.log("PASS solid-ring-rim-stay");
+
+// --- trench dwell: the quit walk climbs the step back up at once ---
+// Dirt flush in a deck, dwell slot in a 2-deep trench cell north of it
+// (base level, tail room behind). After the dry tick the pivot faces
+// away (north, up the trench) and the leave walk must hop the deck step
+// immediately instead of grinding the riser until its timeout.
+fresh();
+floor(-10, -10, 10, 10, 0);
+floor(-10, -10, 10, 10, 1); // deck at y=1 (surface top y=2)
+setBlock(0, 1, -1, AIR); setBlock(0, 1, -2, AIR); // trench cells north of the dirt
+wet(0, 1, 0);
+const trenchMob = makeMob(0.5, 2, -5.5, 234); // on the deck, north of the trench
+let trenchUpDwelled = false, trenchUpY = null;
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([trenchMob]);
+  if ((trenchMob._soakDwell ?? 0) > 0) { trenchUpDwelled = true; trenchUpY = trenchMob.pos.y; }
+}
+assert.ok(trenchUpDwelled && Math.abs(trenchUpY - 1) <= 0.5,
+  `trench: dwelled at trench level (y=${trenchUpY})`);
+assert.ok(variantAt(0, 1, 0) == null, "trench: the block unsoaks from the trench");
+let trenchLeaveT = -1, trenchUpT = -1;
+for (let t = 0; t < 600 && trenchMob._soakQueue; t++) {
+  stepAll([trenchMob]);
+  if (trenchLeaveT < 0 && trenchMob._soakLeave) trenchLeaveT = t;
+  if (trenchLeaveT >= 0 && trenchUpT < 0 && trenchMob.pos.y >= 1.9) trenchUpT = t;
+}
+assert.ok(!trenchMob._soakQueue, "trench: the mob is released after");
+assert.ok(trenchLeaveT >= 0 && trenchUpT >= 0 && trenchUpT - trenchLeaveT <= 150,
+  `trench: step back up inside the leave walk (leave@${trenchLeaveT}, up@${trenchUpT})`);
+console.log("PASS trench-leave-climb-up");
+
+// --- water ring around a flush block: rim-classified, water above
+// excludes it (no air-exposed surface), uncovered it floats again ---
+fresh();
+floor(-10, -10, 10, 0);
+wet(0, 1, 0);
+for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+  if (dx || dz) setBlock(dx, 1, dz, WATER); // 8 water neighbours at dirt level
+}
+setBlock(0, 2, 0, WATER); // covered top: no air-exposed surface
+const wring = makeMob(-4.5, 1, 0.5, 233);
+for (let t = 0; t < 60; t++) stepAll([wring]);
+assert.ok(!wring._soakQueue, "wring: covered top, nobody assigned");
+assert.equal(soakPending("over").length, 1, "wring: the block stays pending");
+setBlock(0, 2, 0, AIR);
+let wringTook = -1;
+for (let t = 0; t < 1200 && wringTook < 0; t++) {
+  stepAll([wring]);
+  if (wring._soakQueue?.length) wringTook = t;
+}
+assert.ok(wringTook >= 0, "wring: uncovering the top reopens the floater");
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) stepAll([wring]);
+assert.ok(variantAt(0, 1, 0) == null, "wring: the block dries once uncovered");
+console.log("PASS water-ring-rim-covered");
+
+// --- one-cell hole: no tail room facing the block, no stance at all ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+for (const [ox, oz] of [[1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+  setBlock(ox, 1, oz, STONE); setBlock(ox, 2, oz, STONE);
+}
+setBlock(-2, 1, 0, STONE); setBlock(-2, 2, 0, STONE); // back wall of the west hole
+const hole = makeMob(-1.5, 1, 0.5, 230); // inside the one-cell hole
+hole.speed = 0; // hold still: the gate is positional, not locomotion
+assert.equal(soakRankSlots({ x: 0, y: 1, z: 0 }, hole, hole.capabilities).length, 0,
+  "hole: no fit stance faces the block from a one-cell hole");
+for (let t = 0; t < 30; t++) stepAll([hole]);
+assert.ok(!hole._soakQueue, "hole: nobody is sent into the hole");
+assert.equal(soakPending("over").length, 1, "hole: the block stays pending");
+setBlock(-2, 1, 0, AIR); setBlock(-2, 2, 0, AIR); // trench behind: tail room
+hole.speed = FARM_WALK;
+let holeTook = -1;
+for (let t = 0; t < 600 && holeTook < 0; t++) {
+  stepAll([hole]);
+  if (hole._soakQueue?.length) holeTook = t;
+}
+assert.ok(holeTook >= 0, "hole: opening the trench behind reopens the stance");
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) stepAll([hole]);
+assert.ok(variantAt(0, 1, 0) == null, "hole: the block dries once fit");
+console.log("PASS hole-no-fit");
+
+// --- stance lost mid-nav: the head leaves the targets at once ---
+fresh();
+floor(-15, -10, 15, 10, 0);
+floor(-15, -10, 15, 10, 1);
+wet(0, 1, 0);
+const inv = makeMob(-6.5, 2, 0.5, 231);
+for (let t = 0; t < 600 && !(inv.nav && inv._soakQueue?.length); t++) stepAll([inv]);
+assert.ok(inv.nav && inv._soakQueue?.length === 1, "invalidate: walking the green nav");
+setBlock(0, 2, 0, WATER); // covers the top edge mid-nav: every rim slot dies
+for (let t = 0; t < 10; t++) stepAll([inv]);
+assert.ok(!inv._soakQueue, "invalidate: the head is excluded from the targets");
+assert.equal(soakPending("over").length, 1, "invalidate: the block is back to pending");
+assert.equal(variantAt(0, 1, 0), "wet_water", "invalidate: still soaked");
+setBlock(0, 2, 0, AIR);
+let invTook = -1;
+for (let t = 0; t < 600 && invTook < 0; t++) {
+  stepAll([inv]);
+  if (inv._soakQueue?.length) invTook = t;
+}
+assert.ok(invTook >= 0, "invalidate: uncovering reassigns the block");
+console.log("PASS nav-invalidate-excludes");
+
+// --- pivot: 180° first when the way back is practicable ---
+// Wall behind the dweller (mob west of dirt) far enough back: the leave
+// ray reaches the full leave distance before the wall, so the strict
+// half-turn wins over every diagonal.
 fresh();
 floor(-10, -10, 10, 10);
 wet(0, 1, 0);
 // Wall straight behind the dweller's away side (mob west of dirt).
-for (let z = -2; z <= 2; z++) for (let y = 1; y <= 2; y++) setBlock(-5, y, z, STONE);
+for (let z = -2; z <= 2; z++) for (let y = 1; y <= 2; y++) setBlock(-6, y, z, STONE);
 const esc = makeMob(-3.5, 1, 0.5, 333);
 for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([esc]);
 assert.ok(variantAt(0, 1, 0) == null, "escape: dried");
@@ -377,10 +638,58 @@ for (let t = 0; t < 200 && esc._soakPivot; t++) stepAll([esc]);
 assert.ok(!esc._soakPivot, "escape: pivot ends");
 const ex = esc.pos.x - 0.5, ez = esc.pos.z - 0.5, el = Math.hypot(ex, ez) || 1;
 const escAwayDot = (Math.sin(esc.yaw) * ex + Math.cos(esc.yaw) * ez) / el;
-assert.ok(Math.abs(escAwayDot) < 0.7, `escape: did not pivot into the wall (dot ${escAwayDot.toFixed(2)})`);
+assert.ok(escAwayDot > 0.9, `escape: half-turn wins when practicable (dot ${escAwayDot.toFixed(2)})`);
 const fwdX = esc.pos.x + Math.sin(esc.yaw) * 0.6, fwdZ = esc.pos.z + Math.cos(esc.yaw) * 0.6;
 assert.ok(!aabbIntersectsSolid(fwdX, esc.pos.y, fwdZ, esc.hw, esc.h), "escape: faces open space");
 console.log("PASS pivot-escape");
+
+// --- exit priority: 180° walled off close, one ±135° diagonal open ---
+// Only the west face stands (others sealed 2-high); behind the slot a
+// gap cell then a 2-high wall at 1.5 m: the 180° ray dies at ~1.2 m and
+// no hop (2-high landing occupied), the SW diagonal is walled, the NW
+// diagonal is open — the leave must take the NW ±135°.
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+for (const [sx, sz] of [[1, 0], [0, 1], [0, -1]]) for (let y = 1; y <= 2; y++) setBlock(sx, y, sz, STONE);
+setBlock(-3, 1, 0, STONE); setBlock(-3, 2, 0, STONE); // back wall, gap cell at -2
+setBlock(-2, 1, 1, STONE); setBlock(-2, 2, 1, STONE); // SW diagonal shut
+const e135 = makeMob(-4.5, 1, -2.5, 235);
+let e135Cell = null, e135Away = null;
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
+  stepAll([e135]);
+  if ((e135._soakDwell ?? 0) > 0) e135Cell = [Math.floor(e135.pos.x), Math.floor(e135.pos.z)];
+  if (e135Away == null && e135._soakPivot) e135Away = Math.atan2(e135.pos.x - 0.5, e135.pos.z - 0.5);
+}
+assert.deepEqual(e135Cell, [-1, 0], `e135: dwelled in the west face slot (got ${e135Cell})`);
+assert.ok(variantAt(0, 1, 0) == null, "e135: dried");
+let e135Head = null;
+for (let t = 0; t < 600 && e135._soakQueue; t++) {
+  stepAll([e135]);
+  if (e135Head == null && e135._soakLeave) e135Head = e135.yawTarget;
+}
+assert.ok(!e135._soakQueue, "e135: released after");
+const e135Off = Math.atan2(Math.sin(e135Head - e135Away), Math.cos(e135Head - e135Away));
+assert.ok(Math.abs(e135Off + Math.PI / 4) < 0.05,
+  `e135: leave took the open NW diagonal (off ${e135Off.toFixed(2)})`);
+console.log("PASS pivot-exit-135");
+
+// --- exit priority unit: 180° and both ±135° shut -> ±90° ---
+// Deterministic pose (west slot centre): back wall 2-high at x=-3,
+// diagonal walls at (-2,±1), north side open. escapeDir must skip the
+// impracticable 180°/±135° headings and take the -90° (north) exit.
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+setBlock(-3, 1, 0, STONE); setBlock(-3, 2, 0, STONE);
+setBlock(-2, 1, 1, STONE); setBlock(-2, 2, 1, STONE);
+setBlock(-2, 1, -1, STONE); setBlock(-2, 2, -1, STONE); // both diagonals shut
+const e90unit = makeMob(-0.5, 1, 0.5, 236);
+const e90Head = escapeDir(e90unit, { x: 0, y: 1, z: 0 });
+const e90Off = Math.atan2(Math.sin(e90Head + Math.PI / 2), Math.cos(e90Head + Math.PI / 2));
+assert.ok(Math.abs(e90Off + Math.PI / 2) < 0.05,
+  `e90: escapeDir took the north ±90° (off ${e90Off.toFixed(2)})`);
+console.log("PASS pivot-exit-90");
 
 // --- a noRide leave stride never latches a wall ride ---
 // Seed 444 walks head-on into the wall and latches a ride at ~t=54 without
@@ -945,10 +1254,11 @@ assert.equal(soakPending("over").length, 0, "col: no leftover pending");
 unsubCol();
 console.log("PASS crowd-column");
 
-// --- faces walled, corners open: the mob unsoaks from a corner ---
-// All four side stances are solid (the old sides-only dispatch would leave
-// this block pending forever); the four diagonal corners stand. The mob
-// must assign, dwell diagonally and dry.
+// --- faces walled, corners open: no corner slots, the block waits ---
+// Only lateral faces and top edges are stances now — a diagonal corner
+// touch is neither. With all four faces walled on both levels and only
+// the diagonal corners standing, no slot exists: the block stays pending
+// until a face opens.
 fresh();
 floor(-10, -10, 10, 10);
 wet(0, 1, 0);
@@ -956,26 +1266,24 @@ for (const [sx, sz] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
   setBlock(sx, 1, sz, STONE); setBlock(sx, 2, sz, STONE); // 2-high: faces walled on both levels
 }
 const cornerMob = makeMob(-4.5, 1, 0.5, 601);
-const cornerBest = soakRankSlots({ x: 0, y: 1, z: 0 }, cornerMob)[0];
-assert.ok(cornerBest?.corner === true, `corner: the best slot is a corner (got ${JSON.stringify(cornerBest)})`);
-for (let t = 0; t < 10; t++) stepAll([cornerMob]);
-assert.ok(cornerMob._soakQueue?.length === 1, "corner: the block assigns around the walled faces");
-let cornerDwelled = false, cornerSideDwell = false;
-for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
+assert.equal(soakRankSlots({ x: 0, y: 1, z: 0 }, cornerMob).length, 0,
+  "corner: open diagonals offer no stance (faces and top edges only)");
+for (let t = 0; t < 60; t++) stepAll([cornerMob]);
+assert.ok(!cornerMob._soakQueue, "corner: nobody is assigned through a corner");
+assert.equal(soakPending("over").length, 1, "corner: the block stays pending");
+assert.equal(variantAt(0, 1, 0), "wet_water", "corner: still soaked");
+setBlock(1, 1, 0, AIR); setBlock(1, 2, 0, AIR); // open the east face
+let cornerTook = -1;
+for (let t = 0; t < 600 && cornerTook < 0; t++) {
   stepAll([cornerMob]);
-  if ((cornerMob._soakDwell ?? 0) > 0) {
-    cornerDwelled = true;
-    const fx = Math.floor(cornerMob.pos.x), fz = Math.floor(cornerMob.pos.z);
-    // A corner stance is diagonal to the block (both offsets non-zero).
-    if (Math.abs(fx - 0) !== 1 || Math.abs(fz - 0) !== 1) cornerSideDwell = true;
-  }
+  if (cornerMob._soakQueue?.length) cornerTook = t;
 }
-assert.ok(variantAt(0, 1, 0) == null, "corner: the block dries");
-assert.ok(cornerDwelled, "corner: the mob dwelled");
-assert.ok(!cornerSideDwell, "corner: dwelled on a corner stance, never a side");
+assert.ok(cornerTook >= 0, "corner: opening a face reopens the block");
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) stepAll([cornerMob]);
+assert.ok(variantAt(0, 1, 0) == null, "corner: the block dries through the face");
 for (let t = 0; t < 400 && cornerMob._soakQueue; t++) stepAll([cornerMob]);
 assert.ok(!cornerMob._soakQueue, "corner: the mob is released");
-console.log("PASS corner-unsoak");
+console.log("PASS corner-only-pending");
 
 // --- the mob walks to the most turnable spot, not the nearest stance ---
 // East stance stands but wedges into a 1-wide gap (wall a case away); west
@@ -1075,31 +1383,29 @@ assert.ok(variantAt(0, 1, 0) == null, "pressed: the block dries from pressed con
 assert.ok(pressDwelled, "pressed: the mob dwelled");
 console.log("PASS pressed-arrival");
 
-// --- pressed fallback: planner refused (low slab roof over the stance),
-// the pressed mob is assigned directly with no nav, faces and dries ---
+// --- no fit, no treatment: a slab roof over the only stance kills its
+// headroom, so even a mob already pressed there is not assigned (pressed
+// contact reads the same fit-gated slots as the planner). Removing the
+// roof makes the slot fit again and the block assigns and dries. ---
 // (Walls two high: with step-up walkers a 1-high ring is walkable wall-top,
-// so the seal — and the planner refusal — needs the second storey.)
+// so the seal needs the second storey.)
 fresh();
 floor(-10, -10, 10, 10);
 wet(0, 1, 0);
 for (const [sx, sz] of [[1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
   setBlock(sx, 1, sz, STONE); setBlock(sx, 2, sz, STONE); // every stance but west sealed
 }
-setBlock(-1, 2, 0, STONE); // slab roof over the west stance: no headroom, no plan
+setBlock(-1, 2, 0, STONE); // slab roof over the west stance: no headroom, no fit
 const roof = makeMob(-1.04, 1, 0.5, 704); // pressed against the west stance
-stepAll([roof]);
-assert.ok(roof._soakQueue?.length === 1, "fallback: the pressed mob is assigned without a path");
-assert.ok(!roof.nav, "fallback: no nav latched (nothing to walk)");
-assert.ok(roof._soakFace === true, "fallback: face starts at once");
-let roofSawNav = false, roofDwelled = false;
-for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) {
-  stepAll([roof]);
-  if (roof.nav) roofSawNav = true;
-  if ((roof._soakDwell ?? 0) > 0) roofDwelled = true;
-}
-assert.ok(!roofSawNav, "fallback: never planned");
-assert.ok(variantAt(0, 1, 0) == null, "fallback: the block dries");
-assert.ok(roofDwelled, "fallback: the mob dwelled");
+for (let t = 0; t < 30; t++) stepAll([roof]);
+assert.ok(!roof._soakQueue, "nofit: the pressed mob is not assigned to an unfit stance");
+assert.equal(soakPending("over").length, 1, "nofit: the block stays pending");
+assert.equal(variantAt(0, 1, 0), "wet_water", "nofit: the block stays soaked");
+setBlock(-1, 2, 0, AIR); // roof off: the west stance fits again
+for (let t = 0; t < 600 && !roof._soakQueue?.length; t++) stepAll([roof]);
+assert.ok(roof._soakQueue?.length === 1, "nofit: removing the roof reopens the stance");
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([roof]);
+assert.ok(variantAt(0, 1, 0) == null, "nofit: the block dries once fit");
 console.log("PASS pressed-fallback");
 
 // --- fair queue: a sealed head never stalls the blocks behind it ---
@@ -1150,9 +1456,9 @@ console.log("PASS burst-drain");
 fresh();
 floor(-10, -10, 10, 10);
 wet(0, 1, 0);
-for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
-  if (Math.max(Math.abs(x), Math.abs(z)) !== 2) continue;
-  setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); // sealed ring two high, stances only inside
+for (let x = -3; x <= 3; x++) for (let z = -3; z <= 3; z++) {
+  if (Math.max(Math.abs(x), Math.abs(z)) !== 3) continue;
+  setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); // sealed ring two high, stances only inside (ring 3 leaves tail room)
 }
 const tp = makeMob(10.5, 1, 0.5, 804);
 for (let t = 0; t < 10; t++) stepAll([tp]);
@@ -1240,9 +1546,9 @@ console.log("PASS resume-only-owner");
 fresh();
 floor(-10, -10, 10, 10);
 wet(0, 1, 0);
-for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
-  if (Math.max(Math.abs(x), Math.abs(z)) !== 2) continue;
-  setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); // sealed ring two high, stances only inside
+for (let x = -3; x <= 3; x++) for (let z = -3; z <= 3; z++) {
+  if (Math.max(Math.abs(x), Math.abs(z)) !== 3) continue;
+  setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); // sealed ring two high, stances only inside (ring 3 leaves tail room)
 }
 const gd = makeMob(10.5, 1, 0.5, 807);
 for (let t = 0; t < 10; t++) stepAll([gd]);
@@ -1293,6 +1599,52 @@ assert.ok(gcBack >= 0 && gcBack <= 3, `grabcut: clean mob resumes at once (took 
 for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([gc]);
 assert.ok(variantAt(0, 1, 0) == null, "grabcut: the block dries after resume");
 console.log("PASS grab-cut");
+
+// --- real grab latch: the reset wipes the queue, the snapshot drains
+// the blocks back to pending and another mob takes the target ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+const holder = makeMob(2.5, 1, 0.5, 240);
+const taker = makeMob(-6.5, 1, 0.5, 241);
+for (let t = 0; t < 20 && !(holder._soakQueue?.length && holder.nav); t++) stepAll([holder, taker]);
+assert.ok(holder._soakQueue?.length === 1 && holder.nav, "latch: the near mob owns it on nav");
+latchMob(holder); // the real grab path: resetMobMotion wipes queue/nav
+assert.ok(holder._carried && !holder._soakQueue && !holder.nav, "latch: displacement wiped at the latch");
+assert.ok(holder._soakCut?.length === 1, "latch: queued cells snapshotted before the wipe");
+for (let t = 0; t < 30 && !taker._soakQueue?.length; t++) stepAll([holder, taker]);
+assert.ok(taker._soakQueue?.length === 1, "latch: another mob takes the freed target");
+assert.ok(!holder._soakCut, "latch: snapshot drained");
+assert.equal(soakPending("over").length, 0, "latch: nothing left pending");
+holder._carried = false; // put down far west: the taker's queue is proprietary
+holder.pos.x = -9.5; holder.pos.z = 0.5; holder.lastX = -9.5; holder.lastZ = 0.5;
+for (let t = 0; t < 10; t++) stepAll([holder, taker]);
+assert.ok(taker._soakQueue?.length === 1 && !holder._soakQueue, "latch: repose does not steal it back");
+for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) stepAll([holder, taker]);
+assert.ok(variantAt(0, 1, 0) == null, "latch: the taker dries the block");
+console.log("PASS grab-latch-retarget");
+
+// --- real grab latch, solo: repose resumes the same target at once ---
+fresh();
+floor(-10, -10, 10, 10);
+wet(0, 1, 0);
+const solo = makeMob(2.5, 1, 0.5, 242);
+for (let t = 0; t < 20 && !(solo._soakQueue?.length && solo.nav); t++) stepAll([solo]);
+assert.ok(solo._soakQueue?.length === 1 && solo.nav, "latch-solo: owning on nav");
+latchMob(solo);
+for (let t = 0; t < 3; t++) stepAll([solo]);
+assert.ok(!solo._soakQueue && !solo._soakCut, "latch-solo: queue cut, snapshot drained");
+assert.equal(soakPending("over").length, 1, "latch-solo: the block is back in play");
+solo._carried = false; // put down in place
+let soloBack = -1;
+for (let t = 0; t < 30 && soloBack < 0; t++) {
+  stepAll([solo]);
+  if (solo._soakQueue?.length) soloBack = t;
+}
+assert.ok(soloBack >= 0, "latch-solo: the same mob resumes on repose");
+for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([solo]);
+assert.ok(variantAt(0, 1, 0) == null, "latch-solo: the block dries after resume");
+console.log("PASS grab-latch-resume");
 
 // --- sealed block, idle mob: the proof pays slices, repeats are free ---
 // (the rim search resumes across ticks now — suspension is not failure —
@@ -1430,8 +1782,10 @@ assert.ok(refused.every((e) => !e.deep && !e.du), "resume: no deep failure recor
 assert.ok(serpTickMs < 150, `resume: no tick hitches (${serpTickMs.toFixed(1)} ms worst)`);
 console.log("PASS long-range-resume");
 
-// --- 1-wide corridor chain: one mob, five soaked blocks set in the side
-// walls — the chain stacks onto the lone owner and walks through to the
+// --- corridor chain: one mob, five soaked blocks set in the side
+// walls of a 2-wide corridor (a 1-wide lane leaves no tail room facing
+// the wall — no fit under the stance gate) — the chain stacks onto the
+// lone owner and walks through to the
 // last dry tick with no quit-walk + release between blocks. The fails>0
 // below stand in for framed slice-starvation residue (hand-tuned budgets
 // cannot reproduce a partial auction deterministically). Stale cells
@@ -1439,11 +1793,11 @@ console.log("PASS long-range-resume");
 // so the lone owner stacks all five at once instead of walking each one
 // behind a quit-walk, a release and open roam.
 fresh();
-floor(-2, -1, 26, 1);
+floor(-2, -1, 26, 2);
 for (let x = -2; x <= 26; x++) {
-  for (let y = 1; y <= 2; y++) { setBlock(x, y, -1, STONE); setBlock(x, y, 1, STONE); }
+  for (let y = 1; y <= 2; y++) { setBlock(x, y, -1, STONE); setBlock(x, y, 2, STONE); }
 }
-const chainCells = [[4, 1], [8, 1], [12, -1], [16, 1], [20, -1]];
+const chainCells = [[4, 2], [8, -1], [12, 2], [16, -1], [20, 2]];
 for (const [bx, bz] of chainCells) wet(bx, 1, bz);
 const cm = makeMob(0.5, 1, 0.5, 777);
 // One fully starved framed tick: nothing may plan on a spent slice, and
@@ -1454,10 +1808,15 @@ let chainPend = soakPending("over");
 assert.equal(chainPend.length, 5, "chain: a fully starved tick assigns nothing");
 assert.ok(chainPend.every((c) => (c.fails ?? 0) === 0), "chain: a cut auction defers, never backoffs");
 // Starvation residue as framed play leaves it, then normal timeless ticks.
+// (Stacking may take a few ticks: the per-tick assignment budget is
+// wall-clock, and the mob is still far from the first block, so nothing
+// can dry or release in between — the stack itself is the assertion.)
 for (const c of chainPend) { c.fails = 3; c.nextTry = 0; }
-tickFarmMob(cm, DT, stay, cm.rand, null, null);
-tickSoak(DT, [cm]);
-assert.equal(cm._soakQueue?.length, 5, "chain: the lone owner stacks every stale cell at once");
+for (let t = 0; t < 30 && (cm._soakQueue?.length ?? 0) < 5; t++) {
+  tickFarmMob(cm, DT, stay, cm.rand, null, null);
+  tickSoak(DT, [cm]);
+}
+assert.equal(cm._soakQueue?.length, 5, "chain: the lone owner stacks every stale cell");
 let chainOwned = true, chainReleased = false;
 for (let t = 0; t < 9000; t++) {
   stepAll([cm]);
@@ -1535,6 +1894,7 @@ for (let t = 0; t < 10 && !sfw._soakQueue?.length; t++) stepAll([sfw]);
 assert.ok(sfw._soakQueue?.length === 1, "surface: the floating mob is assigned");
 for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) stepAll([sfw]);
 assert.ok(variantAt(0, 1, 0) == null, "surface: the block unsoaks after float + dwell");
+for (let t = 0; t < 3000 && getBlock(0, 1, 0) !== LOG; t++) stepAll([sfw]);
 assert.equal(getBlock(0, 1, 0), LOG, "surface: a floater plants the pine stump too");
 for (let t = 0; t < 600 && sfw._soakQueue; t++) stepAll([sfw]);
 assert.ok(!sfw._soakQueue, "surface: the mob is released");
@@ -1550,6 +1910,7 @@ for (let t = 0; t < 10 && !onw._soakQueue?.length; t++) stepAll([onw]);
 assert.ok(onw._soakQueue?.length === 1, "onwater: the floating mob is assigned");
 for (let t = 0; t < 4000 && variantAt(0, 2, 0) != null; t++) stepAll([onw]);
 assert.ok(variantAt(0, 2, 0) == null, "onwater: the block unsoaks after float + dwell");
+for (let t = 0; t < 3000 && getBlock(0, 2, 0) !== LOG; t++) stepAll([onw]);
 assert.equal(getBlock(0, 2, 0), LOG, "onwater: dry feet over water plant too");
 for (let t = 0; t < 600 && onw._soakQueue; t++) stepAll([onw]);
 assert.ok(!onw._soakQueue, "onwater: the mob is released");
@@ -1635,6 +1996,7 @@ for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
 }
 assert.ok(!mounted, "ring: the mob never enters the block column");
 assert.ok(variantAt(0, 1, 0) == null, "ring: the block unsoaks");
+for (let t = 0; t < 3000 && getBlock(0, 1, 0) !== LOG; t++) stepAll([rg]);
 assert.equal(getBlock(0, 1, 0), LOG, "ring: the stump stands, never mounted");
 for (let t = 0; t < 600 && rg._soakQueue; t++) {
   stepAll([rg]);

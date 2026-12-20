@@ -107,7 +107,7 @@ export const OWNER_SPECS = [
     // route-validated commits that own their level crossing.
     key: "roam", category: "free", rank: 0,
     ownsLevelWhen: (m) => m.roam?.escape === true || m.roam?.nav === true ||
-      m.roam?.soak === true || m.roam?.ghost === true,
+      m.roam?.soak === true || m.roam?.soakLeave === true || m.roam?.ghost === true,
     test: (m) => m.roam?.mode === "commit",
   },
 ];

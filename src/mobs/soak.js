@@ -2,7 +2,9 @@
 // trigger — water, lava, moon or planet water), the closest walk-capable
 // mob navigates to the soaked block, stops dead facing it for SOAK_DWELL_T,
 // then the block either grows a pine (overworld, fitting crown —
-// world/pines.js) or dries back to plain dirt (non-soaked), and the mob
+// world/pines.js; the growth starts only once the mob has departed the
+// soil cell with zero body overlap) or dries back to plain dirt
+// (non-soaked), and the mob
 // about-faces — before the next queued block, or back to free roam.
 //
 // Rules:
@@ -24,6 +26,20 @@
 //     heading when blocked), then leaves: next queued block by nav, or a
 //     no-ride walk away from the quit block before the release — it never
 //     wall-follows around the block it just quit.
+//   - Stance fit is a hard gate, one list for goals, arrivals and leg
+//     departures (`soakRankSlots`): the mob must be able to stand in the
+//     dwell facing pose at the slot (body, headroom and tail clear —
+//     the soaked column itself is the contact face), dry or floating.
+//     One air-exposed surface is required: a dry or low-float stance
+//     stands against a lateral face bordering an air cell, while every
+//     surface-level contact (rim dry, or floating with the surface at
+//     the block's top) additionally needs the cell above the block free
+//     — no air-exposed surface, no stance at all. No fit slot reachable
+//     — or every fit slot lost to a world edit while the nav walks
+//     there — excludes the block to pending for this mob instead of
+//     treating it from a hole. Face/dwell only start once the mob has
+//     settled on the slot (a hop in flight lands first: pinning cancels
+//     it and drops the mob off the block it was landing on).
 //   - Multi-block: each newly settled block goes to whoever reaches it
 //     cheapest by nav cost — measured from the nearest block of an owner's
 //     route (queued blocks plus in-progress deep targets), or from a free
@@ -43,7 +59,7 @@
 // Three-free: plain state over the voxel store, no THREE. The ?color=1
 // overlay lives in soak-debug.js; headless rigs drive this module on live
 // voxels with explicit mob lists.
-import { DIRT, isSolidId, isLiquid } from "../core/blocks.js";
+import { AIR, DIRT, isSolidId, isLiquid } from "../core/blocks.js";
 import { dim, getBlock, worldRevision } from "../core/store.js";
 import { variantAt, clearReactionAt, activeRunsIn, noteSoakCrowded, notePineRefused } from "../world/reactions.js";
 import { pineEligible, pineRefit, pineStartGrowth } from "../world/pines.js";
@@ -54,7 +70,7 @@ import { MOB_FLOAT_FRAC } from "./livestock.js";
 import { planPath, assignNav, clearNav, beginSearch, stepSearch, searchStatus } from "./nav.js";
 import { registerTargetKind, createTarget } from "./targets.js";
 import { normYaw, rayDist } from "./corridor.js";
-import { aabbIntersectsSolid, centerHeadroom, hasSupport, spinSweep, spinFacingClear, mobFloatDrive } from "./step.js";
+import { aabbIntersectsSolid, centerHeadroom, hasSupport, spinSweep, spinFacingClear, mobFloatDrive, datumCellAt, effStepUp } from "./step.js";
 import { ARRIVE_D } from "./roam.js";
 import { NO_EXPIRY, dropLane } from "./step.js";
 
@@ -176,13 +192,13 @@ export const SOAK_PAIR_CACHE = 128;
 // Background display refresh: stale legs replanned per tick.
 export const SOAK_REFRESH_PER_TICK = 2;
 
-// A soaked target is sides-and-corners, on two levels: the mob stands on a
-// lateral neighbour of the block — at its base when the block sits on the
-// ground (faces), at its top when the block is flush with it (top edges) —
-// or on a diagonal neighbour (corners, both levels: where a 1-wide trap
-// still leaves room to turn); never on top of it. Against water the base
-// stance may float instead of stand (surface cell whose top is the block's
-// top face, or dry feet over buoyant water at the block's bottom level —
+// A soaked target is faces and top edges only, on two levels: the mob
+// stands on an orthogonal neighbour of the block — at its base against
+// a lateral face (block sitting on the ground), or at rim level against
+// one of the top face's edges (block flush with the surface); never on
+// a diagonal, never on top of it. Against water the base stance may
+// float instead of stand (surface cell whose top is the block's top
+// face, or dry feet over buoyant water at the block's bottom level —
 // rim wet stances never stand, deep-submerged blocks stay ineligible);
 // the mob then faces and dwells at the shared buoyancy level and always
 // stops in front of the block, never mounting it. A block is eligible as
@@ -217,10 +233,12 @@ registerTargetKind({
   },
   // Per-mob ranked tiers: the top-spin group alone first (all slots tied
   // on dwell-facing and full-circle — the mob walks to the most turnable
-  // kind of spot), then every other stance slot merged (the planner picks
-  // the cheapest reachable fallback). A lone standout (a trapped face among
-  // free ones is outranked, not vetoed) draws preference; an open field
-  // reads as one merged tier, exactly like the old base/rim walk. Null mob
+  // kind of spot), then every other valid stance slot merged (the planner
+  // picks the cheapest reachable fallback). Slots whose dwell facing pose
+  // does not fit the body never reach this list (`soakRankSlots` gates
+  // them), so a trapped face is vetoed, not merely outranked; an open
+  // field reads as one merged tier, exactly like the old base/rim walk.
+  // Null mob
   // (debug overlays) reads the unfiltered tiers. Wet stances ride only for
   // float-capable mobs: a walker that cannot float gets dry tiers only,
   // so an all-wet block proves impossible without paying a single search.
@@ -262,7 +280,7 @@ function goalCellOf(f) {
 }
 
 // Unfiltered tier enumeration shared by goalTiers and the null-mob
-// goalsFor path: base sides, rim sides, then corners (both levels).
+// goalsFor path: base sides (lateral faces), then rim sides (top edges).
 function* targetGoalTiers(t) {
   yield [
     { x: t.x - 1, y: t.y, z: t.z },
@@ -276,31 +294,19 @@ function* targetGoalTiers(t) {
     { x: t.x, y: t.y + 1, z: t.z - 1 },
     { x: t.x, y: t.y + 1, z: t.z + 1 },
   ];
-  yield [
-    { x: t.x - 1, y: t.y, z: t.z - 1 },
-    { x: t.x + 1, y: t.y, z: t.z - 1 },
-    { x: t.x - 1, y: t.y, z: t.z + 1 },
-    { x: t.x + 1, y: t.y, z: t.z + 1 },
-    { x: t.x - 1, y: t.y + 1, z: t.z - 1 },
-    { x: t.x + 1, y: t.y + 1, z: t.z - 1 },
-    { x: t.x - 1, y: t.y + 1, z: t.z + 1 },
-    { x: t.x + 1, y: t.y + 1, z: t.z + 1 },
-  ];
 }
 
-// The 16 stance slots of a soaked block: 4 lateral faces + 4 diagonal
-// corners, each at base level (dy 0, block on the ground) and rim level
-// (dy 1, block flush). Stable keys, shared by the cache and the predicates.
+// The 8 stance slots of a soaked block: the 4 orthogonal neighbours at
+// base level (dy 0, lateral faces) and the same 4 at rim level (dy 1,
+// the top face's edges). No diagonal slots — a corner touch is neither
+// a face nor a top edge. Stable keys, shared by the cache and the
+// predicates.
 const SOAK_SIDE_DIRS = [[-1, 0], [1, 0], [0, -1], [0, 1]];
-const SOAK_CORNER_DIRS = [[-1, -1], [-1, 1], [1, -1], [1, 1]];
 function soakSlotCells(c) {
   const out = [];
   for (const dy of [0, 1]) {
     for (const [ox, oz] of SOAK_SIDE_DIRS) {
-      out.push({ x: c.x + ox, y: c.y + dy, z: c.z + oz, dx: ox, dy, dz: oz, corner: false });
-    }
-    for (const [ox, oz] of SOAK_CORNER_DIRS) {
-      out.push({ x: c.x + ox, y: c.y + dy, z: c.z + oz, dx: ox, dy, dz: oz, corner: true });
+      out.push({ x: c.x + ox, y: c.y + dy, z: c.z + oz, dx: ox, dy, dz: oz });
     }
   }
   return out;
@@ -309,10 +315,15 @@ function soakSlotCells(c) {
 // A stance stands: feet cell free of solid and liquid, ground directly
 // below. Mob-agnostic: anything it rejects the planner would reject too
 // (no feet cell to stand on), while the planner stays the sole judge of
-// the path there.
-function soakStanceStands(f) {
+// the path there. Rim slots additionally need the cell above the block
+// free: rim contact is the top face's edge, and anything stacked or
+// poured over the block (a water cell over a flush block included)
+// covers that edge — the mob would have to overlap the space above the
+// top face to touch it. Base-level lateral contact is unaffected.
+function soakStanceStands(f, c) {
   if (isSolidId(getBlock(f.x, f.y, f.z)) || isLiquid(getBlock(f.x, f.y, f.z))) return false;
   if (!isSolidId(getBlock(f.x, f.y - 1, f.z))) return false;
+  if (f.dy === 1 && getBlock(c.x, c.y + 1, c.z) !== AIR) return false;
   return true;
 }
 
@@ -320,43 +331,31 @@ function soakStanceStands(f) {
 // too high to serve. Base level only (f.y === c.y): the surface must touch
 // the block — feet in a surface liquid cell (surface one above the feet:
 // the block's top face is the surface), or dry feet over buoyant liquid
-// (surface at feet level: the block sits on the water). A liquid cell with
-// liquid above reads null, and so does every rim-level slot: the mob would
-// float a block above the block instead of stopping in front of it, so
+// (surface at feet level: the block sits on the water). The surface-at-top
+// form is a rim-classified contact (the block is flush with the surface),
+// so it shares the rim gate: the cell above the block must be free, or no
+// surface of the block is exposed to air at all. A liquid cell with liquid
+// above reads null, and so does every rim-level slot: the mob would float
+// a block above the block instead of stopping in front of it, so
 // deep-submerged blocks — and any stance a level up — stay ineligible.
 function soakWetSurface(f, c) {
   if (f.y !== c.y) return null;
   const feet = getBlock(f.x, f.y, f.z);
   if (isLiquid(feet)) {
     if (isLiquid(getBlock(f.x, f.y + 1, f.z))) return null;
+    if (getBlock(c.x, c.y + 1, c.z) !== AIR) return null;
     return f.y + 1;
   }
   if (!isSolidId(feet) && isLiquid(getBlock(f.x, f.y - 1, f.z))) return f.y;
   return null;
 }
 
-// Stance slots of a soaked block for one capability set: the dry set plus,
-// for float-capable mobs, the base-level wet set (surface-touching liquid
-// slots flagged wet with their surface — never a level up, so the mob
-// always stops in front of the block, never above it). The eligibility set
-// behind soakPlacement, the arrival predicates and the leg departures.
-function soakStanceSlotsFor(c, caps) {
-  const out = [];
-  for (const f of soakSlotCells(c)) {
-    if (soakStanceStands(f)) { out.push(f); continue; }
-    if (caps?.float) {
-      const s = soakWetSurface(f, c);
-      if (s != null) out.push({ ...f, wet: true, surface: s });
-    }
-  }
-  return out;
-}
-
-// Stance slots of a soaked block (mob-agnostic): the eligibility set behind
-// the same checks.
-function soakStanceSlots(c) {
-  return soakSlotCells(c).filter(soakStanceStands);
-}
+// The one mob-specific stance set is `soakRankSlots` below: standing
+// slots (dry above, plus the base-level wet set for float-capable mobs)
+// filtered to bodies that fit the dwell facing pose, then ranked. Goals,
+// arrivals, pressed contact and leg departures all read that set, so a
+// slot that does not fit this mob can never be walked to, arrived at or
+// departed from — there is no second, laxer list to drift apart.
 
 function dimsKey(d) {
   const n = d?.nose ?? {}, t = d?.tail ?? {};
@@ -380,25 +379,32 @@ function faceCacheSet(c, d, caps, v) {
   if (faceCache.size > SOAK_FACE_CACHE) faceCache.delete(faceCache.keys().next().value);
 }
 
-// Ranked stance slots for one body (mob or route-plan stats — both carry
-// {hw, h, nose, tail}) under one capability set: stance-valid slots ordered
-// by turn room — dwell facing clear of the block first, full 360° spin
-// next, most free headings last; fixed slot order breaks ties, so same
-// inputs rank the same. Wet slots probe at the float feet level a mob of
-// these dims would ride. The planner remains the sole judge of
-// reachability: ranking only orders. Pure over live voxels, cached per
-// revision (and per float flag, since the wet set and probe levels follow
-// it).
+// Valid stance slots for one body (mob or route-plan stats — both carry
+// {hw, h, nose, tail}) under one capability set, ranked by turn room.
+// Fit is a gate, not a preference: a slot whose dwell facing pose does
+// not clear for this body is not a stance for this mob at all. Fit =
+// body box + headroom + tail disc clear at the facing heading (the
+// soaked column reads ignored: it is the contact face). The tail is
+// the discriminator — a one-cell hole or wedged gap puts a wall where
+// the rear disc sweeps, while a lane entered along its axis keeps the
+// rear clear. The nose disc stays a ranking signal only (it is the
+// contact extremity toward the block). Among fit slots, level
+// before rim, full 360° spin next, most free headings last; fixed slot
+// order breaks ties, so same inputs rank the same. Wet slots probe at
+// the float feet level a mob of these dims would ride. The planner
+// remains the sole judge of reachability. Pure over live voxels, cached
+// per revision (and per float flag, since the wet set and probe levels
+// follow it).
 export function soakRankSlots(c, dims, caps = null) {
   const hit = faceCacheGet(c, dims, caps);
   if (hit) return hit;
-  const ignore = { x: c.x, y: c.y, z: c.z };
+  const ignore = { x: c.x, z: c.z }; // the soaked column is the contact face
   const hw = dims.hw ?? 0.32, h = dims.h ?? 1;
   const floatOk = !!caps?.float;
   const ranked = [];
   for (const f of soakSlotCells(c)) {
     let slot = f, py = f.y;
-    if (!soakStanceStands(f)) {
+    if (!soakStanceStands(f, c)) {
       if (!floatOk) continue;
       const s = soakWetSurface(f, c);
       if (s == null) continue;
@@ -408,6 +414,8 @@ export function soakRankSlots(c, dims, caps = null) {
     const px = f.x + 0.5, pz = f.z + 0.5;
     const faceYaw = Math.atan2((c.x + 0.5) - px, (c.z + 0.5) - pz);
     const face = spinFacingClear(px, py, pz, hw, h, dims.nose, dims.tail, faceYaw, ignore);
+    const fit = spinFacingClear(px, py, pz, hw, h, null, dims.tail, faceYaw, ignore);
+    if (!fit) continue; // fit gate: no room to stand facing, no stance (see header)
     const sweep = spinSweep(px, py, pz, hw, h, dims.nose, dims.tail, ignore, SOAK_SPIN_SAMPLES);
     const full = sweep.bodyFree && sweep.headFree && sweep.free.every((b) => b);
     const count = sweep.free.filter((b) => b).length;
@@ -417,7 +425,7 @@ export function soakRankSlots(c, dims, caps = null) {
     ((a.y === c.y ? 0 : 1) - (b.y === c.y ? 0 : 1)) ||
     ((b.face ? 1 : 0) - (a.face ? 1 : 0)) || ((b.full ? 1 : 0) - (a.full ? 1 : 0)) ||
     (b.count - a.count) ||
-    (a.dy - b.dy) || ((a.corner ? 1 : 0) - (b.corner ? 1 : 0)) ||
+    (a.dy - b.dy) ||
     (a.dz - b.dz) || (a.dx - b.dx));
   // Level stances rank before +1 rim stances: an in-lane mob dwells in its
   // lane instead of climbing the walls, while a flush rim with no level
@@ -437,7 +445,7 @@ const queues = new Map(); // dim -> { pending: Map, lastRev, clock, mobCount, de
 function stateFor(name) {
   let st = queues.get(name);
   if (!st) {
-    st = { pending: new Map(), lastRev: -1, clock: 0, mobCount: -1, deepLeft: 0, rankLeft: 0, rankRan: 0, deadline: Infinity, assignOff: 0, short: false, cutSlice: false };
+    st = { pending: new Map(), pendingPines: [], lastRev: -1, clock: 0, mobCount: -1, deepLeft: 0, rankLeft: 0, rankRan: 0, deadline: Infinity, assignOff: 0, short: false, cutSlice: false };
     queues.set(name, st);
   }
   return st;
@@ -549,14 +557,20 @@ export function noteSoakSettled(dimName, x, y, z) {
   return true;
 }
 
+// The mob's valid stance slots (fit-gated set above) — the one list the
+// arrival predicates read.
+function soakValidSlots(mob, c) {
+  return soakRankSlots(c, mob, capsOf(mob));
+}
+
 // Doorstep: wedged a hair outside the arrival square (the nav keeps a route
 // it cannot finish and never lets go). Close enough to face the block:
-// within ARRIVE_D of a stance slot centre (side or corner, base or rim
+// within ARRIVE_D of a stance slot centre (face or top edge, base or rim
 // level, dry or wet) instead of contained in it. The block's own column
 // never counts. Wet slots read at their surface: a floating mob rides
 // surface − h/3, so the integer cell level would never read reached.
 function soakDoorstep(mob, c) {
-  const slots = soakStanceSlotsFor(c, capsOf(mob));
+  const slots = soakValidSlots(mob, c);
   if (!slots.length) return false;
   for (const f of slots) {
     if (Math.abs(mob.pos.y - (f.surface ?? f.y)) > 0.5) continue;
@@ -565,8 +579,8 @@ function soakDoorstep(mob, c) {
   return false;
 }
 
-// Arrived: the mob's centre stands on a stance slot of the block — side or
-// corner, base or rim level, dry or afloat — never on the block's own
+// Arrived: the mob's centre stands on a stance slot of the block — face
+// or top edge, base or rim level, dry or afloat — never on the block's own
 // column. Or the mob stands pressed against a stance: centre within a body
 // radius past the arrival square, same level — the last 0.1–0.2 the drives
 // refuse (nose on the block or the jamb) still counts, since only contact
@@ -574,14 +588,14 @@ function soakDoorstep(mob, c) {
 const SOAK_PRESS_D = 0.5;
 function soakPressed(mob, c) {
   const reach = (mob.hw ?? 0.3) + SOAK_PRESS_D;
-  for (const f of soakStanceSlotsFor(c, capsOf(mob))) {
+  for (const f of soakValidSlots(mob, c)) {
     if (Math.abs(mob.pos.y - (f.surface ?? f.y)) > 0.5) continue;
     if (Math.hypot(mob.pos.x - (f.x + 0.5), mob.pos.z - (f.z + 0.5)) <= reach) return true;
   }
   return false;
 }
 function soakArrived(mob, c) {
-  for (const f of soakStanceSlotsFor(c, capsOf(mob))) {
+  for (const f of soakValidSlots(mob, c)) {
     if (Math.abs(mob.pos.y - (f.surface ?? f.y)) > 0.5) continue;
     if (Math.abs(mob.pos.x - (f.x + 0.5)) <= 0.5 &&
         Math.abs(mob.pos.z - (f.z + 0.5)) <= 0.5) return true;
@@ -591,7 +605,9 @@ function soakArrived(mob, c) {
 
 // Pin the face/dwell: turn in place to face the block. The mover revokes
 // every translation while frozen, so the body holds exactly still beside
-// the dirt. A hop would own the slice past the freeze, so it is dropped.
+// the dirt. Callers gate on settled (no hop in flight): pinning drops the
+// hop outright, so a mob pinned mid-hop would fall off its landing block
+// and dwell intersecting the geometry around it.
 // A latched corridor lane would own the yaw past the freeze (its blend
 // rewrites yawTarget every tick), so it is dropped too — the dispatch
 // owns the heading alone from here.
@@ -703,28 +719,50 @@ function pinDwell(mob, c) {
   };
 }
 
-// Escape heading: straight away from the handled block, or the freest
-// wind when blocked — the direction that moves away the most.
-function escapeDir(mob, c) {
+// Escape heading: leave back the way the mob came, by turn priority
+// from the dwell facing — 180° (straight away), then ±135°, ±90°,
+// ±45°, and straight on (0°) last. The first heading that is actually
+// practicable wins: a free ray of at least the leave distance, or a
+// step up ahead within the two cells the leave walk crosses next (the
+// soakLeave dock hops it — a riser behind the mob must not demote the
+// 180° when the hop can climb it). No heading practicable: the longest
+// ray wins (pivot/leave timeouts and unstick take it from there).
+const SOAK_EXIT_TURNS = [0, -Math.PI / 4, Math.PI / 4, -Math.PI / 2, Math.PI / 2,
+  -(3 * Math.PI) / 4, (3 * Math.PI) / 4, Math.PI];
+export function escapeDir(mob, c) {
   const ax = mob.pos.x - (c.x + 0.5), az = mob.pos.z - (c.z + 0.5);
   const al = Math.hypot(ax, az) || 1;
   const away = Math.atan2(ax / al, az / al);
   const blockedAt = (x, z) =>
-    aabbIntersectsSolid(x, mob.pos.y, mob.pos.z, mob.hw, mob.h) ||
-    !centerHeadroom(x, mob.pos.y, mob.pos.z, mob.h);
-  let best = away, bestScore = -1;
-  for (let i = 0; i < 8; i++) {
-    const h = away + (i * Math.PI) / 4;
-    const d = rayDist(mob.pos.x, mob.pos.z, Math.sin(h), Math.cos(h), blockedAt, 4, 0.1);
-    const score = d + Math.max(0, Math.cos(h - away)) * d;
-    if (score > bestScore) { bestScore = score; best = h; }
+    aabbIntersectsSolid(x, mob.pos.y, z, mob.hw, mob.h) ||
+    !centerHeadroom(x, mob.pos.y, z, mob.h);
+  const cur = datumCellAt(mob, mob.pos.x, mob.pos.z);
+  const stepUpAhead = (dx, dz) => {
+    if (cur == null) return false;
+    for (const reach of [1.0, 1.6, 2.2]) {
+      const cx = Math.floor(mob.pos.x + dx * reach), cz = Math.floor(mob.pos.z + dz * reach);
+      if (cx === c.x && cz === c.z) continue; // the handled block's own top is no exit step
+      const dc = datumCellAt(mob, cx + 0.5, cz + 0.5);
+      if (dc != null && dc > cur && dc - cur <= effStepUp(mob)) return true;
+    }
+    return false;
+  };
+  let best = away, bestRay = -1;
+  for (const off of SOAK_EXIT_TURNS) {
+    const h = away + off;
+    const dx = Math.sin(h), dz = Math.cos(h);
+    const d = rayDist(mob.pos.x, mob.pos.z, dx, dz, blockedAt, 4, 0.1);
+    if (d > bestRay) { bestRay = d; best = h; }
+    if (d >= SOAK_LEAVE_DIST) return h;
+    if (stepUpAhead(dx, dz)) return h;
   }
   return best;
 }
 
-// About-face: pivot in place until facing away from the handled block
-// (or the escape heading when blocked) — the block always ends up behind
-// the mob. No target, no commit: the frozen mover only turns.
+// About-face: pivot in place onto the escape heading (180° privileged,
+// see escapeDir) — the block ends up behind the mob and the leave
+// retraces the way it came. No target, no commit: the frozen mover
+// only turns.
 function startPivot(mob, c) {
   mob.yawTarget = escapeDir(mob, c);
   dropLane(mob);
@@ -738,7 +776,10 @@ function startPivot(mob, c) {
 }
 
 // Quit walk: leave the block behind on foot, wall rides off (a ride around
-// the quit block is not a quit). A queued next block takes over at the
+// the quit block is not a quit). The `soakLeave` marker owns the level
+// crossing back the way the mob came (step down walk-off, or dock hop up —
+// arbiter ownsLevelWhen + the mover dock), scoped to this commit only:
+// free roam keeps its datum gate. A queued next block takes over at the
 // end of the pivot instead — the nav owns that departure.
 function startLeave(mob) {
   dropLane(mob);
@@ -756,7 +797,7 @@ function startLeave(mob) {
   // separate objects read as a broken commit and decide would re-roll it.
   mob.roam = {
     mode: "commit", heading: h, target, tgt: target,
-    t: 0, span: NO_EXPIRY, noRide: true,
+    t: 0, span: NO_EXPIRY, noRide: true, soakLeave: true,
   };
 }
 
@@ -945,6 +986,7 @@ function nextHead(st, mob, q) {
 function releaseMob(mob) {
   clearNav(mob);
   mob._soakQueue = null;
+  mob._soakCut = null;
   mob._soakResume?.clear();
   mob._soakLegs = null;
   mob._soakDwell = 0;
@@ -1070,45 +1112,58 @@ function statsOf(mob) {
 }
 
 // Plan from beside a soaked block cell (the cell itself is solid, so the
-// fake mob stands on the nearest stance slot first — side or corner, at the
-// block's own level, dry or afloat — closest to the target). Wet sides
-// start the fake mob at its float level under the owner's capabilities.
-// Returns {cost, cells} or null. Pure geometry: same inputs, same plan.
+// fake mob stands on a stance slot — face or top edge, dry or afloat —
+// closest to the target). Slot groups follow the arrival tiers
+// (`goalsFor`): the block's own level first, rim (+1) second. A block
+// flush with the ground has no standing own-level slot (its neighbours
+// are ground cells), so the departure must read rim exactly like the
+// arrival does — level-only departures made every flush-to-flush leg
+// read impossible and split a flush row over one mob per block. Wet
+// sides start the fake mob at its float level under the owner's
+// capabilities. Returns {cost, cells} or null. Pure geometry: same
+// inputs, same plan.
 function planLegCells(fromCell, to, stats, st = null) {
   const tx = to.x + 0.5, tz = to.z + 0.5;
-  const sides = soakStanceSlotsFor(fromCell, stats.capabilities)
-    .filter((f) => f.y === fromCell.y)
+  const slots = soakRankSlots(fromCell, stats, stats.capabilities)
     .map((f) => ({ x: f.x, y: f.y, z: f.z, wet: !!f.wet, surface: f.surface ?? null }))
     .sort((a, b) =>
       euc2(a.x + 0.5, a.z + 0.5, tx, tz) - euc2(b.x + 0.5, b.z + 0.5, tx, tz));
-  if (!sides.length) return null;
+  const groups = [
+    slots.filter((f) => f.y === fromCell.y),
+    slots.filter((f) => f.y !== fromCell.y),
+  ];
   const target = createTarget("soak-side", { x: to.x, y: to.y, z: to.z });
-  let unknown = false;
-  for (const s of sides) {
-    // Each side re-reads the frame slice: one leg never burns more than
-    // its share. A spent slice reads unknown (retry later), never
-    // impossible — and a timed-out side is skipped, not conclusive.
-    const ms = st ? sliceLeft(st, SOAK_RANK_MS) : SOAK_RANK_MS;
-    if (ms <= 0) { if (st) st.short = true; return undefined; }
-    const fake = {
-      type: stats.type,
-      capabilities: stats.capabilities,
-      pos: {
-        x: s.x + 0.5,
-        y: s.wet ? s.surface - (stats.h ?? 1) * MOB_FLOAT_FRAC : s.y,
-        z: s.z + 0.5,
-      },
-      hw: stats.hw, h: stats.h,
-      nose: stats.nose, tail: stats.tail,
-      maxDrop: stats.maxDrop, stepUp: stats.stepUp,
-      alive: true, dim: stats.dim,
-    };
-    const ps = {};
-    const plan = planPath(fake, target, { capabilities: stats.capabilities, maxRadius: Infinity, maxNodes: SOAK_RANK_NODES, maxMs: ms, stats: ps });
-    if (plan) return { cost: plan.cost, cells: plan.cells, moves3D: !!plan.moves3D };
-    if (ps.timedOut || ps.capped) unknown = true;
+  for (const sides of groups) {
+    let unknown = false;
+    for (const s of sides) {
+      // Each side re-reads the frame slice: one leg never burns more than
+      // its share. A spent slice reads unknown (retry later), never
+      // impossible — and a timed-out side is skipped, not conclusive.
+      const ms = st ? sliceLeft(st, SOAK_RANK_MS) : SOAK_RANK_MS;
+      if (ms <= 0) { if (st) st.short = true; return undefined; }
+      const fake = {
+        type: stats.type,
+        capabilities: stats.capabilities,
+        pos: {
+          x: s.x + 0.5,
+          y: s.wet ? s.surface - (stats.h ?? 1) * MOB_FLOAT_FRAC : s.y,
+          z: s.z + 0.5,
+        },
+        hw: stats.hw, h: stats.h,
+        nose: stats.nose, tail: stats.tail,
+        maxDrop: stats.maxDrop, stepUp: stats.stepUp,
+        alive: true, dim: stats.dim,
+      };
+      const ps = {};
+      const plan = planPath(fake, target, { capabilities: stats.capabilities, maxRadius: Infinity, maxNodes: SOAK_RANK_NODES, maxMs: ms, stats: ps });
+      if (plan) return { cost: plan.cost, cells: plan.cells, moves3D: !!plan.moves3D };
+      if (ps.timedOut || ps.capped) unknown = true;
+    }
+    // Unproven group: retry later instead of pricing the leg off the
+    // next tier's departure stance.
+    if (unknown) return undefined;
   }
-  return unknown ? undefined : null;
+  return null;
 }
 
 // Pairwise nav-cost cache (LRU, revision-keyed): block->block legs never
@@ -1337,21 +1392,17 @@ function cheapest(st, cands, c, target, useRoute) {
   return best;
 }
 
-// A stance slot exists: at least one neighbour cell — side or corner —
-// where a mob could stand against the block: feet cell free of solid and
+// A stance slot exists: at least one orthogonal neighbour cell where a
+// mob could stand against the block: feet cell free of solid and
 // liquid, ground directly below, or (for float-capable mobs, checked at
 // the auction) a surface-near liquid slot the mob floats on. Base level
-// (block sitting on the ground) or rim level (block flush with it),
-// corners included (a 1-wide trap still leaves the diagonals).
+// (lateral faces, block sitting on the ground) or rim level (top edges,
+// block flush with the surrounding surface) — no diagonal slots.
 // Voxel-only and capability-agnostic: anything it rejects the planner
 // would reject too (no feet cell to stand on), while the planner stays
 // the sole judge of the path there.
 function soakPlacement(c) {
-  if (soakStanceSlots(c).length > 0) return true;
-  for (const f of soakSlotCells(c)) {
-    if (!soakStanceStands(f) && soakWetSurface(f, c) != null) return true;
-  }
-  return false;
+  return soakSlotCells(c).some((f) => soakStanceStands(f, c) || soakWetSurface(f, c) != null);
 }
 
 // Backoff after a failed round — but only when triable mobs were attempted
@@ -1454,6 +1505,7 @@ function tryAssignCell(st, dimName, mobs, pre, c, k) {
     for (const m of mobs) {
       if ((m.dim ?? "over") !== dimName || m.alive === false) continue;
       if (!soakEligible(m, dimName) || m.nav || m._soakQueue?.length || m._soakLeave) continue;
+      if (m.hop) continue; // settled only: pinning cancels a hop mid-flight
       if (!hasSupport(m.pos.x, m.pos.y, m.pos.z, m.hw ?? 0.3)) continue;
       if (!soakPressed(m, c)) continue;
       const d = euc2(m.pos.x, m.pos.z, c.x + 0.5, c.z + 0.5);
@@ -1620,6 +1672,17 @@ export function tickSoak(dt, mobs = allMobs(), budgetMs = null) {
     if (!soakLive(c)) st.pending.delete(k);
   }
   for (const mob of mobs) {
+    // Grab-cut snapshot (carry.js latchMob): the latch reset already wiped
+    // the queue/nav before this tick could requeue them, so live cells
+    // come back through the snapshot — into pending for anyone (the
+    // assignment pass below may hand them straight to another mob, or
+    // back to this one once it is put down).
+    if (mob._soakCut?.length) {
+      if ((mob.dim ?? "over") === dimName) {
+        for (const c of mob._soakCut) if (soakLive(c)) st.pending.set(cellKey(c.x, c.y, c.z), c);
+      }
+      mob._soakCut = null;
+    }
     const q = mob._soakQueue;
     // A mob mid-face/pivot/leave owns an empty queue: its phase still
     // needs processing (then the release).
@@ -1775,7 +1838,13 @@ export function tickSoak(dt, mobs = allMobs(), budgetMs = null) {
           // the full cascade again.
           const dims = pineRefit(dimName, head.x, head.y, head.z, head._pineDims);
           const re = dims ? { ok: true, dims } : pineEligible(dimName, head.x, head.y, head.z);
-          if (!re.ok || !pineStartGrowth(dimName, head.x, head.y, head.z, re.dims)) {
+          if (re.ok) {
+            // Not grown yet: the pending start below fires as soon as the
+            // mob has departed this block (leave/nav/release) with zero
+            // body overlap against the soil cell — never during its
+            // pivot/dwell beside the trunk column.
+            (st.pendingPines ??= []).push({ x: head.x, y: head.y, z: head.z, dims: re.dims, mob });
+          } else {
             notePineRefused(dimName, head.x, head.y, head.z);
           }
         }
@@ -1805,6 +1874,16 @@ export function tickSoak(dt, mobs = allMobs(), budgetMs = null) {
       }
       continue;
     }
+    // Invalidated head on nav: the world changed so no valid stance for
+    // this mob remains (water poured over a flush block, a wall into the
+    // last fit slot...) — the block leaves this mob's targets for pending
+    // at once instead of being walked to a spot that no longer fits.
+    // Nav phase only: a mob already facing/dwelling is in contact and
+    // finishes (or aborts through the face rules) on its own.
+    if (mob.nav && !soakValidSlots(mob, head).length) {
+      abortHead(st, mob, q);
+      continue;
+    }
     // En-route head check (throttled): the world may have flipped nav costs
     // after stacking — a queued block whose tour first is shorter takes over
     // instead of being walked past. Exact tour comparison only past a wide
@@ -1827,8 +1906,10 @@ export function tickSoak(dt, mobs = allMobs(), budgetMs = null) {
     }
     // Wedged on the doorstep: the nav holds a route it cannot finish a hair
     // outside the arrival square. Face the block instead of stalling
-    // forever — mid-route wedges keep retrying their plan untouched.
-    if (mob.nav?.wedged && !mob._soakFace && !mob._soakLeave && soakDoorstep(mob, head)) {
+    // forever — mid-route wedges keep retrying their plan untouched. A hop
+    // in flight (onto a rim neighbour, say) lands first: pinning now would
+    // cancel it and drop the mob off the block it is landing on.
+    if (mob.nav?.wedged && !mob.hop && !mob._soakFace && !mob._soakLeave && soakDoorstep(mob, head)) {
       clearNav(mob);
       if (!soakLive(head)) {
         // Base died on the doorstep: abort instead of dwelling on air.
@@ -1843,7 +1924,9 @@ export function tickSoak(dt, mobs = allMobs(), budgetMs = null) {
       }
       continue;
     }
-    if (!mob.nav && !mob._soakFace && !mob._soakLeave) {
+    // Hopping mobs are judged once they land (a hop over/past the slot must
+    // not read as arrival or as give-up in the same tick).
+    if (!mob.nav && !mob.hop && !mob._soakFace && !mob._soakLeave) {
       if (soakArrived(mob, head)) {
         if (!soakLive(head)) {
           // Base died on arrival: abort instead of dwelling on air.
@@ -1864,6 +1947,31 @@ export function tickSoak(dt, mobs = allMobs(), budgetMs = null) {
         shiftLegs(mob);
         st.pending.set(cellKey(head.x, head.y, head.z), head);
         nextHead(st, mob, q);
+      }
+    }
+  }
+  // Pending pine starts: fire as soon as the handling mob has departed
+  // this soil (queue head moved on / pivot done) with zero body overlap
+  // against the soil cell, or is gone entirely. The stored draw
+  // revalidates at the actual start, exactly as a dry-tick start would.
+  if (st.pendingPines?.length) {
+    for (let i = st.pendingPines.length - 1; i >= 0; i--) {
+      const p = st.pendingPines[i];
+      const om = p.mob;
+      const gone = !om || om.alive === false || !mobs.includes(om);
+      const head = om?._soakQueue?.[0];
+      const departed = gone || (!om._soakPivot && !(head && head.x === p.x && head.y === p.y && head.z === p.z));
+      const hw = om?.hw ?? 0.3, h = om?.h ?? 1;
+      const overlap = !gone &&
+        Math.min(om.pos.x + hw, p.x + 1) - Math.max(om.pos.x - hw, p.x) > 0 &&
+        Math.min(om.pos.z + hw, p.z + 1) - Math.max(om.pos.z - hw, p.z) > 0 &&
+        Math.min(om.pos.y + h, p.y + 1) - Math.max(om.pos.y, p.y) > 0;
+      if (!departed || overlap) continue;
+      st.pendingPines.splice(i, 1);
+      const dims = pineRefit(dimName, p.x, p.y, p.z, p.dims);
+      const re = dims ? { ok: true, dims } : pineEligible(dimName, p.x, p.y, p.z);
+      if (!re.ok || !pineStartGrowth(dimName, p.x, p.y, p.z, re.dims)) {
+        notePineRefused(dimName, p.x, p.y, p.z);
       }
     }
   }
@@ -1966,12 +2074,11 @@ export function soakOwners(mobs = allMobs()) {
 
 // Drop a dimension's dispatch (regenerate travel, world reset).
 export function clearSoakDim(name) {
-  queues.get(name)?.pending.clear();
   const st = queues.get(name);
-  if (st) { st.lastRev = -1; }
+  if (st) { st.pending.clear(); st.pendingPines = []; st.lastRev = -1; }
   for (const m of allMobs()) {
     if ((m.dim ?? "over") !== name) continue;
-    if (!m._soakQueue?.length && !m._soakFace && !m._soakPivot && !m._soakLeave) continue;
+    if (!m._soakQueue?.length && !m._soakFace && !m._soakPivot && !m._soakLeave && !m._soakCut?.length) continue;
     clearNav(m);
     releaseMob(m);
   }
@@ -1980,7 +2087,7 @@ export function clearSoakDim(name) {
 export function resetSoak() {
   queues.clear();
   for (const m of allMobs()) {
-    if (!m._soakQueue?.length && !m._soakFace && !m._soakPivot && !m._soakLeave) continue;
+    if (!m._soakQueue?.length && !m._soakFace && !m._soakPivot && !m._soakLeave && !m._soakCut?.length) continue;
     clearNav(m);
     releaseMob(m);
   }

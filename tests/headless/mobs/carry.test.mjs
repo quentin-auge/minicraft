@@ -209,6 +209,7 @@ assert.equal(staysHullPinned(rider), false, "latch hands the frame to the hook")
   assert.equal(dirty._ledgeSeen.size, 0, "inventory: ledge seen forgotten");
   assert.equal(dirty._ledgeDraws.size, 0, "inventory: ledge draws forgotten");
   assert.deepEqual(dirty._visits, [], "inventory: visits forgotten");
+  assert.deepEqual(dirty._soakCut, [P], "inventory: soak cut snapshot survives the latch reset (tickSoak drains it to pending)");
   assert.equal(dirty._soakResume.size, 0, "inventory: soak resume forgotten");
   assert.equal(dirty._soakRefused.size, 0, "inventory: soak refusals forgotten");
   assert.ok(dirty.wanderT >= 2 && dirty.wanderT <= 5, "inventory: fresh wander wait armed");

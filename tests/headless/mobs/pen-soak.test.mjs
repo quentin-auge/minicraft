@@ -102,6 +102,10 @@ for (let t = 0; t < 3000; t++) {
   if (variantAt(0, VY + 1, 0) == null) { done = true; break; }
 }
 assert.ok(done, "pen: the block unsoaks after walk + dwell");
+for (let t = 0; t < 3000 && getBlock(0, VY + 1, 0) !== LOG; t++) {
+  tickFarmMob(pig, DT, stay, pig.rand, null, null);
+  tickSoak(DT, [pig]);
+}
 assert.equal(getBlock(0, VY + 1, 0), LOG, "pen: the dirt becomes the pine stump");
 for (let t = 0; t < 120 && pig._soakQueue; t++) {
   tickFarmMob(pig, DT, stay, pig.rand, null, null);

@@ -4485,7 +4485,8 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // mob from any ride first (short latch cool, no instant re-capture),
   // then hops once head-on; the commit itself never drops.
   const stepUp = isStepCommit(mob) && mob.roam?.stepSign === 1;
-  const dockCommit = mob.roam?.entry === true || stepUp
+  const soakLeave = mob.roam?.soakLeave === true;
+  const dockCommit = mob.roam?.entry === true || stepUp || soakLeave
     || (mob.nav != null && mob.roam?.mode === "commit");
   // Dock facing for nav climbs: while a stepped slot waits on alignment,
   // the drive below steers to this bearing instead of the plan heading,
@@ -4534,6 +4535,19 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
         // flat palier): the plan drive walks the mob to the edge first,
         // the dock only engages on the sequential/off-path rise.
         dockReady = false;
+      }
+    } else if (soakLeave) {
+      // Leave commits aim at a point metres away, not a stance cell: the
+      // rise to hop is the datum step ahead of the nose (the step back
+      // the mob climbed/descended to reach its stance), exactly the nav
+      // off-path read — the commit itself stays the soak quit walk.
+      const dl = Math.hypot(sx - mob.pos.x, sz - mob.pos.z) || 1;
+      const reach = (mob.nose?.along ?? 0.8) + (mob.nose?.r ?? 0.2) + 0.25;
+      const acx = Math.floor(mob.pos.x + ((sx - mob.pos.x) / dl) * reach);
+      const acz = Math.floor(mob.pos.z + ((sz - mob.pos.z) / dl) * reach);
+      const dc = datumCellAt(mob, acx + 0.5, acz + 0.5);
+      if (dc != null && dc > curCell && dc - curCell <= effStepUp(mob)) {
+        sx = acx + 0.5; sz = acz + 0.5; tgtCell = dc;
       }
     } else {
       tgtCell = datumCellAt(mob, sx, sz);

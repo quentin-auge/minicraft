@@ -50,6 +50,11 @@ export function holdMob(mob) {
 // instead of freezing with it.
 export function latchMob(mob) {
   if (!mob) return null;
+  // A grab cuts any soak handling outright (soak.js): snapshot the queued
+  // cells before the reset wipes the queue — tickSoak drains the snapshot
+  // back to pending so another mob can take them, or this one on release.
+  // `_soakCut` is a deliberate reset survivor (see resetMobMotion).
+  if (mob._soakQueue?.length) mob._soakCut = mob._soakQueue.slice();
   resetMobMotion(mob); // zeroes velocity too
   mob._carried = true;
   return mob;
@@ -91,7 +96,10 @@ export function tickHeld(eye, dir, yaw) {
 // registration, clearStepMemory for the ledge/trail episode). Deliberate
 // survivors: the seeded draw streams (jrng/stepRng — determinism), the
 // monotone ledge clock (every stamp it ordered is cleared), identity and
-// body shape. carry.test.mjs pins this inventory field by field: adding a
+// body shape, and `_soakCut` (the grab-latch snapshot of queued soaked
+// cells, drained back to pending by tickSoak — clearing it here would
+// lose the blocks the latch just cut; soak's own release paths clear it).
+// carry.test.mjs pins this inventory field by field: adding a
 // memory field anywhere means adding its clear here and its assert there.
 export function resetMobMotion(mob) {
   if (!mob) return;
@@ -156,7 +164,8 @@ export function resetMobMotion(mob) {
   mob._liquidRearmT = 0;
   mob._liqLastY = null;
   mob._liquidQueued = false;
-  // Soak episode (soak.js releaseMob field-for-field, plus its maps).
+  // Soak episode (soak.js releaseMob field-for-field, plus its maps;
+  // `_soakCut` deliberately survives — see the survivor note above).
   mob._soakQueue = null;
   mob._soakResume?.clear();
   mob._soakRefused?.clear();

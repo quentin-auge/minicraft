@@ -318,7 +318,8 @@ export function lidGrazeLegalAt(px, py, pz, hw, h) {
 // The body box is yaw-independent (one check); the nose/tail discs sweep a
 // circle (sampled headings). `ignore` names one voxel cell skipped by every
 // solid test (the handled block itself: the nose overlaps it by design when
-// the mob faces it). Tail included: it stays out of the step probes (mobs
+// the mob faces it); omit its `y` to skip the whole column (a soaked dirt
+// stack handled from its base block). Tail included: it stays out of the step probes (mobs
 // turn, never reverse) but it sweeps in place. Vertical headroom reads the
 // centre column like the step probes.
 //
@@ -343,7 +344,7 @@ function sweepBoxHits(py, h, ign, cx, cz, r) {
 }
 
 export function spinSweep(px, py, pz, hw, h, nose, tail, ignore = null, samples = 12) {
-  const ign = (bx, by, bz) => ignore != null && bx === ignore.x && by === ignore.y && bz === ignore.z;
+  const ign = (bx, by, bz) => ignore != null && bx === ignore.x && bz === ignore.z && (ignore.y == null || by === ignore.y);
   const n = Math.max(4, samples | 0);
   const free = [];
   for (let i = 0; i < n; i++) {
@@ -368,7 +369,7 @@ export function spinSweep(px, py, pz, hw, h, nose, tail, ignore = null, samples 
 // One-pose check along a single yaw (the dwell facing toward the block):
 // body box plus nose and tail discs at that heading. Same ignore rule.
 export function spinFacingClear(px, py, pz, hw, h, nose, tail, yaw, ignore = null) {
-  const ign = (bx, by, bz) => ignore != null && bx === ignore.x && by === ignore.y && bz === ignore.z;
+  const ign = (bx, by, bz) => ignore != null && bx === ignore.x && bz === ignore.z && (ignore.y == null || by === ignore.y);
   if (sweepBoxHits(py, h, ign, px, pz, hw)) return false;
   if (!centerHeadroom(px, py, pz, h)) return false;
   const sx = Math.sin(yaw), cz = Math.cos(yaw);
