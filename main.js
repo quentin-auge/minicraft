@@ -102,7 +102,7 @@ import {
 } from "./src/vehicles/rocket.js";
 import { initHomingTnt, fireHomingTnt, tickHomingTnt, clearHomingTnt } from "./src/mobs/homing.js";
 import { enterEndMobs, clearEndMobs, clearEndermenDim, tickEndMobs, notifyEndermanVoxelChange, teleportBlastEndermen, dragonHealth, setDragonVictoryHook, setMobSeed } from "./src/mobs/end.js";
-import { enterFarmMobs, clearFarmMobs, listFarmMobs, tickFarmMobs, handleFarmTravel, setFarmSeed } from "./src/mobs/farm.js";
+import { enterDimHerd, clearFarmMobs, listFarmMobs, tickFarmMobs, handleFarmTravel, setFarmSeed } from "./src/mobs/farm.js";
 import { launchMobBlast } from "./src/mobs/mover.js";
 import { computeMegaLaunch } from "./src/core/launch.js";
 import { spawnCatalog, spawnMobAt, spawnSelection, nextSpawnKey } from "./src/mobs/spawn.js";
@@ -739,7 +739,7 @@ async function buildWorld() {
       if (arrival) placeArrival(arrival);
     }
     if (dim === "end") enterEndMobs(scene);
-    if (dim === "over") enterFarmMobs(scene, "over");
+    enterDimHerd(scene, dim);
     skyRevealed = false;
     lastSkyWater = WATER;
     resetItems(dimHotbar(dim));

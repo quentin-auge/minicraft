@@ -9,7 +9,7 @@ import * as THREE from "three";
 import { registerMobType, registerMobSource, createMob } from "./registry.js";
 import {
   LIVESTOCK_SPECS, PIG_COUNT, COW_COUNT, setFarmSeed, pickPenSpawns,
-  specCircles,
+  specCircles, classifyColumn, pickScatterSpawns, scatterRand,
 } from "./livestock.js";
 import {
   FARM_WALK, PICK_COMFORT,
@@ -19,12 +19,14 @@ import { planGroup } from "./forecast.js";
 import { flushDynamicNavs } from "./nav.js";
 import { buildMobGrid } from "./grid.js";
 import { aabbIntersectsSolid, strideTarget } from "./step.js";
-import { getBlockIn } from "../core/store.js";
+import { getBlockIn, topAt, ensureChunkArea, chunkOf } from "../core/store.js";
 import { applyDisplacementColor } from "./displacement-color.js";
 import { clearEntryClaims } from "./entry.js";
 import { village } from "../world/village.js";
 import { dimSpec } from "../world/dimensions.js";
-import { mobXZLimit } from "../world/level.js";
+import { mobXZLimit, mobLevelHalf } from "../world/level.js";
+import { MOON_MIN_Y } from "../world/moon.js";
+import { scatterTops } from "../world/tntstream.js";
 import { hash2 } from "../core/noise.js";
 import { isCarried } from "./carry.js";
 
@@ -301,17 +303,53 @@ function syncVisibility() {
   for (const mob of mobs) mob.root.visible = mob.dim === activeDim;
 }
 
-// Portal-travel hook: the destination spec's `persistence` alone decides.
-// Retain dims keep their mobs (hidden while away); regenerate dims wipe
-// that dim's mobs exactly like their voxels, glowstone, flowers, and TNT.
-export function handleFarmTravel(scene, dest) {
+// Wild-herd scatter (TEMP): a dim spec's `herd` count per kind, spread
+// over the whole bounded level — dry land and liquid alike (water in the
+// overworld, lava in the nether; farm mobs float on both). Bounded dims
+// probe real voxels column by column (the nether materializes each
+// candidate's chunk first, so ungenerated columns never read as void);
+// the floorless TNT sky instead stands mobs on generated cloud tops
+// around the spawn (tntstream scatterTops).
+function boundedScatterSpots(dimName, total, rand) {
+  const half = (mobLevelHalf(dimName) ?? 96) - 2;
+  const floorY = dimSpec(dimName)?.floorY ?? 0;
+  const ceilingY = dimName === "over" ? MOON_MIN_Y : Infinity;
+  const cellAt = (x, y, z) => getBlockIn(dimName, x, y, z);
+  const probe = (bx, bz) => {
+    if (dimName === "nether") ensureChunkArea(chunkOf(bx), chunkOf(bz), 0, dimName);
+    return classifyColumn(bx, bz, topAt(dimName, bx, bz), floorY, cellAt, ceilingY);
+  };
+  return pickScatterSpawns(total, half, probe, rand);
+}
+
+// Enter a dimension's farm population, no persistence: wipe the dim's
+// farm mobs, restock the overworld pen, then scatter the wild herd
+// (100 pig + 100 cow where the spec carries `herd`). Called on boot and
+// on every portal travel, so the herd never accumulates across trips.
+export function enterDimHerd(scene, dimName = "over") {
   sceneRef = scene;
-  activeDim = dest;
-  if (dimSpec(dest)?.persistence === "regenerate") clearFarmDim(dest);
-  if (dest === "over" && village.pen && ![...mobs].some((m) => m.dim === "over")) {
-    enterFarmMobs(scene, "over");
+  activeDim = dimName;
+  clearFarmDim(dimName);
+  if (dimName === "over" && village.pen) enterFarmMobs(scene, "over");
+  const perKind = dimSpec(dimName)?.herd ?? 0;
+  if (perKind > 0) {
+    const rand = scatterRand(dimName);
+    const spots = dimName === "tnt"
+      ? scatterTops(perKind * 2, rand)
+      : boundedScatterSpots(dimName, perKind * 2, rand);
+    spots.forEach((s, i) => {
+      const kind = i % 2 === 0 ? "pig" : "cow";
+      spawnQuadrupedAt(kind, scene, s.x, s.z, s.y, rand, dimName);
+    });
   }
   syncVisibility();
+}
+
+// Portal-travel hook: farm mobs do not persist across dimensions (TEMP
+// herd rule above) — every entry restocks the destination fresh. Other
+// per-dim side state still follows each spec's `persistence`.
+export function handleFarmTravel(scene, dest) {
+  enterDimHerd(scene, dest);
 }
 
 export function listFarmMobs() {
@@ -339,7 +377,8 @@ export function tickFarmMobs(dt, dimName) {
     // say) despawns silently. Repopulation waits for the next portal
     // travel, like every other herd shrink. No Y floor check: inside the
     // level the terrain fills to the unbreakable y = 0 floor, and the
-    // floorless TNT sky has no mobs.
+    // floorless TNT sky stands its herd on pinned cloud tops (a mob
+    // shoved off a cloud falls forever there — accepted TEMP behavior).
     const wallLim = mobXZLimit(dimName, mob.pos.y);
     if (wallLim != null &&
         (Math.abs(mob.pos.x) > wallLim || Math.abs(mob.pos.z) > wallLim)) {

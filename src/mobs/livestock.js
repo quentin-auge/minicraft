@@ -3,7 +3,7 @@
 // on the registry capability flags (walk + float for pigs and cows).
 // Anticipated kinds reuse the same shape: chicken/wolf/cat add jump,
 // fish swaps walk+float for swim, birds add fly.
-import { AIR, BLOCK_INFO } from "../core/blocks.js";
+import { AIR, BLOCK_INFO, CLOUD, LEAVES, LOG, MOON, isLiquid } from "../core/blocks.js";
 import { hash2 } from "../core/noise.js";
 
 export const PIG_COUNT = 4;
@@ -161,6 +161,72 @@ export function pickPenSpawns(pen, cellAt) {
 export function dropAllowed(fromY, groundY, maxDrop, stepUp = 0) {
   const f = Math.floor(fromY + 1e-3);
   return groundY <= f + stepUp + 1e-3 && f - groundY <= maxDrop + 1e-3;
+}
+
+// Wild-scatter policy (TEMP herd): a dimension spec's `herd` count per kind
+// is scattered over the whole bounded level. Columns accept dry land AND
+// liquid (water overworld, lava nether — farm mobs float on both): the
+// probe classifies by scanning down from the column top, skipping sky /
+// tree matter that can never be footing, so the first real support wins.
+// Pure and headless-testable: cellAt/topY are injected by the caller (the
+// dim's store reads, after lazy-chunk materialization where needed).
+export const SCATTER_SEP = 3;
+
+const SCATTER_SKIP = new Set([CLOUD, MOON, LOG, LEAVES]);
+
+// First footing in a column: {y: feetY, wet} or null. Dry feet stand on the
+// solid top; wet feet stand at the liquid surface (the float regime settles
+// the body from there). Headroom on dry land needs two non-solid cells.
+export function classifyColumn(x, z, topY, floorY, cellAt, ceilingY = Infinity) {
+  let liquidSurface = null;
+  const top = Math.min(topY, ceilingY - 1);
+  for (let y = top; y >= floorY; y--) {
+    const id = cellAt(x, y, z);
+    if (id === AIR || SCATTER_SKIP.has(id)) continue;
+    if (isLiquid(id)) { liquidSurface ??= y; continue; }
+    if (isSolidId(id)) {
+      if (liquidSurface != null) return { y: liquidSurface + 1, wet: true };
+      if (isSolidId(cellAt(x, y + 1, z)) || isSolidId(cellAt(x, y + 2, z))) return null;
+      return { y: y + 1, wet: false };
+    }
+    // Non-solid deco (flower etc.): not footing, keep scanning down.
+  }
+  return null;
+}
+
+// Seeded rand stream for scatter draws (same world seed as the pen policy):
+// identical layout per world seed + material salt (the dimension key).
+export function scatterRand(material) {
+  let salt = 0;
+  for (const ch of String(material)) salt = (salt * 31 + ch.charCodeAt(0)) | 0;
+  let n = 0;
+  return () => hash2(n++, salt, farmSeed + 777000);
+}
+
+// Pick `total` pairwise-separated columns in ±half, calling probe(bx, bz)
+// (integer cell) only for candidates that pass separation — probes may
+// materialize lazy chunks (Nether), so rejected draws stay free. Falls back
+// to a coarse deterministic sweep when random draws run dry.
+export function pickScatterSpawns(total, half, probe, rand) {
+  const spots = [];
+  const sep2 = SCATTER_SEP * SCATTER_SEP;
+  const separated = (bx, bz) => !spots.some(
+    (s) => (s.x - (bx + 0.5)) ** 2 + (s.z - (bz + 0.5)) ** 2 < sep2);
+  const trySpot = (bx, bz) => {
+    if (!separated(bx, bz)) return false;
+    const spot = probe(bx, bz);
+    if (!spot) return false;
+    spots.push({ x: bx + 0.5, z: bz + 0.5, ...spot });
+    return true;
+  };
+  const span = 2 * half + 1;
+  for (let t = 0; t < Math.max(1000, total * 80) && spots.length < total; t++) {
+    trySpot(Math.floor(rand() * span) - half, Math.floor(rand() * span) - half);
+  }
+  for (let bx = -half; bx <= half && spots.length < total; bx += 2) {
+    for (let bz = -half; bz <= half && spots.length < total; bz += 2) trySpot(bx, bz);
+  }
+  return spots;
 }
 
 // Buoyancy target: 2/3 of the body above the liquid surface.

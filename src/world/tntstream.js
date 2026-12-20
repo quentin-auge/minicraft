@@ -363,6 +363,54 @@ function scanCloudTop(rec) {
   return null;
 }
 
+// Random standable top on a placed cloud, for scatter spawns: sample
+// columns inside the cloud radius and take a TNT/MEGA cell with two air
+// cells above (the scanCloudTop footing rule, at a random spot).
+function randomCloudTop(rec, rand) {
+  const r = Math.max(1, Math.floor(rec.r ?? 4));
+  for (let t = 0; t < 24; t++) {
+    const x = rec.cx + Math.round((rand() * 2 - 1) * r);
+    const z = rec.cz + Math.round((rand() * 2 - 1) * r);
+    for (let y = rec.cy + r; y >= rec.cy - r; y--) {
+      const id = getBlock(x, y, z);
+      if (id !== TNT && id !== MEGA_TNT) continue;
+      if (getBlock(x, y + 1, z) === 0 && getBlock(x, y + 2, z) === 0) return { x, y, z };
+      break; // only the column's topmost cloud cell can stand a mob
+    }
+  }
+  return null;
+}
+
+// Scatter spots for wild herds (TEMP): up to `total` feet positions on
+// clouds around the origin cell, walking the same nearest-first offsets
+// as the boot prefill. Each used cell is pinned so its cloud never
+// evicts from under a standing mob within the visit.
+export function scatterTops(total, rand = Math.random) {
+  const out = [];
+  const taken = (x, y, z) => out.some(
+    (s) => (s.x - x) ** 2 + (s.y - y) ** 2 + (s.z - z) ** 2 < 36);
+  for (const [dx, dy, dz, len] of OFFSETS) {
+    if (len > 8 || out.length >= total) break;
+    ensureTntCell(dx, 1 + dy, dz, null);
+    const rec = resident.get(cellKey(dx, 1 + dy, dz));
+    if (!rec || rec.hole) continue;
+    // One guaranteed top, then one random top: ~2 mobs per cloud spreads
+    // the herd over the prefilled neighborhood before generating farther.
+    const s = scanCloudTop(rec);
+    if (s && !taken(s.x + 0.5, s.y + 1, s.z + 0.5)) {
+      pinned.add(cellKey(dx, 1 + dy, dz));
+      out.push({ x: s.x + 0.5, y: s.y + 1, z: s.z + 0.5 });
+    }
+    if (out.length >= total) break;
+    const r2 = randomCloudTop(rec, rand);
+    if (r2 && !taken(r2.x + 0.5, r2.y + 1, r2.z + 0.5)) {
+      pinned.add(cellKey(dx, 1 + dy, dz));
+      out.push({ x: r2.x + 0.5, y: r2.y + 1, z: r2.z + 0.5 });
+    }
+  }
+  return out;
+}
+
 // Spawn: the origin cell (0,1,0) usually holds a normal cloud (its own
 // super-cell is mega-free and neighbours usually clear it), but on unlucky
 // seeds a nearby mega holes it — so hunt expanding cell offsets for the
