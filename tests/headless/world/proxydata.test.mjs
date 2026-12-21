@@ -2,7 +2,7 @@
 // rim stack, shoreline-true lakes, analytic dome; deterministic, bounded.
 import assert from "node:assert/strict";
 import {
-  buildProxyData, bodyDiscLoop, CAP_SEGMENTS, DOME_TINT, LAKE_SEGMENTS, SKIRT_DROP, isLakeCol,
+  buildProxyData, bodyDiscLoop, CAP_SEGMENTS, DOME_INSET, DOME_TINT, LAKE_SEGMENTS, SKIRT_DROP, isLakeCol,
 } from "../../../src/world/proxydata.js";
 import { bodySpecs, setPlanetSeed } from "../../../src/world/planets.js";
 import { bodyLakeParams } from "../../../src/world/moon.js";
@@ -188,13 +188,48 @@ function trisAt(out, yTest) {
       assert.ok((Math.abs(dx) === 1 && dz === 0) || (dx === 0 && Math.abs(dz) === 1), "unit edge");
     }
   }
-  // Dome reaches the pole.
+  // Dome reaches the (inset) pole.
   let botY = Infinity;
   for (let i = 1; i < d.dome.positions.length; i += 3) {
     const y = d.dome.positions[i];
     if (y < botY) botY = y;
   }
-  assert.ok(Math.abs(botY - (p0.top - p0.r)) < 0.01, `dome reaches the pole (${botY})`);
+  assert.ok(Math.abs(botY - (p0.top - (p0.r - DOME_INSET))) < 0.01, `dome reaches the pole (${botY})`);
+  // Regression: the inset dome must never protrude below the voxel
+  // staircase, or it slices blocks hung under the underside during the
+  // cover/crossfades. Per column: at the cell corner nearest the axis
+  // (where the sphere rides lowest) the inset sphere depth
+  // √((R−inset)²−d²min) must not exceed the column's staircase depth
+  // max(⌊√(R²−d²)⌋, thick−1) — chords between ring vertices lie inside
+  // the sphere, so the surface is covered by the same inequality. Also
+  // every emitted dome vertex sits at or above its own column's
+  // staircase bottom face.
+  {
+    const R = p0.r, RD = R - DOME_INSET, thick = p0.thick ?? 5;
+    for (let dx = -R; dx <= R; dx++) {
+      for (let dz = -R; dz <= R; dz++) {
+        const dc2 = dx * dx + dz * dz;
+        if (dc2 > R * R) continue;
+        const depth = Math.max(Math.floor(Math.sqrt(R * R - dc2)), thick - 1);
+        const oxMin = dx > 0 ? dx : dx + 1 < 0 ? -(dx + 1) : 0;
+        const ozMin = dz > 0 ? dz : dz + 1 < 0 ? -(dz + 1) : 0;
+        const dmin2 = oxMin * oxMin + ozMin * ozMin;
+        if (dmin2 >= RD * RD) continue;
+        const sphereDepth = Math.sqrt(RD * RD - dmin2);
+        assert.ok(sphereDepth <= depth + 1e-9,
+          `dome inside staircase at (${dx},${dz}): ${sphereDepth.toFixed(3)} <= ${depth}`);
+      }
+    }
+    for (let i = 0; i < d.dome.positions.length; i += 3) {
+      const ox = Math.floor(d.dome.positions[i]) - p0.cx;
+      const oz = Math.floor(d.dome.positions[i + 2]) - p0.cz;
+      const dc2 = ox * ox + oz * oz;
+      if (dc2 > R * R) continue;
+      const depth = Math.max(Math.floor(Math.sqrt(R * R - dc2)), thick - 1);
+      assert.ok(d.dome.positions[i + 1] >= p0.top - depth - 1e-6,
+        `dome vertex above staircase bottom at (${ox},${oz})`);
+    }
+  }
   // Horizontal bounds: rock within the footprint's outer corners (the
   // min-corner columns extend one block past the radius on the + sides);
   // dome stays inside the analytic radius.
@@ -278,8 +313,8 @@ function trisAt(out, yTest) {
   // column pierces the shell in the voxels (generateBodyLakes rewrites the
   // whole column down to base − floor(√(R²−d2))), so the proxy must cover
   // every column of the isLakeCol mask with a water quad — corner heights
-  // hug the analytic dome (dome-depth class, within the approved ≤1-block
-  // staircase deviation) — and nothing else below the cap.
+  // hug the inset analytic dome (same surface as the rock dome, so the
+  // quads seal against it) — and nothing else below the cap.
   {
     const lakes = bodyLakeParams(p0, 7);
     const wtris = [];
@@ -305,12 +340,12 @@ function trisAt(out, yTest) {
           cols++;
           const x = L.cx + dx, z = L.cz + dz;
           const ox = x - p0.cx, oz = z - p0.cz;
-          const h = Math.floor(Math.sqrt(p0.r * p0.r - ox * ox - oz * oz));
-          // The column's quad: covered in XZ, heights in the dome-depth
-          // class (analytic dome minus the 0.06 dip, so within 1.5 of the
-          // voxel staircase bottom).
-          const local = wtris.filter((w) =>
-            w.y >= p0.top - h - 2 && w.y <= p0.top - h + 0.5);
+          const RD = p0.r - DOME_INSET;
+          const expectedY = p0.top - Math.sqrt(Math.max(0, RD * RD - ox * ox - oz * oz)) - 0.06;
+          // The column's quad: covered in XZ, first-vertex height at the
+          // inset analytic dome minus the 0.06 dip (vertex 0 is the
+          // column's own min corner, where domeY is evaluated exactly).
+          const local = wtris.filter((w) => Math.abs(w.y - expectedY) < 0.01);
           const covered = triCovered(x + 0.5, z + 0.5, local.map((w) => w.t));
           if (covered) hit++;
         }

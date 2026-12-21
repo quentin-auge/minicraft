@@ -556,6 +556,14 @@ export function bodyRepickBudget(t) {
   return Math.ceil((t + 512) * 2);
 }
 
+// Point inside a body volume (tight cylinder × slab): the one containment
+// test, shared by the ray pick's embedded-origin skip and the chain
+// sweep's inner-skin side read.
+export function bodyContainsPoint(b, px, py, pz) {
+  const dx = px - b.cx, dz = pz - b.cz;
+  return dx * dx + dz * dz <= b.r * b.r && py >= b.bottom && py <= b.top;
+}
+
 // Ray vs body cylinders: the nearest body volume the normalized ray enters
 // within maxDist. The entry cell seeds a geometric grapple target (and the
 // highlight) long before voxels stream; the caller builds the body, then
@@ -571,7 +579,7 @@ export function rayBodyHit(origin, dir, maxDist = Infinity, seed = activeSeed) {
     const ox = origin.x - b.cx, oz = origin.z - b.cz;
     // Embedded origin (inside the tight volume): skip — the eye never sits
     // in solid, and a stuck-inside ray must not self-latch at t=0.
-    if (ox * ox + oz * oz <= b.r * b.r && origin.y >= b.bottom && origin.y <= b.top) continue;
+    if (bodyContainsPoint(b, origin.x, origin.y, origin.z)) continue;
     const dx = dir.x, dz = dir.z;
     // XZ ray vs disc (entry/exit distances along the ray).
     const aa = dx * dx + dz * dz;

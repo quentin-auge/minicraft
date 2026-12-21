@@ -8,9 +8,12 @@
 // and voxels share one silhouette with zero slivers; the boundary wall (the
 // 5-block slab sides the voxels expose at the rim) and a 1-block shoulder
 // ring down to the dome make the rim stack match the voxel wall→sphere
-// silhouette. The dome is the analytic hemisphere the voxels staircase
-// (≤1.4 voxel deviation, sub-pixel at swap range) with smooth per-vertex
-// normals, so it shades as one surface instead of facet rings. Underside
+// silhouette. The dome is the analytic hemisphere the voxels staircase,
+// inset by DOME_INSET so it never protrudes past the voxel staircase: a
+// block layer hung under the underside stays whole during the cover and
+// the crossfades (the un-inset dome intersected those cubes and sliced
+// them into shards). Deviation is inward-only and sub-pixel at swap
+// range; smooth per-vertex normals shade it as one surface. Underside
 // lake bottoms are per-column exact: every lake column pierces the voxel
 // shell down to its staircase height, so the proxy emits one down-facing
 // quad per column at exactly that height — the same mask, same heights,
@@ -43,6 +46,14 @@ const DOME_LAT = 24;
 // lighting (gradient preserved, unlike an emissive bump) — tuned by A/B
 // against real voxels.
 export const DOME_TINT = [1.33, 1.33, 1.33];
+// Inward inset of the analytic dome (full + lite): the dome sphere radius
+// is R − DOME_INSET, so every dome point sits inside the voxel solid the
+// staircase approximates (worst column needs >1 by the pole-adjacent
+// floor case; chords between ring vertices lie even deeper). Placed
+// blocks outside the staircase therefore always win depth over the dome
+// instead of being intersected by it. The silhouette cost (≤2 blocks at
+// the rim band, less elsewhere) is sub-pixel at the swap ranges.
+export const DOME_INSET = 2;
 
 // Voxel-true lake rim: the voxel shoreline lives on the integer lattice
 // (isLakeCol is per column), so the proxy rim follows block edges, not a
@@ -209,18 +220,21 @@ export function buildProxyData(spec, seed) {
   }
   // Boundary loop: the footprint silhouette the wall and shoulder hang on.
   const loop = bodyDiscLoop(spec);
-  // Dome underside: analytic hemisphere starting at the slab bottom
-  // (t0 = asin(thick/R), ring radius R·cos t0 at y = base−thick), so the
-  // shoulder ring closes the wall→sphere step exactly. UVs run at the
-  // voxel texel density (one full texture per block: u = arc blocks, v =
-  // depth blocks), exactly like the voxel box faces — the tilt normal map
-  // compensates with its own 1/16 repeat to keep one facet per block.
-  // The pole is a planar-UV fan (no cylindrical pinch under the eye).
-  const t0 = Math.asin(Math.min(1, thick / R));
-  const domeUv = (p, t) => [(p / (Math.PI * 2)) * (Math.PI * 2 * R), ((t - t0) * R)];
+  // Dome underside: analytic hemisphere of radius RD = R − DOME_INSET
+  // starting at the slab bottom (t0 = asin(thick/RD), ring radius
+  // RD·cos t0 at y = base−thick), so the shoulder ring closes the
+  // wall→sphere step exactly and the dome never protrudes past the voxel
+  // staircase (see DOME_INSET). UVs run at the voxel texel density (one
+  // full texture per block: u = arc blocks, v = depth blocks), exactly
+  // like the voxel box faces — the tilt normal map compensates with its
+  // own 1/16 repeat to keep one facet per block. The pole is a
+  // planar-UV fan (no cylindrical pinch under the eye).
+  const RD = Math.max(1, R - DOME_INSET);
+  const t0 = Math.asin(Math.min(1, thick / RD));
+  const domeUv = (p, t) => [(p / (Math.PI * 2)) * (Math.PI * 2 * RD), ((t - t0) * RD)];
   const ring = (t, p) => {
     const cp = Math.cos(t);
-    return [spec.cx + R * cp * Math.cos(p), base - R * Math.sin(t), spec.cz + R * cp * Math.sin(p)];
+    return [spec.cx + RD * cp * Math.cos(p), base - RD * Math.sin(t), spec.cz + RD * cp * Math.sin(p)];
   };
   const nrm = (t, p) => [Math.cos(t) * Math.cos(p), -Math.sin(t), Math.cos(t) * Math.sin(p)];
   const tPole = t0 + ((Math.PI / 2 - t0) * (DOME_LAT - 1)) / DOME_LAT;
@@ -251,7 +265,7 @@ export function buildProxyData(spec, seed) {
   // are the ring formula verbatim, so the fan edge matches the last quad
   // row exactly (no T-junction slits).
   {
-    const P0 = [spec.cx, base - R, spec.cz];
+    const P0 = [spec.cx, base - RD, spec.cz];
     for (let lo = 0; lo < DOME_LON; lo++) {
       const p0 = (lo / DOME_LON) * Math.PI * 2;
       const p1 = ((lo + 1) / DOME_LON) * Math.PI * 2;
@@ -278,8 +292,8 @@ export function buildProxyData(spec, seed) {
     const seen = new Set();
     const domeY = (px, pz) => {
       const dx = px - spec.cx, dz = pz - spec.cz;
-      const d2 = Math.min(R * R, dx * dx + dz * dz);
-      return base - Math.sqrt(R * R - d2) - 0.06;
+      const d2 = Math.min(RD * RD, dx * dx + dz * dz);
+      return base - Math.sqrt(RD * RD - d2) - 0.06;
     };
     for (const { cx, cz, cr } of lakes) {
       for (let dx = -cr - 1; dx <= cr + 1; dx++) {
@@ -463,18 +477,19 @@ export function buildLiteRock(R, thick = 5) {
   return out;
 }
 
-// Dome blob: the same analytic hemisphere as the full dome (same ring and
-// normal formulas, same tint), fewer segments. Local coords: y = 0 at the
-// cap plane, so y = −1 − R·sin t matches the full dome exactly.
+// Dome blob: the same inset analytic hemisphere as the full dome (same
+// ring and normal formulas, same tint), fewer segments. Local coords:
+// y = 0 at the cap plane, so y = −1 − RD·sin t matches the full dome.
 export function buildLiteDome(R, thick = 5) {
   const out = liteBucket();
-  const t0 = Math.asin(Math.min(1, thick / R));
+  const RD = Math.max(1, R - DOME_INSET);
+  const t0 = Math.asin(Math.min(1, thick / RD));
   const ring = (t, p) => {
     const cp = Math.cos(t);
-    return [R * cp * Math.cos(p), -1 - R * Math.sin(t), R * cp * Math.sin(p)];
+    return [RD * cp * Math.cos(p), -1 - RD * Math.sin(t), RD * cp * Math.sin(p)];
   };
   const nrm = (t, p) => [Math.cos(t) * Math.cos(p), -Math.sin(t), Math.cos(t) * Math.sin(p)];
-  const domeUv = (p, t) => [(p / (Math.PI * 2)) * (Math.PI * 2 * R), ((t - t0) * R)];
+  const domeUv = (p, t) => [(p / (Math.PI * 2)) * (Math.PI * 2 * RD), ((t - t0) * RD)];
   const LON = LITE_DOME_LON, LAT = LITE_DOME_LAT;
   for (let la = 0; la < LAT - 1; la++) {
     const ta = t0 + ((Math.PI / 2 - t0) * la) / LAT;
@@ -491,7 +506,7 @@ export function buildLiteDome(R, thick = 5) {
   }
   {
     const tPole = t0 + ((Math.PI / 2 - t0) * (LAT - 1)) / LAT;
-    const P0 = [0, -1 - R, 0];
+    const P0 = [0, -1 - RD, 0];
     for (let lo = 0; lo < LON; lo++) {
       const p0 = (lo / LON) * Math.PI * 2, p1 = ((lo + 1) / LON) * Math.PI * 2;
       const R0 = ring(tPole, p0), R1 = ring(tPole, p1);

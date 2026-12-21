@@ -1347,6 +1347,10 @@ export function streamChunks(px, pz, eyeY = TERRAIN_REF_Y, fogFar = Infinity) {
   // replacement streams in, and high flight never exposes an eviction.
   for (const ck of [...chunkMeshes.keys()]) {
     if (keepLoose.has(ck) || pinnedChunks.has(ck)) continue;
+    // A chunk the celestial queue is converging for a body must not be
+    // evicted out from under the LOD decide that is covering it (the
+    // dispose→cover cycle sliced face-hung layers under the old dome).
+    if (celestialPending.has(ck)) continue;
     const [wx, wz] = parseChunkKey(ck);
     if (chunkDist3(px, eyeY, pz, wx, wz) <= fogFar + DISPOSE_MARGIN) continue;
     disposeChunk(ck);

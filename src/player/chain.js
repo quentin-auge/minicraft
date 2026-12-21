@@ -6,7 +6,7 @@
 // camera), so the headless harness drives the real sweep with node direct.
 import { AIR, isLiquid, effectiveLiquidAnchor } from "../core/blocks.js";
 import { lineStep } from "../core/gridwalk.js";
-import { planetBodyAtPlaced, bodyReady, activeBodySeed, rayBodyHit, CELESTIAL_FADE_Y, MOON_R } from "../world/planets.js";
+import { planetBodyAtPlaced, bodyReady, activeBodySeed, rayBodyHit, bodyContainsPoint, CELESTIAL_FADE_Y, MOON_R } from "../world/planets.js";
 import { isBodyLakeCol, bodyCellSolid, projectSurfaceTarget, MOON_THICK, MOON_SURFACE_Y } from "../world/moon.js";
 
 // Minimal direction vector (camera-compatible: getWorldDirection only needs
@@ -160,6 +160,9 @@ export function createChainState() {
     digHasPrev: false,
     digPrevDir: new V3(0, 0, -1),
     digPrevEye: new V3(),
+    eye: null, // the shared sweep eye (_sEye scratch, lerped per sample by
+    // the sweeps): the one eye-side read for skin gates and dig hugs, so
+    // internals read s.eye instead of threading an eye parameter
   };
 }
 
@@ -352,16 +355,22 @@ function sweepTarget(hit) {
 // project: the raw cell sits under the shell or off-disc, and walking at it
 // dives the stroke into the void behind the surface. An unprojectable graze
 // (off-disc, lake well) lifts the pen instead of dotting the void. A
-// descending ray onto open-topped ground paints the top it sees, not the
-// side the grid walk entered through: at grazing incidence the DDA face is a
-// side face while the visible surface is the cap above, and painting the side
-// cell buries the line (or jumps columns) instead of covering the row.
+// descending ray onto a side face paints beside the block (exactly where
+// a punctual click lands) — unless the stroke already stands above the
+// hit block (tipY > hit.y: a top surface in progress, rim/terrain-top
+// grazing), where the cell above is the same surface's continuation and
+// the lift keeps the walk on it. Without the tip gate the lift painted
+// both faces of a placed row swept laterally (tip level with the row).
 // Corner-clipped voxel picks lift along the face normal to the first open
 // cell: a grazing ray can enter a stair column below its top, leaving the
 // face cell inside the same skin, and the walk would then aim back into rock
 // it already stands on. The lift stops at this hold's own paint instead of
 // climbing past it: a ray re-hitting the fresh stroke must traverse the own
 // cell (handled below), never stack a new block on top of it.
+// The top-lift rule above, as one predicate.
+function topLiftApplies(s, hit, dir) {
+  return (hit.face[0] || hit.face[2]) && dir && dir.y < 0 && s && s.chainTip && s.chainTip[1] > hit.y;
+}
 function paintCellOf(r, ctx, s, dir) {
   if (r.hit !== undefined) {
     if (r.hit.id === AIR) {
@@ -370,7 +379,7 @@ function paintCellOf(r, ctx, s, dir) {
       return { lift: true };
     }
     const f = r.hit.face;
-    if ((f[0] || f[2]) && dir && dir.y < 0 && ctx) {
+    if (ctx && topLiftApplies(s, r.hit, dir)) {
       const ax = r.hit.x, ay = r.hit.y + 1, az = r.hit.z;
       const aid = ctx.getBlock(ax, ay, az);
       if (aid === AIR || isLiquid(aid)) return { x: ax, y: ay, z: az, hit: r.hit };
@@ -443,7 +452,7 @@ function repairStep(s, ctx, cur, to) {
         if (!ownedHere) {
           if (!sweepPaintable(s, ctx, cx, cy, cz)) continue;
           const pb = planetBodyAtPlaced(cx, cy, cz);
-          if (pb && cy < pb.top - (pb.thick ?? MOON_THICK) && !touchesExterior(ctx, pb, cx, cy, cz)) continue;
+          if (pb && cy < pb.top - (pb.thick ?? MOON_THICK) && !touchesSkin(s, ctx, pb, cx, cy, cz)) continue;
         }
         let perp = 0;
         if (len2 > 1e-9) {
@@ -472,33 +481,76 @@ function walkNext(cur, to) {
   if (cur[0] === to[0] && cur[1] === to[1] && cur[2] === to[2]) return null;
   return lineStep(cur[0], cur[1], cur[2], to[0] - cur[0], to[1] - cur[1], to[2] - cur[2]);
 }
-// Dig climbs rugged relief straight up for the skin (bounded: gaps and
-// sheer walls past the bound stop the stroke instead of bridging them).
-function hugUpDig(s, ctx, x, y, z) {
+// Open-side normal at a cell: summed direction away from solid
+// neighbours, unit length, up by default on neighbourless ground. The one
+// normal source — paint exempts this hold's own paint, dig exempts
+// nothing. Single source for the stay-on-surface gates and the dig
+// skin-facing read, so every consumer shares one orientation.
+function cellNormal(ctx, x, y, z, exempt) {
+  let nx = 0, ny = 0, nz = 0;
+  for (const [dx, dy, dz] of _supDirs) {
+    const ax = x + dx, ay = y + dy, az = z + dz;
+    const id = ctx.getBlock(ax, ay, az);
+    if (id !== AIR && !isLiquid(id) && !(exempt && exempt.has(ax + "," + ay + "," + az))) {
+      nx -= dx; ny -= dy; nz -= dz;
+    }
+  }
+  const len = Math.hypot(nx, ny, nz);
+  if (len > 1e-9) { nx /= len; ny /= len; nz /= len; } else ny = 1;
+  return [nx, ny, nz];
+}
+// Signed dominant axis from a cell toward the eye — the one "eye side"
+// rule: hugs run along it, the dig skin-facing read tests the neighbour
+// through it. Up when no eye is known (exterior-top default).
+function eyeAxis(eye, x, y, z) {
+  if (!eye) return [0, 1, 0];
+  const ex = eye.x - (x + 0.5), ey = eye.y - (y + 0.5), ez = eye.z - (z + 0.5);
+  const ax = Math.abs(ex), ay = Math.abs(ey), az = Math.abs(ez);
+  if (ay >= ax && ay >= az) return [0, ey >= 0 ? 1 : -1, 0];
+  if (ax >= az) return [ex >= 0 ? 1 : -1, 0, 0];
+  return [0, 0, ez >= 0 ? 1 : -1];
+}
+// Dig hug along one axis (bounded: gaps and sheer walls past the bound
+// stop the stroke instead of bridging them). Rock-start (throughAir
+// false): first air cell, or the first rock whose far side along the axis
+// is open — capped rock is interior even when a dug neighbour makes it
+// "surface", so keep hugging to the true skin that way instead of
+// breaking rock under an intact cap. Air-start (throughAir true): dive
+// through air to the first surface rock; pure void returns null and the
+// walk traverses the air toward the target instead.
+function hugAlong(ctx, x, y, z, dx, dy, dz, throughAir) {
   for (let i = 1; i <= 4; i++) {
-    const c = [x, y + i, z];
-    if (ctx.getBlock(c[0], c[1], c[2]) === AIR) return c;
-    // Capped rock is interior even when a dug neighbour makes it
-    // "surface": keep climbing to the true top instead of breaking rock
-    // under an intact cap (which strands the skin above the stroke).
-    const cap = ctx.getBlock(c[0], c[1] + 1, c[2]);
+    const c = [x + dx * i, y + dy * i, z + dz * i];
+    if (throughAir && ctx.isOob && ctx.isOob(c[0], c[1], c[2])) return null;
+    const id = ctx.getBlock(c[0], c[1], c[2]);
+    if (throughAir) {
+      if (id === AIR) continue;
+      return walkIsSurface(ctx, c[0], c[1], c[2]) ? c : null;
+    }
+    if (id === AIR) return c;
+    const cap = ctx.getBlock(c[0] + dx, c[1] + dy, c[2] + dz);
     if (cap !== AIR && !isLiquid(cap)) continue;
     if (walkIsSurface(ctx, c[0], c[1], c[2])) return c;
   }
   return null;
 }
-// Descent mirror for dig: dropping relief dives for the skin within the
-// bound so downhill breaks stay continuous; pure void returns null and the
-// walk traverses the air toward the target instead.
-function hugDownDig(s, ctx, x, y, z) {
-  for (let i = 1; i <= 4; i++) {
-    const c = [x, y - i, z];
-    if (ctx.isOob(c[0], c[1], c[2])) return null;
-    if (ctx.getBlock(c[0], c[1], c[2]) === AIR) continue;
-    if (walkIsSurface(ctx, c[0], c[1], c[2])) return c;
-    return null;
-  }
-  return null;
+// True when the cell's open side faces the eye: the neighbour toward the
+// eye along the dominant eye axis is open and the normal points eye-side
+// at all. An interior ceiling/wall skin (open side toward the cavity)
+// reads capped under the +y rule below, but it IS the skin from in here —
+// break it directly instead of hugging through the shell. Exterior
+// capped rock under an intact cap keeps the hug: the neighbour toward an
+// eye overhead is the cap rock itself, never open. (No dot threshold:
+// staircase skin normals tilt with already-broken tangent neighbours.)
+function skinFacesEye(ctx, eye, x, y, z) {
+  if (!eye || !walkIsSurface(ctx, x, y, z)) return false;
+  const a = eyeAxis(eye, x, y, z);
+  const open = ctx.getBlock(x + a[0], y + a[1], z + a[2]);
+  if (open !== AIR && !isLiquid(open)) return false;
+  const n = cellNormal(ctx, x, y, z, null);
+  const ex = eye.x - (x + 0.5), ey = eye.y - (y + 0.5), ez = eye.z - (z + 0.5);
+  const len = Math.hypot(ex, ey, ez) || 1;
+  return (n[0] * ex + n[1] * ey + n[2] * ez) / len > 0;
 }
 // A dig-walk cell must be a surface cell (open neighbour): the straight walk
 // between two surface samples can cross the body interior, and breaking
@@ -617,12 +669,13 @@ function walkPaintTo(s, ctx, id, seen, touched, cur, to) {
         return { cur, stranded: true };
       }
     }
-    // Below the cap floor the skin must touch the outside: chords dipping
-    // under the shell reach interior hollows, and painting them would leave
+    // Below the cap floor the skin must touch the stroke's side (outside,
+    // or the inner shell from inside the cavity): chords dipping under
+    // the shell reach interior hollows, and painting them would leave
     // blocks inside the body.
     {
       const pb = planetBodyAtPlaced(nx[0], nx[1], nx[2]);
-      if (pb && nx[1] < pb.top - (pb.thick ?? MOON_THICK) && !touchesExterior(ctx, pb, nx[0], nx[1], nx[2])) {
+      if (pb && nx[1] < pb.top - (pb.thick ?? MOON_THICK) && !touchesSkin(s, ctx, pb, nx[0], nx[1], nx[2])) {
         seen.add(k);
         return { cur, stranded: true };
       }
@@ -648,9 +701,30 @@ function walkPaintTo(s, ctx, id, seen, touched, cur, to) {
   return { cur, stranded: false };
 }
 
+// Skin touch, side-aware: the below-cap veto must read the surface the
+// stroke actually stands on. An eye outside the body reads the exterior
+// (touchesExterior below); an eye inside the hollow cavity reads the inner
+// skin band instead — every cardinal ray from an inner-skin cell dies in
+// the shell, so the exterior test vetoed the whole concave interior. The
+// band is pure spec geometry (sphere centre at the cap plane, as in the
+// generators): the cap-underside strip, or a radial distance within a few
+// cells of the inner shell — cavity chords sagging deeper still strand.
+// Slack of the inner band in cells: the cap-underside strip below the
+// slab and the radial margin inside the inner shell read as one band.
+const INNER_SLACK = 3;
+function touchesSkin(s, ctx, b, x, y, z) {
+  const eye = s.eye;
+  if (!eye || !bodyContainsPoint(b, eye.x, eye.y, eye.z)) return touchesExterior(ctx, b, x, y, z);
+  const R = b.r ?? MOON_R, thick = b.thick ?? MOON_THICK, top = b.top;
+  if (y > top - thick - INNER_SLACK && y <= top - thick) return true;
+  const dx = x - b.cx, dy = top - y, dz = z - b.cz;
+  const inner = R - thick - INNER_SLACK;
+  return dx * dx + dy * dy + dz * dz >= inner * inner;
+}
+
 // Exterior touch: does an air pocket around (x,y,z) reach outside the body?
 // Interior hollows (chords dipping under the shell, lake-shaft neighbours)
-// never paint: only skin touching the outside does. Six axis rays through
+// never paint from outside: only skin touching the outside does. Six axis rays through
 // air or liquid (up to 128 each, solids block): liquids are transparent like
 // air, so a lake bottom reaches the outside up its water column while sealed
 // hollows exhaust every ray. Dome/wall paint and quarry shafts exit straight
@@ -681,7 +755,7 @@ function seedStrokeCell(s, ctx, id, seen, touched, cx, cy, cz) {
   if (seen.has(k) || s.paintPlacedCells.has(k)) return true;
   seen.add(k);
   const fb = planetBodyAtPlaced(cx, cy, cz);
-  if (fb && cy < fb.top - (fb.thick ?? MOON_THICK) && !touchesExterior(ctx, fb, cx, cy, cz)) return true;
+  if (fb && cy < fb.top - (fb.thick ?? MOON_THICK) && !touchesSkin(s, ctx, fb, cx, cy, cz)) return true;
   if ((s.walkBudget ?? 0) <= 0) {
     s.paintDone = false;
     return false;
@@ -707,40 +781,14 @@ function frontierJumped(a, b, cap) {
   return Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]) > cap;
 }
 
-// Support normal at a paint cell: the summed support direction (away from
-// the neighbouring rock, own paint excluded like everywhere else), unit
-// length, up by default on supportless ground. Single source for the exit
-// gate and the fresh-segment guard, so both read the same orientation.
-function supportNormal(s, ctx, x, y, z) {
-  let nx = 0, ny = 0, nz = 0;
-  for (const [dx, dy, dz] of _supDirs) {
-    const ax = x + dx, ay = y + dy, az = z + dz;
-    const id = ctx.getBlock(ax, ay, az);
-    if (id !== AIR && !isLiquid(id) && !s.paintPlacedCells.has(ax + "," + ay + "," + az)) {
-      nx -= dx;
-      ny -= dy;
-      nz -= dz;
-    }
-  }
-  const len = Math.hypot(nx, ny, nz);
-  if (len > 1e-9) {
-    nx /= len;
-    ny /= len;
-    nz /= len;
-  } else {
-    ny = 1;
-  }
-  return [nx, ny, nz];
-}
-
 // Surface turn between two paint cells: true once their support normals
 // open past surfaceTurnDot. Rounded corners (wall-to-corner-to-floor, 45°
 // steps) stay on the surface; an orthogonal wall-to-floor jump (trunk flank
 // to soil) leaves it. Supportless cells read up, so voxel-built turns are
 // the only ones that ever fire — analytic celestial cells never turn.
 function surfaceTurned(s, ctx, from, to) {
-  const a = supportNormal(s, ctx, from[0], from[1], from[2]);
-  const b = supportNormal(s, ctx, to[0], to[1], to[2]);
+  const a = cellNormal(ctx, from[0], from[1], from[2], s.paintPlacedCells);
+  const b = cellNormal(ctx, to[0], to[1], to[2], s.paintPlacedCells);
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < CHAIN_SPEC.surfaceTurnDot;
 }
 
@@ -750,12 +798,13 @@ function surfaceTurned(s, ctx, from, to) {
 // normal (canopy→ground, rim→wall below), no matter how small the mouse
 // motion was.
 function normalJumped(s, ctx, from, to, cap) {
-  const n = supportNormal(s, ctx, from[0], from[1], from[2]);
+  const n = cellNormal(ctx, from[0], from[1], from[2], s.paintPlacedCells);
   const comp = Math.abs((to[0] - from[0]) * n[0] + (to[1] - from[1]) * n[1] + (to[2] - from[2]) * n[2]);
   return comp > cap;
 }
 
 export function paintSweep(s, id, ctx) {
+  s.eye = _sEye;
   const touched = [];
   ctx.camera.getWorldDirection(_dir);
   _eye.copy(ctx.camera.position);
@@ -1136,7 +1185,7 @@ function walkDigTo(s, ctx, seen, touched, cur, to) {
     // Dropping relief dives for the skin so downhill breaks stay
     // continuous; pure void traverses toward the target instead.
     if (ctx.getBlock(nx[0], nx[1], nx[2]) === AIR) {
-      const d = hugDownDig(s, ctx, nx[0], nx[1], nx[2]);
+      const d = hugAlong(ctx, nx[0], nx[1], nx[2], 0, -1, 0, true);
       if (d && !(d[0] === cur[0] && d[1] === cur[1] && d[2] === cur[2])) {
         nx = d;
       }
@@ -1147,8 +1196,12 @@ function walkDigTo(s, ctx, seen, touched, cur, to) {
     if (nid !== AIR && !isLiquid(nid)) {
       const above = ctx.getBlock(nx[0], nx[1] + 1, nx[2]);
       const capped = above !== AIR && !isLiquid(above);
-      if (capped || !walkIsSurface(ctx, nx[0], nx[1], nx[2])) {
-        const h = hugUpDig(s, ctx, nx[0], nx[1], nx[2]);
+      // Hug unless the skin is already eye-facing (then break it directly).
+      const needsHug = (capped || !walkIsSurface(ctx, nx[0], nx[1], nx[2])) &&
+        !(capped && skinFacesEye(ctx, s.eye, nx[0], nx[1], nx[2]));
+      if (needsHug) {
+        const ha = eyeAxis(s.eye, nx[0], nx[1], nx[2]);
+        const h = hugAlong(ctx, nx[0], nx[1], nx[2], ha[0], ha[1], ha[2], false);
         if (h && !(h[0] === cur[0] && h[1] === cur[1] && h[2] === cur[2])) {
           nx = h;
         } else {
@@ -1194,6 +1247,7 @@ function walkDigTo(s, ctx, seen, touched, cur, to) {
 }
 
 export function digSweep(s, ctx) {
+  s.eye = _sEye;
   const touched = [];
   ctx.camera.getWorldDirection(_dir);
   _eye.copy(ctx.camera.position);
@@ -1269,7 +1323,8 @@ export function digSweep(s, ctx) {
       // skin, or seeds the walk inside it like below — never tunnels a break.
       const fid = ctx.getBlock(cx, cy, cz);
       if (fid !== AIR && !walkIsSurface(ctx, cx, cy, cz)) {
-        const h = hugUpDig(s, ctx, cx, cy, cz);
+        const ha = eyeAxis(s.eye, cx, cy, cz);
+        const h = hugAlong(ctx, cx, cy, cz, ha[0], ha[1], ha[2], false);
         if (h) {
           cx = h[0];
           cy = h[1];

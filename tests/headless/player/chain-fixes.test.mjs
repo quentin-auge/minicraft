@@ -11,8 +11,9 @@ import {
 } from "../../../src/player/edit.js";
 import { outOfWorld } from "../../../src/core/store.js";
 import {
-  createChainState, chainPressLeft, chainSavePaintRay, chainNotePressPlace,
-  tickChain, paintSweep, CHAIN_SPEC,
+  createChainState, chainPressLeft, chainPressRight, chainSavePaintRay, chainSaveDigRay,
+  chainAnchorPush, chainNotePressPlace,
+  tickChain, paintSweep, digSweep, CHAIN_SPEC,
 } from "../../../src/player/chain.js";
 
 setDimension("over");
@@ -520,4 +521,205 @@ function mkCtx(camera, hit) {
     assert.ok(linked || painted.length === 1, `no isolated dots at ${x},${y}`);
   }
   console.log("PASS chain-fixes rim-transition");
+}
+
+// 10. Interior hollow paint: the eye stands inside the built body's cavity
+// and sweeps the concave inner skin (bowl floor row). The stroke must paint
+// the inner skin end to end, single layer, nothing floated off into the
+// cavity, nothing buried in the shell.
+{
+  freshWorld();
+  const spec = bodySpecs(SEED)[1];
+  const base = spec.top, thick = spec.thick ?? 5;
+  generateBody(spec, SEED, setBlock, getBlock);
+  markBodyBuilt(SEED, spec.key);
+  const z = spec.cz;
+  const x0 = spec.cx - 30, x1 = spec.cx + 30;
+  const R = spec.r ?? 96, Ri = R - thick;
+  const innerRockTop = new Map();
+  for (let x = x0; x <= x1; x++) {
+    assert.equal(isBodyLakeCol(spec, SEED, x, z), false, `dry interior row at ${x}`);
+    let rockY = null;
+    for (let y = base - thick - 1; y >= spec.bottom; y--) {
+      if (getBlock(x, y, z) === spec.rock) { rockY = y; break; }
+    }
+    assert.ok(rockY !== null, `interior shell rock exists at ${x}`);
+    innerRockTop.set(x, rockY);
+  }
+  const eye = [spec.cx, base - thick - 40, z];
+  const { camera, aimAt } = makeCam(...eye);
+  const s = createChainState();
+  chainPressLeft(s, STONE);
+  aimAt(x0 + 0.5, innerRockTop.get(x0) + 0.5, z + 0.5);
+  chainSavePaintRay(s, camera);
+  let hit = updateTarget(camera, STONE);
+  assert.ok(hit, "tap pick resolves the inner skin");
+  const changed = placeAtSelection(STONE, camera.position.y);
+  assert.ok(changed && changed.length, "tap places on the inner skin");
+  chainNotePressPlace(s, changed[0][0], changed[0][1], changed[0][2]);
+  aimAt(x1 + 0.5, innerRockTop.get(x1) + 0.5, z + 0.5);
+  s.leftMoved = true;
+  s.leftEverMoved = true;
+  let guard = 60;
+  while (guard-- > 0) {
+    hit = updateTarget(camera, STONE);
+    s.leftMoved = true;
+    tickChain(s, 0.016, mkCtx(camera, hit));
+    if (s.paintDone) break;
+  }
+  assert.equal(s.paintDone, true, "interior sweep completes");
+  let painted = 0;
+  for (let x = x0; x <= x1; x++) {
+    const py = innerRockTop.get(x) + 1;
+    let near = 0;
+    for (let y = py - 1; y <= py + 1; y++) if (getBlock(x, y, z) === STONE) near++;
+    assert.ok(near >= 1, `interior skin paints at ${x}`);
+    painted += near;
+    for (let y = py + 2; y <= py + 6; y++) {
+      assert.notEqual(getBlock(x, y, z), STONE, `nothing floated off the skin at ${x},${y}`);
+    }
+  }
+  assert.ok(painted >= 55, `interior sweep paints a full trace (got ${painted})`);
+  // Every placed cell sits in the inner skin band (never a cavity chord).
+  for (let x = x0 - 2; x <= x1 + 2; x++) {
+    for (let y = spec.bottom; y <= base; y++) {
+      if (getBlock(x, y, z) !== STONE) continue;
+      const dx = x - spec.cx, dy = base - y, dz = z - spec.cz;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      const capBand = y > base - thick - 3 && y <= base - thick;
+      assert.ok(capBand || d2 >= (Ri - 3) * (Ri - 3), `paint on the inner band at ${x},${y}`);
+    }
+  }
+  console.log("PASS chain-fixes interior-paint");
+}
+
+// 11. Interior hollow dig: from inside the cavity, a dig sweep across the
+// concave ceiling (cap underside) breaks the skin cell by cell — one layer
+// only, the rock above untouched.
+{
+  freshWorld();
+  const spec = bodySpecs(SEED)[1];
+  const base = spec.top, thick = spec.thick ?? 5;
+  generateBody(spec, SEED, setBlock, getBlock);
+  markBodyBuilt(SEED, spec.key);
+  const z = spec.cz;
+  const ceilY = base - thick + 1;
+  const x0 = spec.cx - 20, x1 = spec.cx + 20;
+  for (let x = x0; x <= x1; x++) {
+    assert.equal(getBlock(x, ceilY, z), spec.rock, `ceiling skin rock at ${x}`);
+    assert.equal(getBlock(x, ceilY - 1, z), AIR, `cavity air under the ceiling at ${x}`);
+  }
+  const eye = [spec.cx, ceilY - 40, z];
+  const { camera, aimAt } = makeCam(...eye);
+  const s = createChainState();
+  chainPressRight(s);
+  breakBlockAt(x0, ceilY, z, { batch: true });
+  chainAnchorPush(s, x0, ceilY, z);
+  s.digLast = [x0, ceilY, z];
+  aimAt(x0 + 0.5, ceilY + 0.5, z + 0.5);
+  chainSaveDigRay(s, camera);
+  aimAt(x1 + 0.5, ceilY + 0.5, z + 0.5);
+  let guard = 60;
+  while (guard-- > 0) {
+    s.walkBudget = CHAIN_SPEC.sweepWalkPerTick;
+    s.walkSteps = 0;
+    const hit = updateTarget(camera, STONE);
+    digSweep(s, mkCtx(camera, hit));
+    if (s.digDone) break;
+  }
+  assert.equal(s.digDone, true, "interior ceiling dig completes");
+  for (let x = x0; x <= x1; x++) {
+    assert.equal(getBlock(x, ceilY, z), AIR, `ceiling skin breaks at ${x}`);
+  }
+  // Deeper layers deepen only where samples re-pick through the seed hole
+  // (the documented exterior behaviour) — never a cascade up the shell.
+  let deep = 0;
+  for (let x = x0; x <= x1; x++) if (getBlock(x, ceilY + 1, z) !== spec.rock) deep++;
+  assert.ok(deep <= 4, `no shell cascade (deep breaks: ${deep})`);
+  for (let x = x0; x <= x1; x++) {
+    assert.equal(getBlock(x, ceilY + 2, z), spec.rock, `shell stays above the sweep at ${x}`);
+  }
+  console.log("PASS chain-fixes interior-dig");
+}
+
+// 12. Aimed-face sweeps stay on one face: a straight row on flat ground,
+// tapped on its side and swept laterally (descending aim), paints the
+// lateral row only — never on top of the row as well. The mirror case
+// (tap on top, sweep the top) paints the top row only.
+{
+  const setupRow = () => {
+    freshWorld();
+    const spec = bodySpecs(SEED)[1];
+    const base = spec.top;
+    generateBody(spec, SEED, setBlock, getBlock);
+    markBodyBuilt(SEED, spec.key);
+    const z = spec.cz - 8;
+    const x0 = spec.cx - 20, x1 = spec.cx + 20;
+    for (let x = x0; x <= x1; x++) {
+      assert.equal(isBodyLakeCol(spec, SEED, x, z), false, `dry row at ${x}`);
+      setBlock(x, base + 1, z, spec.rock);
+    }
+    return { spec, base, z, x0, x1 };
+  };
+  const runSweep = (camera, aimAt, s, aimX, aimY, aimZ) => {
+    aimAt(aimX, aimY, aimZ);
+    s.leftMoved = true;
+    s.leftEverMoved = true;
+    let guard = 60;
+    while (guard-- > 0) {
+      const hit = updateTarget(camera, STONE);
+      s.leftMoved = true;
+      tickChain(s, 0.016, mkCtx(camera, hit));
+      if (s.paintDone) break;
+    }
+    assert.equal(s.paintDone, true, "row sweep completes");
+  };
+  // Lateral: eye off the row's side, descending aim at the side face.
+  {
+    const { base, z, x0, x1 } = setupRow();
+    const { camera, aimAt } = makeCam(x0, base + 12, z - 20);
+    const s = createChainState();
+    chainPressLeft(s, STONE);
+    aimAt(x0 + 0.5, base + 1.5, z + 0.5);
+    chainSavePaintRay(s, camera);
+    let hit = updateTarget(camera, STONE);
+    assert.ok(hit, "tap pick resolves the row side");
+    const changed = placeAtSelection(STONE, camera.position.y);
+    assert.ok(changed && changed.length, "tap places on the row side");
+    assert.deepEqual(changed[0], [x0, base + 1, z - 1], "tap seeds the lateral row");
+    chainNotePressPlace(s, changed[0][0], changed[0][1], changed[0][2]);
+    runSweep(camera, aimAt, s, x1 + 0.5, base + 1.5, z + 0.5);
+    // The oblique end ray first-sides the row one cell short of the aim
+    // centre; the contract is the lateral row end to end up to the hit,
+    // with nothing on top anywhere along the row.
+    for (let x = x0; x <= x1 - 1; x++) {
+      assert.equal(getBlock(x, base + 1, z - 1), STONE, `lateral row paints at ${x}`);
+    }
+    for (let x = x0; x <= x1; x++) {
+      assert.notEqual(getBlock(x, base + 2, z), STONE, `nothing on top of the row at ${x}`);
+    }
+    console.log("PASS chain-fixes row-lateral-only");
+  }
+  // Top mirror: eye over the row, tap the top face, sweep along it.
+  {
+    const { base, z, x0, x1 } = setupRow();
+    const { camera, aimAt } = makeCam(x0, base + 20, z - 6);
+    const s = createChainState();
+    chainPressLeft(s, STONE);
+    aimAt(x0 + 0.5, base + 2, z + 0.5);
+    chainSavePaintRay(s, camera);
+    let hit = updateTarget(camera, STONE);
+    assert.ok(hit, "tap pick resolves the row top");
+    const changed = placeAtSelection(STONE, camera.position.y);
+    assert.ok(changed && changed.length, "tap places on the row top");
+    assert.deepEqual(changed[0], [x0, base + 2, z], "tap seeds the top row");
+    chainNotePressPlace(s, changed[0][0], changed[0][1], changed[0][2]);
+    runSweep(camera, aimAt, s, x1 + 0.5, base + 2, z + 0.5);
+    for (let x = x0; x <= x1; x++) {
+      assert.equal(getBlock(x, base + 2, z), STONE, `top row paints at ${x}`);
+      assert.notEqual(getBlock(x, base + 1, z - 1), STONE, `nothing lateral at ${x}`);
+      assert.notEqual(getBlock(x, base + 1, z + 1), STONE, `nothing lateral far side at ${x}`);
+    }
+    console.log("PASS chain-fixes row-top-only");
+  }
 }

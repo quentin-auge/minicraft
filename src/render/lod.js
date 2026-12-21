@@ -30,7 +30,7 @@ import {
 } from "../world/planets.js";
 import { bodyChunkCenters, bodyChunkKeys } from "../world/moon.js";
 import { regionByKey } from "./regions.js";
-import { isChunkMeshed, queueCelestialChunks, dropChunkMesh, purgeChunkQueues } from "./mesher.js";
+import { isChunkMeshed, queueCelestialChunks, dropChunkMesh, purgeChunkQueues, pinChunks } from "./mesher.js";
 import {
   ensureProxy, hasProxy, dropFullProxy, setProxyVisible, setProxyOpacity, resetProxies,
   buildLiteProxies, ensureLiteProxies, setLiteBodyVisible, setLiteOpacity,
@@ -188,6 +188,14 @@ function decide(scene, px, py, pz, seed, qx = px, qy = py, qz = pz) {
       }
     }
     setLiteBodyVisible(spec.key, false);
+    // Touched bodies stay meshed at any range (lodAction): pin their chunk
+    // keys so the legacy streamer never evicts them out from under the
+    // release — an eviction flipped fullMesh false, re-covered the body
+    // with the proxy over the still-drawn voxels while flying. Pins clear
+    // on teardown; the touched set is permanent per world and bounded by
+    // the body count. Untouched bodies keep the deliberate unpinned
+    // streaming (main.js pinCelestialBodies skips the Moon).
+    if (touched) pinChunks(e.keys);
     // fullMesh starts optimistic: the scan below only ever clears it on a
     // missing chunk. (Initialized to false, the cover below could never
     // resolve into a release and the intact proxy would hide edited voxels
@@ -214,7 +222,13 @@ function decide(scene, px, py, pz, seed, qx = px, qy = py, qz = pz) {
       // to the close-range stream bubble. The departure path cannot
       // conflict: leaving, the lead point points outward past the queue
       // range, and built keys no-op in the queue.
-      if (aQ.queue && !e.queued) {
+      // Re-queue on every incomplete decide, not only on the queued-flag
+      // edge: the legacy streamer can dispose a chunk built outside the
+      // celestial queue (window build, then evicted while the flag still
+      // read queued), which stranded the body in cover forever. The queue
+      // call is idempotent (built/pending keys no-op), so repeating it at
+      // 10 Hz while incomplete costs a center-list scan and nothing else.
+      if (aQ.queue) {
         queueCelestialChunks(e.centers);
         e.queued = true;
       }
