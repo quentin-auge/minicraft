@@ -8,7 +8,8 @@ import * as THREE from "three";
 import { registerMobType, registerMobSource, createMob } from "./registry.js";
 import {
   LIVESTOCK_SPECS, PIG_COUNT, COW_COUNT, setFarmSeed, pickPenSpawns,
-  specCircles, classifyColumn, pickScatterSpawns, scatterRand,
+  specCircles, specColors, classifyColumn, pickScatterSpawns, scatterRand,
+  resolveCoatColor, paintRole,
 } from "./livestock.js";
 import {
   FARM_WALK, PICK_COMFORT,
@@ -117,44 +118,49 @@ function mergedBoxes(parts) {
 const quadGeomCache = new Map();
 const quadAvgCache = new Map(); // kind:which -> surface-weighted average coat color
 const _avgCol = new THREE.Color();
-export function quadGeometryFor(kind, which) {
-  const key = `${kind}:${which}`;
+export function quadGeometryFor(kind, which, robe = 0, tintHex = null) {
+  const key = `${kind}:${robe}:${tintHex ?? -1}:${which}`;
   let geo = quadGeomCache.get(key);
   if (geo) return geo;
-  const spec = LIVESTOCK_SPECS[kind], col = spec.colors;
+  const spec = LIVESTOCK_SPECS[kind], col = specColors(spec, robe);
+  // Roles come from the anatomical slot via the normative PAINT_ROLES
+  // table — specs carry no coat fields.
+  const paint = (hex, slot) => resolveCoatColor(tintHex, paintRole(slot), hex, col.body);
   let parts;
   if (which === "static") {
     parts = [
-      { ...spec.body, color: col.body },
-      ...(spec.spots ?? []).map((s) => ({ ...s, color: col.spot })),
-      { ...spec.head, color: col.body },
-      { ...spec.snout, color: col.snout },
-      ...(spec.nostrils?.at ?? []).map((at) => ({ size: spec.nostrils.size, at, color: INK_COLOR })),
-      ...(spec.horns?.at ?? []).map((at) => ({ size: spec.horns.size, at, color: HORN_COLOR })),
-      ...(spec.ears?.at ?? []).map((at) => ({ size: spec.ears.size, at, color: col[spec.ears.color] ?? col.body })),
-      ...spec.eyes.at.map((at) => ({ size: spec.eyes.size, at, color: col.eye ?? INK_COLOR })),
-      // Generic extra parts (flush shells/plates): color is a role key
-      // into the kind's color map, at single or per-instance list.
+      { ...spec.body, color: paint(col.body, "body") },
+      ...(spec.spots ?? []).map((sp) => ({ ...sp, color: paint(col.spot, "marking") })),
+      { ...spec.head, color: paint(col.body, "head") },
+      { ...spec.snout, color: paint(col.snout, "snout") },
+      ...(spec.nostrils?.at ?? []).map((at) => ({ size: spec.nostrils.size, at, color: paint(INK_COLOR, "nose") })),
+      ...(spec.horns?.at ?? []).map((at) => ({ size: spec.horns.size, at, color: paint(HORN_COLOR, "horns") })),
+      ...(spec.ears?.at ?? []).map((at) => ({ size: spec.ears.size, at, color: paint(col[spec.ears.color] ?? col.body, "ears") })),
+      ...spec.eyes.at.map((at) => ({ size: spec.eyes.size, at, color: paint(col.eye ?? INK_COLOR, "eyes") })),
+      // Generic extra parts (wolf belly/nose):
+      // color is a key into the kind's (robe) color map, at single or
+      // per-instance list; the slot is the entry's `slot` field when it
+      // carries one (a nose piece), else the marking slot.
       ...(spec.extras ?? []).flatMap((e) => {
         const ats = Array.isArray(e.at[0]) ? e.at : [e.at];
-        return ats.map((at) => ({ size: e.size, at, color: col[e.color] ?? col.body, ...(e.faces ? { faces: e.faces } : {}) }));
+        return ats.map((at) => ({ size: e.size, at, color: paint(col[e.color] ?? col.body, e.slot ?? "marking"), ...(e.faces ? { faces: e.faces } : {}) }));
       }),
     ];
   } else if (spec.tail.parts) {
-    parts = spec.tail.parts.map((tp) => ({ ...tp, color: col[tp.color] ?? col.body }));
+    parts = spec.tail.parts.map((tp) => ({ ...tp, color: paint(col[tp.color] ?? col.body, "tail") }));
   } else if (spec.tail.kind === "coil") {
     parts = [];
     for (let ti = 0; ti < spec.tail.segs; ti++) {
       const ta = ti * 2.4;
       parts.push({
-        size: [0.08, 0.08, 0.08], color: col.body,
+        size: [0.08, 0.08, 0.08], color: paint(col.body, "tail"),
         at: [Math.cos(ta) * 0.045, Math.sin(ta) * 0.045, -0.02 - ti * 0.055],
       });
     }
   } else {
     parts = [
-      { size: [0.09, 0.55, 0.09], at: [0, -0.27, -0.03], color: col.body },
-      { size: [0.13, 0.13, 0.13], at: [0, -0.58, -0.03], color: col.leg },
+      { size: [0.09, 0.55, 0.09], at: [0, -0.27, -0.03], color: paint(col.body, "tail") },
+      { size: [0.13, 0.13, 0.13], at: [0, -0.58, -0.03], color: paint(col.leg ?? col.body, "tail") },
     ];
   }
   geo = mergedBoxes(parts);
@@ -169,7 +175,8 @@ export function quadGeometryFor(kind, which) {
     _avgCol.setHex(p.color);
     ar += _avgCol.r * area; ag += _avgCol.g * area; ab += _avgCol.b * area; aw += area;
   }
-  quadAvgCache.set(key, aw > 0 ? { r: ar / aw, g: ag / aw, b: ab / aw } : { r: 1, g: 1, b: 1 });
+  if (robe === 0 && tintHex == null)
+    quadAvgCache.set(`${kind}:${which}`, aw > 0 ? { r: ar / aw, g: ag / aw, b: ab / aw } : { r: 1, g: 1, b: 1 });
   return geo;
 }
 export function quadAvgColor(kind, which = "static") {
@@ -223,11 +230,17 @@ const legInstanceMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughne
 let legMesh = null, legMeshScene = null;
 const _legDummy = new THREE.Object3D();
 const _legColorCache = new Map();
-function legColorFor(kind) {
-  let c = _legColorCache.get(kind);
+function legColorFor(kind, robe = 0, tintHex = null) {
+  const key = `${kind}:${robe}:${tintHex ?? -1}`;
+  let c = _legColorCache.get(key);
   if (!c) {
-    c = new THREE.Color(LIVESTOCK_SPECS[kind]?.colors.leg ?? 0xffffff);
-    _legColorCache.set(kind, c);
+    const col = specColors(LIVESTOCK_SPECS[kind], robe);
+    const legHex = col.leg ?? col.body ?? 0xffffff;
+    // Legs read their role from the legs slot (shade: tint scaled by
+    // the leg's relative luminance — wolf legs ARE the coat color so
+    // they render pure tint; pig/cow legs render a darker shade).
+    c = new THREE.Color(resolveCoatColor(tintHex, paintRole("legs"), legHex, col.body ?? 0xffffff));
+    _legColorCache.set(key, c);
   }
   return c;
 }

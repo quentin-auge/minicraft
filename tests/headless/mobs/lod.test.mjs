@@ -12,10 +12,11 @@ register(new URL("../three-resolve-hook.mjs", import.meta.url));
 
 const { STONE, WATER, AIR } = await import("../../../src/core/blocks.js");
 const { setDimension, resetWorld, setBlock } = await import("../../../src/core/store.js");
-const { spawnQuadrupedAt, clearFarmMobs, tickFarmMobs, syncLegInstances, liteBlockedState, legInstanceCount, promotedMobCount, quadInstanceCount, quadAvgColor, normalizedTint, heldGhostCount, heldGhostLegCount, heldGhostOpacity, riderGhostCount, riderGhostLegCount, riderGhostOpacity } = await import("../../../src/mobs/farm.js");
+const { spawnQuadrupedAt, clearFarmMobs, tickFarmMobs, syncLegInstances, liteBlockedState, legInstanceCount, promotedMobCount, quadInstanceCount, quadAvgColor, normalizedTint, quadGeometryFor, heldGhostCount, heldGhostLegCount, heldGhostOpacity, riderGhostCount, riderGhostLegCount, riderGhostOpacity } = await import("../../../src/mobs/farm.js");
 const { readFileSync } = await import("node:fs");
 const { Color: StubColor } = await import("three");
 const { mobMode } = await import("../../../src/mobs/modes.js");
+const { resolveCoatColor } = await import("../../../src/mobs/livestock.js");
 
 resetWorld("over");
 setDimension("over");
@@ -158,6 +159,15 @@ for (const hex of [0x2255ff, 0xffdd22]) {
   const lum = (c) => (c.r * ratio.r + c.g * ratio.g + c.b * ratio.b);
   assert.ok(lum(spotR) < lum(bodyR), "lod: cow spots stay darker than the body under the tint (contrast preserved)");
   assert.ok(sum(0x3b342f) < sum(0xf5f0eb), "lod: sanity — spot coat is the darker part");
+  // Cow static parts order: body (24 verts), then the two spot boxes —
+  // spots are marking-slot shade parts, so under a blue tint they carry
+  // the spot's darkened shade of it (contrast preserved by shading).
+  const cols = quadGeometryFor("cow", "static", 0, 0x2255ff).attributes.color.array;
+  const spot = new StubColor(resolveCoatColor(0x2255ff, "shade", 0x3b342f, 0xf5f0eb));
+  const at = 24 * 3; // first spot box, first vertex
+  for (const [ch, got] of ["r", "g", "b"].map((name, i) => [name, cols[at + i]])) {
+    assert.ok(Math.abs(got - spot[ch]) < 1e-6, `lod: cow spot carries its shade under the tint (ch ${ch})`);
+  }
 }
 
 // --- lite tier: walks + animates, stays grounded, no pauses

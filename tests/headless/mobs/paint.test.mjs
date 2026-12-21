@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { paintEnabled, setGreenPaint, setModePaint } from "../../../src/mobs/paint.js";
 import { mobMode } from "../../../src/mobs/modes.js";
+import { PAINT_ROLES, PAINT_SLOTS, paintRole, LIVESTOCK_SPECS } from "../../../src/mobs/livestock.js";
 
 // The gate reads the URL: the rigs drive it by swapping the stub.
 globalThis.location = { search: "" };
@@ -92,5 +93,28 @@ assert.equal(mobMode({ hop: { stepClimb: true }, roam: { step: true } }), "step"
 assert.equal(mobMode({ hop: {}, roam: null }), "hop", "shore hop: the hop label stands");
 assert.equal(mobMode({ hop: null, roam: { step: true } }), "step", "step commit without a hop is step");
 console.log("PASS climb-hop-labels");
+
+// --- paint roles (shaded): the normative slot table (livestock.js) is
+// the single shaded table, exhaustive over slots, and specs carry no
+// coat fields (roles are slot-derived, never per-spec data).
+assert.deepEqual(Object.keys(PAINT_ROLES).sort(), [...PAINT_SLOTS].sort(), "roles: the table covers exactly the slot list");
+for (const slot of PAINT_SLOTS)
+  assert.ok(["coat", "shade", "fixed"].includes(paintRole(slot)), `roles: ${slot} resolves`);
+assert.throws(() => paintRole("wings"), /Unknown paint slot/, "roles: an unlisted slot throws, never defaults silently");
+assert.equal(paintRole("body"), "coat", "roles: body is coat");
+assert.equal(paintRole("head"), "coat", "roles: head is coat");
+for (const slot of ["ears", "tail", "snout", "legs", "marking"])
+  assert.equal(paintRole(slot), "shade", `roles: ${slot} is shade`);
+for (const slot of ["nose", "eyes", "horns"])
+  assert.equal(paintRole(slot), "fixed", `roles: ${slot} is fixed`);
+{
+  const coatField = (node) => {
+    if (!node || typeof node !== "object") return false;
+    if (Object.hasOwn(node, "coat")) return true;
+    return Object.values(node).some(coatField);
+  };
+  assert.equal(coatField(LIVESTOCK_SPECS), false, "roles: no spec carries a coat field (roles are slot-derived)");
+}
+console.log("PASS paint-roles");
 
 console.log("paint.test.mjs: ALL PASS");

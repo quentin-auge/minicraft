@@ -1,6 +1,8 @@
 // Wolf meshes + lite traversal: master's wolf as a farm-kind spec —
 // registry parity with pig/cow (walk + float + grabbable, no jump),
-// one grey fur instanced run, natural part colors in the bake,
+// one grey fur instanced as a single natural bucket, coat replacement
+// under paint tints with shaded roles (ears/tail/belly/snout shade,
+// nose fixed),
 // and a far (lite-tick) wolf climbing a dry 1-riser — the pig/cow dry
 // window. Three-stub-bootstrapped (farm.js owns
 // meshes), real store voxels: plain `node` direct.
@@ -12,7 +14,7 @@ register(new URL("../three-resolve-hook.mjs", import.meta.url));
 const { STONE } = await import("../../../src/core/blocks.js");
 const { setDimension, resetWorld, setBlock } = await import("../../../src/core/store.js");
 const { spawnQuadrupedAt, tickFarmMobs, syncLegInstances, listFarmMobs, quadInstanceCount, legInstanceCount, quadGeometryFor, liteBlockedState } = await import("../../../src/mobs/farm.js");
-const { LIVESTOCK_SPECS, specCircles } = await import("../../../src/mobs/livestock.js");
+const { LIVESTOCK_SPECS, specCircles, specColors, resolveCoatColor, coatShadeFactor, scaledHex } = await import("../../../src/mobs/livestock.js");
 const { mobType } = await import("../../../src/mobs/registry.js");
 const { spawnCatalog, createSpawnSelection } = await import("../../../src/mobs/spawn.js");
 
@@ -63,23 +65,52 @@ syncLegInstances("over");
 assert.equal(quadInstanceCount("wolf"), 3, "meshes: one body instance per wolf");
 assert.ok(legInstanceCount() >= 12, `meshes: shared leg instancing carries wolves, got ${legInstanceCount()}`);
 
-// Natural bake: the merged static geometry carries the spec's part
-// colors (body first), the tail geometry its tail shade.
-const col = LIVESTOCK_SPECS.wolf.colors;
+// Coat replacement (?color=1, shaded table): coat slots (body, head)
+// render the tint hex exactly, shade slots (snout, belly, ears, tail)
+// scale it by relative luminance, fixed slots (nose ink) keep the
+// natural colour.
+const col = specColors(LIVESTOCK_SPECS.wolf);
 const chan = (hex) => [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255];
-const natural = quadGeometryFor("wolf", "static").attributes.color.array;
-for (let c = 0; c < 3; c++)
-  assert.ok(Math.abs(natural[c] - chan(col.body)[c]) < 1e-6, `bake: body vertex ${c} is the fur colour`);
+const shadeOf = (hex, part) => resolveCoatColor(hex, "shade", part, col.body);
+for (const hex of [0x2255ff, 0xff3333]) {
+  assert.equal(resolveCoatColor(hex, "coat", col.body, col.body), hex, "coat: body is the tint hex");
+  assert.equal(resolveCoatColor(hex, "fixed", col.nose, col.body), col.nose, "coat: nose stays natural ink");
+  for (const [name, part] of [["ear", col.ear], ["belly", col.belly], ["snout", col.snout], ["tail", col.tail]]) {
+    const shaded = shadeOf(hex, part);
+    assert.equal(shaded, scaledHex(hex, coatShadeFactor(part, col.body)), `coat: ${name} shade is the tint scaled by its luminance`);
+    assert.ok(shaded !== hex, `coat: ${name} shade scales the tint`);
+  }
+}
+// Baked geometry: the first part is the body box (24 verts) — its
+// vertex color is the pure tint under blue, the fur colour naturally;
+// slot roles show in the bake: ears, belly and snout drop their
+// natural colour for their shade, the nose stays natural ink.
+const tinted = quadGeometryFor("wolf", "static", 0, 0x2255ff).attributes.color.array;
+const natural = quadGeometryFor("wolf", "static", 0).attributes.color.array;
+for (let c = 0; c < 3; c++) {
+  assert.ok(Math.abs(tinted[c] - chan(0x2255ff)[c]) < 1e-6, `coat: baked body vertex ${c} is pure blue`);
+  assert.ok(Math.abs(natural[c] - chan(col.body)[c]) < 1e-6, `coat: natural body vertex ${c} is the fur colour`);
+}
 const hasColor = (arr, hex) => {
   const [r, g, b] = chan(hex);
   for (let i = 0; i + 2 < arr.length; i += 3)
     if (Math.abs(arr[i] - r) < 1e-6 && Math.abs(arr[i + 1] - g) < 1e-6 && Math.abs(arr[i + 2] - b) < 1e-6) return true;
   return false;
 };
-for (const [name, part] of [["ear", col.ear], ["belly", col.belly], ["snout", col.snout], ["nose", col.nose]])
-  assert.ok(hasColor(natural, part), `bake: natural bake carries the ${name} colour`);
-const naturalTail = quadGeometryFor("wolf", "tail").attributes.color.array;
-assert.ok(hasColor(naturalTail, col.tail), "bake: natural tail bake carries the tail shade");
+for (const [name, part] of [["ear", col.ear], ["belly", col.belly], ["snout", col.snout]]) {
+  assert.ok(hasColor(natural, part), `coat: natural bake carries the ${name} colour`);
+  assert.ok(hasColor(tinted, shadeOf(0x2255ff, part)), `coat: tinted bake carries the shaded ${name}`);
+  assert.ok(!hasColor(tinted, part), `coat: tinted bake drops the natural ${name} colour`);
+}
+assert.ok(hasColor(tinted, col.nose), "coat: tinted bake keeps the natural nose ink");
+// The tail bakes as its own geometry: same shade contract there.
+const tintedTail = quadGeometryFor("wolf", "tail", 0, 0x2255ff).attributes.color.array;
+const naturalTail = quadGeometryFor("wolf", "tail", 0).attributes.color.array;
+assert.ok(hasColor(naturalTail, col.tail), "coat: natural tail bake carries the tail colour");
+assert.ok(hasColor(tintedTail, shadeOf(0x2255ff, col.tail)), "coat: tinted tail bake carries the shaded tail");
+assert.ok(!hasColor(tintedTail, col.tail), "coat: tinted tail bake drops the natural tail colour");
+assert.ok(!hasColor(tintedTail, 0x2255ff), "coat: tinted tail bake is never the pure tint (tail is shade)");
+
 
 // Lite traversal: a wolf born far (lite from its first tick — no engaged
 // near-tick state) walks its forced target up the 1-riser.

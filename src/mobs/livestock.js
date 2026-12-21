@@ -56,27 +56,90 @@ export const LIVESTOCK_SPECS = {
   // colour (the ears.color/coat keys in farm.js); the belly is a flush
   // shell over the band the master's box shows below the body, so no
   // buried face slices the translucent ghost pools. Debug paint roles
-  // follow pig/cow: belly/tail/ears are shade parts (the mode
-  // colour darkened to their luminance), nose/eyes stay ink fixed.
+  // come from the normative slot table (PAINT_ROLES) like every farm
+  // kind — no per-piece coat fields anywhere in the specs.
   wolf: {
     hw: 0.30, h: 0.90, drop: 1, stepUp: 1, label: "Wolf",
     body: { size: [0.92, 0.58, 1.18], at: [0, 0.62, 0] },
     head: { size: [0.54, 0.52, 0.56], at: [0, 0.82, 0.74] },
     snout: { size: [0.34, 0.24, 0.44], at: [0, 0.74, 1.08] },
-    ears: { size: [0.16, 0.20, 0.12], at: [[-0.18, 1.14, 0.72], [0.18, 1.14, 0.72]], color: "ear", coat: "shade" },
+    ears: { size: [0.16, 0.20, 0.12], at: [[-0.18, 1.14, 0.72], [0.18, 1.14, 0.72]], color: "ear" },
     eyes: { size: [0.08, 0.08, 0.02], at: [[-0.16, 0.92, 1.02], [0.16, 0.92, 1.02]] },
     extras: [
-      { size: [0.72, 0.06, 0.82], at: [0, 0.30, 0.05], color: "belly", coat: "shade", faces: ["-y", "+x", "-x", "+z", "-z"] },
-      { size: [0.14, 0.10, 0.08], at: [0, 0.78, 1.30], color: "nose", coat: "fixed" },
+      { size: [0.72, 0.06, 0.82], at: [0, 0.30, 0.05], color: "belly", faces: ["-y", "+x", "-x", "+z", "-z"] },
+      { size: [0.14, 0.10, 0.08], at: [0, 0.78, 1.30], color: "nose", slot: "nose" },
     ],
     legs: { size: [0.18, 0.38, 0.18], at: [[-0.28, 0.19, -0.40], [0.28, 0.19, -0.40], [-0.28, 0.19, 0.40], [0.28, 0.19, 0.40]] },
     tail: {
       kind: "upright", at: [0, 0.60, -0.72],
-      parts: [{ size: [0.20, 0.20, 0.42], at: [0, 0, 0], color: "tail", coat: "shade", rotX: 0.35 }],
+      parts: [{ size: [0.20, 0.20, 0.42], at: [0, 0, 0], color: "tail", rotX: 0.35 }],
     },
     colors: { body: 0xc8cdd2, leg: 0xc8cdd2, snout: 0xd9c1a5, belly: 0x909497, tail: 0x74777a, ear: 0x1a1a1a, nose: 0x111111 },
   },
 };
+
+// Wet step window (normative, global): liquid entry/exit steps cap at
+// 1 for EVERY mob — banks only, never a wet multi-hop. The per-kind
+// custom `stepUp`/`drop` in the specs above is DRY-only.
+export const WET_STEP = 1;
+
+// Per-mob color map: robe index into spec.robes when the kind carries
+// variants, else the single spec.colors (pig/cow).
+export function specColors(spec, robe = 0) {
+  return spec?.robes?.[robe] ?? spec?.robes?.[0] ?? spec?.colors ?? {};
+}
+
+// Equally-likely robe draw (0 for variant-less kinds).
+export function pickRobe(spec, rand = Math.random) {
+  const n = spec?.robes?.length ?? 0;
+  return n ? Math.floor(rand() * n) % n : 0;
+}
+
+// Coat roles (the ?color=1 debug paint, paint.js): `colors.body` / robe
+// `body` is the coat; every part carries a role — "coat" (renders the
+// tint hex EXACTLY, whatever the natural robe: a black cat turns pure
+// blue, not a blue-tinted black), "shade" (the tint scaled by the part's
+// relative luminance against the coat, clamped 0..1), "fixed" (the
+// natural color, untouched). Roles are NOT per-spec data: the builder
+// derives each part's role from its anatomical slot via the single
+// PAINT_ROLES table below (normative, ARCHITECTURE.md). Pure hex math
+// above; the table is the only role authority.
+export function hexLum(hex) {
+  const r = ((hex >> 16) & 255) / 255, g = ((hex >> 8) & 255) / 255, b = (hex & 255) / 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+export function scaledHex(hex, f) {
+  const ch = (v) => Math.max(0, Math.min(255, Math.round(v * f)));
+  return (ch((hex >> 16) & 255) << 16) | (ch((hex >> 8) & 255) << 8) | ch(hex & 255);
+}
+export function coatShadeFactor(partHex, bodyHex) {
+  const body = hexLum(bodyHex ?? 0xffffff);
+  return body > 1e-6 ? Math.min(1, Math.max(0, hexLum(partHex) / body)) : 1;
+}
+
+// Normative paint roles (ARCHITECTURE.md, "Paint roles"): every farm
+// quadruped part carries an anatomical SLOT, and the slot alone decides
+// its debug-paint role — specs never carry a per-piece coat override,
+// so a future mob inherits this table by construction (adding a slot
+// means adding a row here in the same commit). Markings: spots,
+// stripes and bellies share the `marking` slot; the nose piece
+// (nostrils or a nose extra) is `nose`.
+export const PAINT_SLOTS = ["body", "head", "snout", "nose", "eyes", "ears", "horns", "marking", "legs", "tail"];
+export const PAINT_ROLES = {
+  body: "coat", head: "coat", ears: "shade", tail: "shade", snout: "shade",
+  legs: "shade", marking: "shade", nose: "fixed", eyes: "fixed", horns: "fixed",
+};
+export function paintRole(slot) {
+  const role = PAINT_ROLES[slot];
+  if (!role) throw new Error(`Unknown paint slot: ${slot}`);
+  return role;
+}
+export function resolveCoatColor(tintHex, role, partHex, bodyHex) {
+  if (tintHex == null) return partHex;
+  if (role === "coat") return tintHex;
+  if (role === "shade") return scaledHex(tintHex, coatShadeFactor(partHex, bodyHex));
+  return partHex;
+}
 
 // Body circles derived from the visual spec: core half-width plus nose
 // and tail circles placed along the body axis (so the mover and the
