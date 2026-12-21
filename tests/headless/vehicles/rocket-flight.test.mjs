@@ -113,7 +113,7 @@ import { fileURLToPath } from "node:url";
   assert.ok(src.includes("export function rocketThrustF()"), "the gliding climb push is exported for the punch feel");
   assert.ok(src.includes("export function rocketBrakeF()"), "the gliding descent push is exported for the punch feel");
   const main = readFileSync(fileURLToPath(new URL("../../../main.js", import.meta.url)), "utf8");
-  assert.ok(main.includes('" | v = " + Math.round(rocketFlying() ? rocketSpeed() : vel.length()))'), "the debug HUD shows the scalar speed");
+  assert.ok(main.includes('" | v = " + Math.round(rocketFlying() ? rocketSpeed() : vel.length())'), "the debug HUD shows the scalar speed");
   assert.ok(!main.includes("debrisHud()"), "no debris tuning readout survives in the HUD");
   // Fixed look, no key binding: E and the digits own nothing.
   assert.ok(!main.includes('"KeyE"'), "E owns nothing, the carve look is fixed");

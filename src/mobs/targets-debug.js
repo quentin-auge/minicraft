@@ -150,8 +150,8 @@ function ensureCapacity(n) {
   signature = "";
 }
 
-// Green tint on the targeted mob's paintable body meshes (the farm
-// quadrupeds expose `paintables`). The paint owner applies it — and gates
+// Green tint on the targeted mob's body (the farm quadrupeds carry it as
+// per-instance tint via their `setPaintTint` hook). The paint owner applies it — and gates
 // it on `?color=1`, like every other debug colour — so the tint can
 // never outlive the target.
 function tintMob(mob, on) {

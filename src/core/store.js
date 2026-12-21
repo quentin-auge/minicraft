@@ -28,14 +28,23 @@ export function renderDist(name = dim) {
 // measured display refresh (EMA of rAF deltas, fed by main.js), so 120 Hz+
 // screens hold their rate instead of paying desktop-sized slices per frame.
 // 1 at 60 Hz, ~0.5 at 120 Hz, floored so slow machines never starve further.
+// The same EMA also load-sheds: below 30 FPS the scale keeps falling
+// (floor 0.25 at 15 FPS) instead of bottoming out at 0.5, and frameEmaMs
+// lets big consumers (the mesher stream total, the DPR governor in
+// main.js) see the sustained frame time, not just the refresh-scaled slice.
 let budgetScale = 1;
+let frameEma = 0;
 export function frameBudgetScale() {
   return budgetScale;
 }
+export function frameEmaMs() {
+  return frameEma;
+}
 export function noteFrameBudget(frameMs) {
   if (!(frameMs > 0) || frameMs > 250) return; // tab-switch spike: ignore
-  const target = Math.min(Math.max(frameMs, 1000 / 240), 1000 / 30);
-  const want = Math.min(1, Math.max(0.35, (1000 / 60) / target));
+  frameEma = frameEma > 0 ? frameEma + (frameMs - frameEma) * 0.05 : frameMs;
+  const target = Math.min(Math.max(frameMs, 1000 / 240), 1000 / 20);
+  const want = Math.min(1, Math.max(0.25, (1000 / 60) / target));
   budgetScale += (want - budgetScale) * 0.05;
 }
 
@@ -116,6 +125,10 @@ export function keyXYZ(k) {
 }
 
 export const colTopIdx = (x, z) => (x + KEY_OFF) * KEY_MZ + (z + KEY_OFF);
+// Column-index strides: colTopIdx(x±1, z) = colTopIdx(x, z) ± COL_STRIDE_X,
+// colTopIdx(x, z±1) = colTopIdx(x, z) ± 1 — neighbor column sets in the
+// mesher walk read by offset instead of re-encoding four indexes per column.
+export const COL_STRIDE_X = KEY_MZ;
 
 // Neighbor-key strides for hot loops (mesher walk, exposure tests): adding
 // these to a block key reaches the neighbor without re-encoding x/y/z
@@ -125,9 +138,11 @@ export const KEY_STRIDE_X = KEY_XSTRIDE;
 export const KEY_STRIDE_Y = KEY_YSTRIDE;
 export const KEY_STRIDE_Z = 1;
 // Read by precomputed key: same result as getBlock(x, y, z), without the
-// key() call. Pair with the strides above for neighbor scans.
+// key() call. Pair with the strides above for neighbor scans. The active
+// dimension's shard array is cached (refreshed by setDimension), so the
+// hot read is one mask + one Map.get — no ShardMap dispatch layer.
 export function getBlockByKey(k) {
-  return world.get(k) || AIR;
+  return activeShards[k & (WORLD_SHARDS - 1)].get(k) || AIR;
 }
 
 function makeColTops() {
@@ -157,7 +172,7 @@ class ShardMap {
     return this.shards[k & (WORLD_SHARDS - 1)];
   }
   get(k) {
-    return this._shard(k).get(k);
+    return this.shards[k & (WORLD_SHARDS - 1)].get(k);
   }
   set(k, v) {
     const m = this._shard(k);
@@ -226,6 +241,7 @@ const protectedCells = fromKeys(() => new Set());
 
 export let dim = "over";
 export let world = worlds.over;
+let activeShards = world.shards; // fast-path shard array for getBlockByKey
 // Invalidates read-only geometry caches after writes, resets and dimension switches.
 export let worldRevision = 0;
 // Bulk-write guard: inside a begin/endBulkWrite pair, per-cell revision
@@ -276,6 +292,7 @@ export function setDimension(name) {
   dirtyCells.clear();
   dim = name;
   world = worlds[name];
+  activeShards = world.shards;
 }
 
 export function resetWorld(name) {

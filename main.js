@@ -86,7 +86,7 @@ const GLOW_SUSPENDED = new Set(["glowstone"]);
 let wasBridgeHeld = false;
 let wasChainHeld = false;
 const bridgeTouchedUnion = [];
-import { CHUNK, renderDist, dim, setDimension, setBlock, getBlock, isSolid, outOfWorld, skyFreeY, worlds, chunkOf, noteFrameBudget, frameBudgetScale, beginBulkWrite, endBulkWrite } from "./src/core/store.js";
+import { CHUNK, renderDist, dim, setDimension, setBlock, getBlock, isSolid, outOfWorld, skyFreeY, worlds, chunkOf, noteFrameBudget, frameBudgetScale, frameEmaMs, beginBulkWrite, endBulkWrite } from "./src/core/store.js";
 import { dimEnv, dimSpec, dimHasMoon, dimHotbar } from "./src/world/dimensions.js";
 import { EYE, setFlyStepAllow, updateFreeSwim } from "./src/player/physics.js";
 import { setExtraSolid } from "./src/player/physics.js";
@@ -102,7 +102,7 @@ import {
 } from "./src/vehicles/rocket.js";
 import { initHomingTnt, fireHomingTnt, tickHomingTnt, clearHomingTnt } from "./src/mobs/homing.js";
 import { enterEndMobs, clearEndMobs, clearEndermenDim, tickEndMobs, notifyEndermanVoxelChange, teleportBlastEndermen, dragonHealth, setDragonVictoryHook, setMobSeed } from "./src/mobs/end.js";
-import { enterDimHerd, clearFarmMobs, listFarmMobs, tickFarmMobs, handleFarmTravel, setFarmSeed } from "./src/mobs/farm.js";
+import { enterDimHerd, clearFarmMobs, listFarmMobs, tickFarmMobs, syncLegInstances, handleFarmTravel, setFarmSeed } from "./src/mobs/farm.js";
 import { launchMobBlast } from "./src/mobs/mover.js";
 import { computeMegaLaunch } from "./src/core/launch.js";
 import { spawnCatalog, spawnMobAt, spawnSelection, nextSpawnKey } from "./src/mobs/spawn.js";
@@ -457,6 +457,29 @@ let revealT = 1;
 let buildToken = 0;
 // DPR-dip state for band wipes (false = full resolution).
 let bandDpr = false;
+// Adaptive DPR governor (sustained-lag only): when the frame EMA holds
+// past ~26 ms for 30 frames, step the pixel ratio down a tier (Retina
+// 2 → 1.5 → 1.25 → 1); restore a tier only after ~10 s under 14.5 ms.
+// The band-dip above still wins synchronously (ratio 1) and its release
+// restores the governor's current tier, not the device maximum.
+const DPR_TIERS = [...new Set([Math.min(typeof devicePixelRatio === "number" ? devicePixelRatio : 1, 2), 1.5, 1.25, 1])]
+  .filter((v, i, a) => i === 0 || v < a[i - 1]);
+let dprTier = 0, dprSlowFrames = 0, dprFastFrames = 0;
+function tickDprGovernor() {
+  const ema = frameEmaMs();
+  if (ema > 26 && dprTier < DPR_TIERS.length - 1) {
+    if (++dprSlowFrames >= 30) {
+      dprTier++; dprSlowFrames = 0; dprFastFrames = 0;
+      if (!bandDpr) renderer.setPixelRatio(DPR_TIERS[dprTier]);
+    }
+  } else dprSlowFrames = 0;
+  if (ema > 0 && ema < 14.5 && dprTier > 0) {
+    if (++dprFastFrames >= 600) {
+      dprTier--; dprFastFrames = 0; dprSlowFrames = 0;
+      if (!bandDpr) renderer.setPixelRatio(DPR_TIERS[dprTier]);
+    }
+  } else dprFastFrames = 0;
+}
 // Celestial hotbar state: true while the reveal shows the sky (Moon or
 // planets band, camera-driven only — voxel liveness ignored); the water slot
 // tracks the Voronoi zone instead (planet water, Moon water, or plain water).
@@ -507,6 +530,21 @@ function rollSeed() {
 // and sprint fly speeds (see fly.js) — the rocket caps keep reading the
 // bare FLY, so deep-space speed is never affected. Invalid values ignored.
 setFlyMul(Number(new URLSearchParams(location.search).get("flymul")));
+
+// Perf probe (?perf=1, debug readout auto-opens): EMA ms per frame slice
+// (farm tick / soak dispatch / chunk streaming / render submit) plus the
+// renderer's draw-call + triangle counts, appended to the debug HUD
+// trailing string. Zero cost when off: the timed sections below are
+// gated on PERF, so no performance.now() calls run in production.
+const PERF = new URLSearchParams(location.search).get("perf") === "1";
+const perfEma = { farm: 0, soak: 0, stream: 0, render: 0, calls: 0, tris: 0 };
+function perfNote(key, ms) {
+  perfEma[key] += (ms - perfEma[key]) * 0.05;
+}
+function perfExtra() {
+  const f = (n) => n.toFixed(1);
+  return ` | farm ${f(perfEma.farm)} soak ${f(perfEma.soak)} stream ${f(perfEma.stream)} render ${f(perfEma.render)} ms, ${Math.round(perfEma.calls)} calls ${Math.round(perfEma.tris)} tris`;
+}
 
 // Boot slice budget (ms) behind the menu: wide slices (fewer rAF rounds,
 // same total work — the menu stays alive on yields either way).
@@ -764,14 +802,22 @@ async function buildWorld() {
   }
   warmupFx(token);
 }
-// Pin the Moon + planet chunk meshes against the streaming dispose: leaving
+// Pin the planet chunk meshes against the streaming dispose: leaving
 // them rebuilds every body chunk by chunk on return. Pinned keys never
 // evict (cleared on teardown), unmeshed ones still build through the normal
 // paths — the pin only ever skips disposal.
+// The Moon is deliberately NOT pinned: its disc keys are the overworld's
+// own column keys (chunk keys are column-wide), so pinning it would pin
+// every ground chunk on the map — meshes then accumulate for the whole
+// session (frustum/traversal cost grows with exploration and never
+// recovers until a teardown). Unpinned, moon chunks dispose with the
+// streaming window like ground chunks and rebuild on return through the
+// normal celestial queue (the reveal fade covers the rebuild).
 function pinCelestialBodies() {
   if (!dimHasMoon(dim)) return;
   const keys = [];
   for (const spec of bodySpecs(getSeed())) {
+    if (spec.key === "moon") continue;
     for (const k of bodyChunkKeys(spec)) keys.push(k);
   }
   pinChunks(keys);
@@ -1734,7 +1780,7 @@ function loop(now) {
     renderer.render(scene, camera);
     return;
   }
-  tickDebug(dt, pos.x, pos.y, pos.z, " | v = " + Math.round(rocketFlying() ? rocketSpeed() : vel.length()));
+  tickDebug(dt, pos.x, pos.y, pos.z, " | v = " + Math.round(rocketFlying() ? rocketSpeed() : vel.length()) + (PERF ? perfExtra() : ""));
   if (simActive) {
     simTime += sdt;
     resetDebrisFrame();
@@ -1867,7 +1913,7 @@ function loop(now) {
       mobs: listFarmMobs(),
       player: { x: pos.x, y: pos.y, z: pos.z, vx: vel.x, vz: vel.z },
     });
-    tickFarmMobs(sdt, dim);
+    { const _t0 = PERF ? performance.now() : 0; tickFarmMobs(sdt, dim, pos); if (PERF) perfNote("farm", performance.now() - _t0); }
     // Target debug: the selection follows the aim while C is held, and
     // an active target ends when its plan does (arrival or give-up).
     tickTargetDebug(camera);
@@ -1926,7 +1972,9 @@ function loop(now) {
     // The planning slice scales with the display refresh (120 Hz+ screens
     // hold their rate): rank probes, deep slices and leg refreshes share
     // this one deadline and defer past it instead of hitching.
+    const _soakT0 = PERF ? performance.now() : 0;
     const soakDone = tickSoak(sdt, undefined, SOAK_FRAME_MS * frameBudgetScale());
+    if (PERF) perfNote("soak", performance.now() - _soakT0);
     if (soakDone.length) {
       const touched = soakDone.map((c) => [c.x, c.y, c.z]);
       // Stump writes land here (pineStartGrowth inside the dwell): bodies a
@@ -1995,9 +2043,10 @@ function loop(now) {
     const rocketNow = rocketSmokeActive();
     const bandNow = fxDip || bandActive() || denseNow || rocketNow;
     if (!bandActive() && !denseNow) fxDip = false;
+    tickDprGovernor();
     if (bandNow !== bandDpr) {
       bandDpr = bandNow;
-      renderer.setPixelRatio(bandNow ? 1 : Math.min(devicePixelRatio, 2));
+      renderer.setPixelRatio(bandNow ? 1 : DPR_TIERS[dprTier]);
     }
     // Mega overlay decay on sim-time (pause freezes the glare mid-fade).
     if (megaFlashV > 0 || megaVeilV > 0) {
@@ -2225,6 +2274,11 @@ function loop(now) {
     if (rocketTakesOver()) setMobAlphaFaded(heldPose, HELD_ALPHA * mobFadeOp());
     else setMobAlpha(heldPose, HELD_ALPHA);
   }
+  // Farm instance sync is the last visual step before streaming/render:
+  // the hold pose above and the hull pin (carryRiders, earlier) write
+  // mob pos/root after tickFarmMobs ran, so their instance matrices must
+  // snapshot here or they render one frame stale (held-mob stutter).
+  syncLegInstances(dim);
   if (!isLocked()) chainResetOnUnlock(chain);
   // Suspended while a travel transition owns the loader: streaming around
   // the stale position inside the new dimension's bounds would generate and
@@ -2236,7 +2290,7 @@ function loop(now) {
   // A live chain stroke outruns the base 2 ms remesh drain: boost it while
   // held so hundreds of cells per tick converge instead of freezing.
   setChainRemeshBoost(chainHoldActive(chain));
-  if (!travelActive) maybeStream(pos.x, pos.z, camera.position.y, scene.fog.near, scene.fog.far, leadM.x, leadM.z, fadeM);
+  { const _t0 = PERF ? performance.now() : 0; if (!travelActive) maybeStream(pos.x, pos.z, camera.position.y, scene.fog.near, scene.fog.far, leadM.x, leadM.z, fadeM); if (PERF) perfNote("stream", performance.now() - _t0); }
   if (worldReady && !travelActive && dimHasMoon(dim)) {
     tickLod(scene, pos.x, pos.y, pos.z, getSeed(), dt, leadM.x, leadM.y, leadM.z);
   }
@@ -2244,7 +2298,7 @@ function loop(now) {
   tickChunkFades(dt, pos.x, camera.position.y, pos.z, scene.fog.far);
   tickPortalFillFades(dt, pos.x, camera.position.y, pos.z, scene.fog.far);
   proxyCull(simTime);
-  if (!travelActive) renderer.render(scene, camera);
+  { const _t0 = PERF ? performance.now() : 0; if (!travelActive) renderer.render(scene, camera); if (PERF) { perfNote("render", performance.now() - _t0); perfEma.calls += (renderer.info.render.calls - perfEma.calls) * 0.05; perfEma.tris += (renderer.info.render.triangles - perfEma.tris) * 0.05; } }
 }
 
 updateCamera();

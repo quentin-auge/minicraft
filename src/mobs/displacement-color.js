@@ -15,7 +15,7 @@
 // `farm.js`, revert the `paint()` wrapper there to plain `part()` calls
 // and the `userData` paint fields to `{ kind, legs, tailGroup }`.
 import * as THREE from "three";
-import { setModePaint } from "./paint.js";
+import { setModePaint, paintEnabled } from "./paint.js";
 import { mobMode } from "./modes.js";
 
 // Single shared opaque mats, applied to the paintable body meshes and
@@ -47,5 +47,6 @@ function modeColor(mob) {
 
 // The paint owner applies it (and gates it on ?color=1).
 export function applyDisplacementColor(mob) {
+  if (!paintEnabled()) return; // gate first: never run the mode classifier unpaid
   setModePaint(mob, modeColor(mob));
 }

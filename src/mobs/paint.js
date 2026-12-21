@@ -1,5 +1,6 @@
 // The paint owner: one place decides the material of a mob's paintable
-// meshes. Two styles want them — the target debug's green (the mob being
+// meshes — or, for instanced herd bodies, the per-instance tint hex they
+// forward to (see apply()). Two styles want them — the target debug's green (the mob being
 // targeted) and the displacement mode colour (the `?color=1` debug tint)
 // — and they must never fight over the saved materials. So the owner keeps
 // the natural coat ONCE and resolves the style by rule: the green first
@@ -50,11 +51,19 @@ function resolve(st) {
   return st.green ?? st.mode ?? null;
 }
 
-// Apply the resolved style to the mob's paintable meshes. The natural
-// coat is captured the first time the owner paints, and never again — so
-// a style can never be restored over another.
+// Mobs whose body renders as shared herd instances expose a
+// `setPaintTint(hexOrNull)` hook on their root instead of paintable
+// meshes (farm quadrupeds): the tint rides per-instance color there
+// (farm.js reads it every sync), so the owner only forwards the hex.
 function apply(mob) {
   const st = state(mob);
+  const hook = mob?.root?.userData?.setPaintTint;
+  if (typeof hook === "function") {
+    const want = resolve(st);
+    const hex = want?.color?.getHex ? want.color.getHex() : null;
+    hook(hex);
+    return;
+  }
   const list = paintables(mob);
   if (!list.length) return;
   if (!st.natural) st.natural = list.map((m) => m.material);

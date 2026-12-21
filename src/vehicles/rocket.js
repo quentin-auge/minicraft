@@ -635,6 +635,10 @@ export function mobFadeOp() {
 }
 function rideFade(mob) {
   const op = mobFadeOp();
+  // Instanced farm riders have no root meshes to clone (the traverse in
+  // ride() finds none): publish the curve value for farm.js's rider
+  // ghost pool, which reads it every sync.
+  mob._rideFadeOp = op;
   // Each pair keeps its base opacity (a halo reads 0.22, a hide 1): the fade
   // scales it instead of overwriting it.
   for (const [mesh, , , , base] of riders.get(mob) ?? []) mesh.material.opacity = (base ?? 1) * op;
@@ -705,6 +709,7 @@ function unride(mob) {
     clone.dispose();
   }
   riders.delete(mob);
+  delete mob._rideFadeOp;
   delete mob._riding;
   delete mob._rideLocal;
   delete mob._rideYaw;

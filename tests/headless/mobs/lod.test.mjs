@@ -1,0 +1,343 @@
+// Distance-LOD farm tick (never-freeze lite): near = full mover; lite =
+// faithful-lite kinematics that always end the tick in translation —
+// dry/wet datum steps, lite hops over tread lips, sidestep ladder when
+// blocked, shared buoyancy. Engaged owners (arbiter table) promote to
+// the full tick. Plus the merged-quadruped mesh diet.
+// Three-stub-bootstrapped (farm.js owns meshes), real store voxels:
+// plain `node` direct.
+import assert from "node:assert/strict";
+import { register } from "node:module";
+await import("../dom-stub.mjs");
+register(new URL("../three-resolve-hook.mjs", import.meta.url));
+
+const { STONE, WATER, AIR } = await import("../../../src/core/blocks.js");
+const { setDimension, resetWorld, setBlock } = await import("../../../src/core/store.js");
+const { spawnQuadrupedAt, clearFarmMobs, tickFarmMobs, syncLegInstances, liteBlockedState, legInstanceCount, promotedMobCount, quadInstanceCount, quadAvgColor, normalizedTint, heldGhostCount, heldGhostLegCount, heldGhostOpacity, riderGhostCount, riderGhostLegCount, riderGhostOpacity } = await import("../../../src/mobs/farm.js");
+const { readFileSync } = await import("node:fs");
+const { Color: StubColor } = await import("three");
+const { mobMode } = await import("../../../src/mobs/modes.js");
+
+resetWorld("over");
+setDimension("over");
+// Flat ground: stone y0..1 (feet y=2), x -100..100, z -20..20.
+for (let x = -100; x <= 100; x++)
+  for (let z = -20; z <= 20; z++) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
+// Water trench at x 72..76 (surface top y=3).
+for (let x = 72; x <= 76; x++)
+  for (let z = -20; z <= 20; z++) { setBlock(x, 1, z, WATER); setBlock(x, 2, z, WATER); }
+// 1-deep staircase at x 40..45 (tops 2..7), z -16..-9.
+for (let i = 0; i <= 5; i++)
+  for (let z = -16; z <= -9; z++)
+    for (let y = 0; y <= 1 + i; y++) setBlock(40 + i, y, z, STONE);
+// Wall slab at x=45, z -5..5, top y=5 (sidestep-ladder detour).
+for (let z = -5; z <= 5; z++) for (let y = 0; y <= 4; y++) setBlock(45, y, z, STONE);
+
+const scene = { add() {}, remove() {} };
+const rand = () => 0.5;
+const DT = 1 / 60;
+const run = (n, player) => { for (let i = 0; i < n; i++) tickFarmMobs(DT, "over", player); };
+const FAR = { x: 0, y: 2, z: 0 }; // >32 blocks from every test mob below
+
+// --- promotion predicate: every engaged owner promotes (arbiter table
+// via mobMode); only wander/swim/air stay lite.
+const PROMOTED = [
+  ["step commit", { roam: { step: true } }],
+  ["stepping flag", { stepping: true }],
+  ["entry commit", { roam: { entry: true } }],
+  ["smooth commit", { roam: { smooth: true } }],
+  ["roam commit", { roam: { mode: "commit" } }],
+  ["roam escape", { roam: { mode: "commit", escape: true } }],
+  ["detour", { _detour: {} }],
+  ["turnaway", { _turnAway: 1 }],
+  ["soak dwell", { _soakDwell: 1 }],
+  ["soak face", { _soakFace: true }],
+  ["soak pivot", { _soakPivot: true }],
+  ["rail lane", { lane: {} }],
+  ["passage note", { passage: { systematic: true } }],
+  ["passage commit", { passage: {} }],
+  ["nav", { nav: {} }],
+  ["hop", { hop: {} }],
+  ["liquid regime", { liquid: {} }],
+  ["blast", { _blast: true }],
+  ["yield", { _onewide: { yieldT: 1, yieldFrom: {} } }],
+  ["carried", { _carried: true }],
+];
+for (const [label, mob] of PROMOTED) {
+  assert.equal(liteBlockedState(mob), true, `lod: ${label} promotes to full tick`);
+}
+const LITE_OK = [
+  ["plain wander", {}],
+  ["empty roam", { roam: {} }],
+  ["swim", { _wasFloating: true }],
+  ["air fall", { vel: { y: -1 } }],
+];
+for (const [label, mob] of LITE_OK) {
+  assert.equal(liteBlockedState(mob), false, `lod: ${label} stays lite`);
+}
+
+// --- merged geometry: no per-mob meshes at all. Bodies + tails are one
+// InstancedMesh per kind for the whole herd, legs one shared
+// InstancedMesh (4/mob); the debug tint rides setPaintTint (instance
+// color), not paintable meshes.
+clearFarmMobs();
+const pig = spawnQuadrupedAt("pig", scene, 0.5, 0.5, 2, rand, "over");
+assert.ok(pig, "lod: pig spawns");
+assert.equal(typeof pig.root.userData.setPaintTint, "function", "lod: pig exposes the instance tint hook");
+pig.root.userData.setPaintTint(0xff3333);
+assert.equal(pig.root.userData.tintHex, 0xff3333, "lod: tint hook stores the hex for the sync");
+pig.root.userData.setPaintTint(null);
+tickFarmMobs(DT, "over", { x: 0, y: 2, z: 0 });
+syncLegInstances("over"); // main.js drives the sync late; tests call it directly
+assert.equal(legInstanceCount(), 4, "lod: one mob instances 4 legs");
+assert.equal(quadInstanceCount("pig"), 1, "lod: one pig instances one body (+tail)");
+clearFarmMobs();
+const cow = spawnQuadrupedAt("cow", scene, 0.5, 0.5, 2, rand, "over");
+tickFarmMobs(DT, "over", { x: 0, y: 2, z: 0 });
+syncLegInstances("over");
+assert.equal(quadInstanceCount("cow"), 1, "lod: one cow instances one body (+tail)");
+assert.equal(quadInstanceCount("pig"), 0, "lod: cleared kind instances nothing");
+
+// --- ghost pools (held alpha + rocket riders): a translucent mob must
+// leave the shared opaque herd meshes — the herd materials are shared by
+// every mob, so one mob's alpha can never live there (the regression:
+// held farm mobs rendered fully opaque after instancing, because the
+// alpha owner's root traverse found no meshes).
+{
+  clearFarmMobs();
+  const held = spawnQuadrupedAt("pig", scene, 0.5, 0.5, 2, rand, "over");
+  syncLegInstances("over");
+  assert.equal(quadInstanceCount("pig"), 1, "ghost: pig starts in the herd");
+  assert.equal(heldGhostCount("pig"), 0, "ghost: no held ghost yet");
+  held.root.userData.setHeldAlpha(0.35);
+  syncLegInstances("over");
+  assert.equal(quadInstanceCount("pig"), 0, "ghost: held pig leaves the herd");
+  assert.equal(legInstanceCount(), 0, "ghost: held pig's legs leave the herd legs");
+  assert.equal(heldGhostCount("pig"), 1, "ghost: held pig instances on the held pool");
+  assert.equal(heldGhostLegCount(), 4, "ghost: held pig instances 4 ghost legs");
+  assert.ok(Math.abs(heldGhostOpacity() - 0.35) < 1e-9, "ghost: held pool opacity is the held alpha");
+  held.root.userData.setHeldAlpha(1);
+  syncLegInstances("over");
+  assert.equal(quadInstanceCount("pig"), 1, "ghost: released pig returns to the herd");
+  assert.equal(heldGhostCount("pig"), 0, "ghost: held pool empties on release");
+  assert.equal(heldGhostLegCount(), 0, "ghost: held legs empty on release");
+  // Rider ghost: hull riders share the one fade curve (mob._rideFadeOp).
+  held._riding = true;
+  held._rideFadeOp = 0.6;
+  syncLegInstances("over");
+  assert.equal(quadInstanceCount("pig"), 0, "ghost: rider pig leaves the herd");
+  assert.equal(riderGhostCount("pig"), 1, "ghost: rider pig instances on the rider pool");
+  assert.equal(riderGhostLegCount(), 4, "ghost: rider pig instances 4 ghost legs");
+  assert.ok(Math.abs(riderGhostOpacity() - 0.6) < 1e-9, "ghost: rider pool opacity is the hull curve");
+  delete held._riding;
+  delete held._rideFadeOp;
+  syncLegInstances("over");
+  assert.equal(quadInstanceCount("pig"), 1, "ghost: unridden pig returns to the herd");
+  assert.equal(riderGhostCount("pig"), 0, "ghost: rider pool empties on unride");
+}
+
+// --- debug tint normalization: instanceColor multiplies the coat, so the
+// raw mode hex reads a different hue on the pink pig than on the white
+// cow. normalizedTint divides by the kind's average coat: avg × ratio =
+// the mode color on BOTH species (the HEAD^ flat hue), while internal
+// contrast (dark cow spots) survives the multiply.
+for (const hex of [0x2255ff, 0xffdd22]) {
+  const target = new StubColor(hex);
+  for (const kind of ["pig", "cow"]) {
+    const avg = quadAvgColor(kind, "static");
+    const ratio = normalizedTint(kind, "static", hex);
+    for (const ch of ["r", "g", "b"]) {
+      assert.ok(Math.abs(avg[ch] * ratio[ch] - target[ch]) < 0.02,
+        `lod: ${kind} average renders the mode hex (ch ${ch}, hex ${hex.toString(16)})`);
+    }
+  }
+}
+{
+  const ratio = normalizedTint("cow", "static", 0x2255ff);
+  const sum = (hex) => { const c = new StubColor(hex); return (c.r + c.g + c.b) * 1; };
+  const spotR = new StubColor(0x3b342f), bodyR = new StubColor(0xf5f0eb);
+  const lum = (c) => (c.r * ratio.r + c.g * ratio.g + c.b * ratio.b);
+  assert.ok(lum(spotR) < lum(bodyR), "lod: cow spots stay darker than the body under the tint (contrast preserved)");
+  assert.ok(sum(0x3b342f) < sum(0xf5f0eb), "lod: sanity — spot coat is the darker part");
+}
+
+// --- lite tier: walks + animates, stays grounded, no pauses
+clearFarmMobs();
+const drifter = spawnQuadrupedAt("pig", scene, 80.5, 0.5, 2, rand, "over");
+drifter.yaw = Math.PI / 2;
+drifter.target = { x: 85.5, z: 0.5 };
+const dx0 = drifter.pos.x, phase0 = drifter.legPhase;
+run(120, FAR);
+assert.equal(drifter._lod, 1, "lod: 80 blocks out is lite tier");
+assert.ok(Math.hypot(drifter.pos.x - dx0, drifter.pos.z - 0.5) > 1, "lod: lite mob walks");
+assert.ok(drifter.legPhase !== phase0, "lod: lite mob animates legs");
+assert.ok(Math.abs(drifter.pos.y - 2) < 0.05, "lod: lite mob stays on the ground");
+
+// --- never-freeze invariant: no two consecutive ticks with neither
+// translation nor rotation over a long lite wander (turn-in-place
+// ticks rotate; every other tick must translate).
+clearFarmMobs();
+const walker = spawnQuadrupedAt("pig", scene, -80.5, 0.5, 2, rand, "over");
+walker.yaw = Math.PI / 2;
+walker.target = { x: -60.5, z: 0.5 };
+let prev = { x: walker.pos.x, y: walker.pos.y, z: walker.pos.z, yaw: walker.yaw };
+let freezeRun = 0, maxFreezeRun = 0;
+for (let i = 0; i < 600; i++) {
+  tickFarmMobs(DT, "over", FAR);
+  const still = walker.pos.x === prev.x && walker.pos.y === prev.y &&
+    walker.pos.z === prev.z && walker.yaw === prev.yaw;
+  freezeRun = still ? freezeRun + 1 : 0;
+  maxFreezeRun = Math.max(maxFreezeRun, freezeRun);
+  prev = { x: walker.pos.x, y: walker.pos.y, z: walker.pos.z, yaw: walker.yaw };
+}
+assert.ok(maxFreezeRun <= 2, `lod: never-freeze invariant (max still run ${maxFreezeRun})`);
+
+// --- lite staircase UP via hop (never enters step mode, never promotes)
+clearFarmMobs();
+const climber = spawnQuadrupedAt("pig", scene, 38.5, -12.5, 2, rand, "over");
+climber.yaw = Math.PI / 2;
+climber.target = { x: 45.5, z: -12.5 };
+let reachedTop = false, sawStep = false;
+for (let i = 0; i < 600 && !reachedTop; i++) {
+  tickFarmMobs(DT, "over", FAR);
+  if (mobMode(climber) === "step") sawStep = true;
+  reachedTop = climber.pos.y > 6.5;
+}
+assert.ok(reachedTop, `lod: lite mob climbs the staircase (x=${climber.pos.x} y=${climber.pos.y})`);
+assert.equal(sawStep, false, "lod: lite climb never enters step mode (hop stays lite)");
+
+// --- lite staircase DOWN via hop
+clearFarmMobs();
+const descender = spawnQuadrupedAt("pig", scene, 45.5, -12.5, 7, rand, "over");
+descender.yaw = -Math.PI / 2;
+descender.target = { x: 38.5, z: -12.5 };
+let reachedBottom = false;
+for (let i = 0; i < 600 && !reachedBottom; i++) {
+  tickFarmMobs(DT, "over", FAR);
+  reachedBottom = descender.pos.y < 2.5 && descender.pos.x < 40.5;
+}
+assert.ok(reachedBottom, `lod: lite mob descends the staircase (x=${descender.pos.x} y=${descender.pos.y})`);
+
+// --- lite pool crossing: floats at the shared level, exits far shore
+clearFarmMobs();
+const swimmer = spawnQuadrupedAt("cow", scene, 68.5, 0.5, 2, rand, "over");
+swimmer.yaw = Math.PI / 2;
+swimmer.target = { x: 95.5, z: 0.5 };
+const trenchYs = [];
+let crossed = false;
+for (let i = 0; i < 900 && !crossed; i++) {
+  tickFarmMobs(DT, "over", FAR);
+  const bx = Math.floor(swimmer.pos.x);
+  if (bx >= 74 && bx <= 75) trenchYs.push(swimmer.pos.y);
+  crossed = swimmer.pos.x > 76.5;
+}
+assert.ok(crossed, `lod: lite mob crosses the pool (x=${swimmer.pos.x})`);
+assert.ok(trenchYs.length > 10, "lod: lite mob sampled mid-pool");
+assert.ok(Math.min(...trenchYs) > 1.9,
+  `lod: lite mob floats, never sunk to the bed (min y=${Math.min(...trenchYs)})`);
+assert.ok(Math.abs(swimmer.pos.y - 2) < 0.6, "lod: lite mob back on dry ground after exit");
+
+// --- lite wall detour via sidestep ladder (no park, no freeze at the face)
+clearFarmMobs();
+const detour = spawnQuadrupedAt("pig", scene, 42.5, 0.5, 2, rand, "over");
+detour.yaw = Math.PI / 2;
+detour.target = { x: 48.5, z: 0.5 };
+let passedWall = false;
+for (let i = 0; i < 900 && !passedWall; i++) {
+  tickFarmMobs(DT, "over", FAR);
+  passedWall = detour.pos.x > 45.6;
+}
+assert.ok(passedWall, `lod: lite mob sidesteps around the wall (x=${detour.pos.x})`);
+
+// --- lite head-on pair: peer veto + ladder, both keep progressing
+clearFarmMobs();
+const p1 = spawnQuadrupedAt("pig", scene, 60.5, 0.5, 2, rand, "over");
+const p2 = spawnQuadrupedAt("pig", scene, 69.5, 0.5, 2, rand, "over");
+p1.yaw = Math.PI / 2;
+p2.yaw = -Math.PI / 2;
+p1.target = { x: 70.5, z: 0.5 };
+p2.target = { x: 61.5, z: 0.5 };
+run(600, FAR);
+assert.ok(p1.pos.x > 63.5, `lod: head-on west mob progresses east (x=${p1.pos.x})`);
+assert.ok(p2.pos.x < 66.5, `lod: head-on east mob progresses west (x=${p2.pos.x})`);
+
+// --- far mob still walks (no frozen tier anywhere)
+clearFarmMobs();
+const far = spawnQuadrupedAt("pig", scene, -50.5, 0.5, 2, rand, "over");
+far.yaw = Math.PI / 2;
+far.target = { x: -45.5, z: 0.5 };
+const sx0 = far.pos.x;
+run(240, { x: 90, y: 2, z: 0 }); // 140 blocks away
+assert.equal(far._lod, 1, "lod: far mob is lite tier");
+assert.ok(far.pos.x > sx0 + 1, "lod: far mob keeps walking");
+
+// --- ground gone under a lite mob: falls and lands, never through
+clearFarmMobs();
+const faller = spawnQuadrupedAt("pig", scene, 80.5, 0.5, 2, rand, "over");
+for (let x = 79; x <= 82; x++) for (let z = -2; z <= 2; z++) setBlock(x, 1, z, AIR);
+let minY = Infinity;
+for (let i = 0; i < 120; i++) {
+  tickFarmMobs(DT, "over", FAR);
+  minY = Math.min(minY, faller.pos.y);
+}
+assert.ok(minY >= 0.99 && minY <= 1.05,
+  `lod: distant fall lands on the remaining floor (min y=${minY})`);
+for (let x = 79; x <= 82; x++) for (let z = -2; z <= 2; z++) setBlock(x, 1, z, STONE);
+
+// --- promoted demotion (TTL): an engaged mob far away past its TTL
+// abandons the state (roam cleared) and walks on in lite — no freeze,
+// no permanent full-tick population accumulating while roaming.
+clearFarmMobs();
+const stale = spawnQuadrupedAt("pig", scene, 60.5, 0.5, 2, rand, "over");
+stale.yaw = Math.PI / 2;
+stale.target = { x: 70.5, z: 0.5 };
+stale.roam = { mode: "commit" };
+stale._promotedAge = 99;
+assert.equal(promotedMobCount("over"), 1, "lod: one promoted mob before demotion");
+run(60, FAR);
+assert.equal(stale.roam, null, "lod: TTL demotion abandons the engaged state");
+assert.equal(promotedMobCount("over"), 0, "lod: no promoted mobs after demotion");
+assert.ok(stale.pos.x > 61.5, `lod: demoted mob keeps walking in lite (x=${stale.pos.x})`);
+
+// --- promoted demotion (expired batch): every stale promoted mob
+// demotes in the same partition pass, before any full tick touches it.
+clearFarmMobs();
+const batch = [];
+for (let i = 0; i < 20; i++) {
+  const m = spawnQuadrupedAt("pig", scene, 60.5 + i, -8.5, 2, rand, "over");
+  if (!m) continue;
+  m.yaw = Math.PI / 2;
+  m.target = { x: 90.5, z: -8.5 };
+  m.roam = { mode: "commit" };
+  m._promotedAge = 99;
+  batch.push(m);
+}
+run(30, FAR);
+assert.ok(batch.length >= 18, `lod: batch spawned (${batch.length})`);
+assert.ok(batch.every((m) => m.roam == null), "lod: expired batch all demoted");
+assert.equal(promotedMobCount("over"), 0, "lod: promotion budget restored");
+
+// --- no playerPos: legacy all-near behavior (headless rigs)
+clearFarmMobs();
+const legacy = spawnQuadrupedAt("pig", scene, 30.5, 0.5, 2, rand, "over");
+for (let i = 0; i < 30; i++) tickFarmMobs(DT, "over");
+assert.ok(Number.isFinite(legacy.pos.x + legacy.pos.y + legacy.pos.z), "lod: no-playerPos tick runs");
+assert.equal(legacy._lod ?? 0, 0, "lod: no playerPos keeps everyone near");
+
+// --- late-sync wiring: instance matrices snapshot after every late
+// mover (hold pose, hull pin), or a held mob renders one frame stale.
+{
+  const mainSrc = readFileSync(new URL("../../../main.js", import.meta.url), "utf8");
+  const syncAt = mainSrc.lastIndexOf("syncLegInstances(dim);");
+  assert.ok(syncAt > mainSrc.indexOf("tickHeld("), "wiring: instance sync runs after the hold pose");
+  assert.ok(syncAt < mainSrc.lastIndexOf("renderer.render(scene, camera);"), "wiring: instance sync runs before the render");
+  const farmSrc = readFileSync(new URL("../../../src/mobs/farm.js", import.meta.url), "utf8");
+  const tickSrc = farmSrc.slice(farmSrc.indexOf("export function tickFarmMobs"));
+  assert.ok(!tickSrc.includes("syncLegInstances(dimName);"), "wiring: the farm tick no longer syncs instances");
+  const hookSrc = readFileSync(new URL("../../../src/player/hook.js", import.meta.url), "utf8");
+  assert.ok(hookSrc.includes("root.userData?.setHeldAlpha"), "wiring: setMobAlpha forwards to the held-alpha hook");
+  const rocketSrc = readFileSync(new URL("../../../src/vehicles/rocket.js", import.meta.url), "utf8");
+  assert.ok(rocketSrc.includes("mob._rideFadeOp = op;"), "wiring: riders publish the shared fade curve for farm ghosts");
+  console.log("PASS late-sync-wiring");
+}
+
+console.log("lod: all PASS");

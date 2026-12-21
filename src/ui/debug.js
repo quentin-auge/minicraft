@@ -9,7 +9,10 @@
 // so a slow readout would be the only thing still climbing.
 import { started } from "./menu.js";
 
-export let debugHud = false;
+// `?perf=1` opens the readout by default (the perf probe in main.js
+// rides the same trailing string); `=` still toggles it either way.
+export let debugHud = typeof location !== "undefined" &&
+  new URLSearchParams(location.search).get("perf") === "1";
 let fpsEMA = 60;
 let hudT = 0;
 

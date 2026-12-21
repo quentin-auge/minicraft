@@ -7,7 +7,7 @@
 // epsilon. The step level reads are stance-quantized now: the same local
 // geometry decides identically at any height.
 import assert from "node:assert/strict";
-import { STONE } from "../../../src/core/blocks.js";
+import { STONE, AIR } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles, dropAllowed } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
@@ -15,6 +15,7 @@ import { scanStep } from "../../../src/mobs/stairs.js";
 import { assignNav } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { clearEntryClaims } from "../../../src/mobs/entry.js";
+import { groundBelow } from "../../../src/mobs/step.js";
 
 const DT = 1 / 60;
 
@@ -112,3 +113,16 @@ console.log("PASS stance-walk");
   assert.ok(minY <= L - 1 + 1e-3, `stance-plan: the green plan walks down (${minY})`);
 }
 console.log("PASS stance-plan");
+
+// --- groundBelow memo (step.js): revision-stamped, so edits between
+// reads are seen immediately (no stale column tops after a write).
+{
+  setBlock(500, 0, 500, STONE);
+  assert.equal(groundBelow(500.5, 5, 500.5), 1, "ground-memo: floor read");
+  assert.equal(groundBelow(500.5, 5, 500.5), 1, "ground-memo: cached read agrees");
+  setBlock(500, 3, 500, STONE);
+  assert.equal(groundBelow(500.5, 5, 500.5), 4, "ground-memo: raised column seen after write");
+  setBlock(500, 3, 500, AIR);
+  assert.equal(groundBelow(500.5, 5, 500.5), 1, "ground-memo: removal seen after write");
+}
+console.log("PASS ground-memo");

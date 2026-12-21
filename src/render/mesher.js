@@ -2,7 +2,7 @@
 // only for exposed blocks. Rebuilds stay local via refreshBlocks().
 import * as THREE from "three";
 import { AIR, BLOCK_INFO, DIRT, FLOWER, GLOWSTONE, isLiquid } from "../core/blocks.js";
-import { WORLD_RADIUS, CHUNK, renderDist, getBlock, getBlockByKey, topAt, colTopIdx, colOcc, colTransp, colTops, dim, dimInfinite, chunkOf, ensureChunkArea, rimRefreshKeys, key, keyXYZ, KEY_STRIDE_X, KEY_STRIDE_Y, KEY_STRIDE_Z, frameBudgetScale } from "../core/store.js";
+import { WORLD_RADIUS, CHUNK, renderDist, getBlock, getBlockByKey, topAt, colTopIdx, COL_STRIDE_X, colOcc, colTransp, colTops, dim, dimInfinite, chunkOf, ensureChunkArea, rimRefreshKeys, key, keyXYZ, KEY_STRIDE_X, KEY_STRIDE_Y, KEY_STRIDE_Z, frameBudgetScale, frameEmaMs } from "../core/store.js";
 import { createPocketCache, isPocketAir } from "../core/airpocket.js";
 import { queueCelestialKeys, takeCelestialBatch, dropQueued } from "./celestialQueue.js";
 import { materialsFor, liquidSurfaceMat, glowstoneMats, ghoststoneMats, setGhostOpacity } from "../core/textures.js";
@@ -46,8 +46,9 @@ const LIQUID_OFF = [
 // A liquid face renders only against a non-opaque, different block, so
 // adjacent same-liquid blocks merge into one volume and solid walls (well,
 // shore) show their own faces instead of a liquid skin.
-function liquidFaceVisible(x, y, z, id, dx, dy, dz) {
-  const n = getBlock(x + dx, y + dy, z + dz);
+const LIQUID_KEY_OFF = LIQUID_OFF.map(([dx, dy, dz]) => dx * KEY_STRIDE_X + dy * KEY_STRIDE_Y + dz * KEY_STRIDE_Z);
+function liquidFaceVisible(bk, id, d) {
+  const n = getBlockByKey(bk + LIQUID_KEY_OFF[d]);
   if (n === id) return false;
   const info = BLOCK_INFO[n];
   if (!info) return true;
@@ -697,10 +698,12 @@ function walkChunk(cx, cz, deadline = Infinity, prev = null) {
       // nothing (exposure needs an air or transparent neighbor) — skipping
       // it is exact, and interior cells are the large majority in relief.
       const t = transpMap.get(ci);
-      const oxN = occMap.get(colTopIdx(x + 1, z)), txN = transpMap.get(colTopIdx(x + 1, z));
-      const oxP = occMap.get(colTopIdx(x - 1, z)), txP = transpMap.get(colTopIdx(x - 1, z));
-      const ozN = occMap.get(colTopIdx(x, z + 1)), tzN = transpMap.get(colTopIdx(x, z + 1));
-      const ozP = occMap.get(colTopIdx(x, z - 1)), tzP = transpMap.get(colTopIdx(x, z - 1));
+      // Neighbor column sets by index offset (COL_STRIDE_X / ±1) instead of
+      // re-encoding colTopIdx four times per column.
+      const oxN = occMap.get(ci + COL_STRIDE_X), txN = transpMap.get(ci + COL_STRIDE_X);
+      const oxP = occMap.get(ci - COL_STRIDE_X), txP = transpMap.get(ci - COL_STRIDE_X);
+      const ozN = occMap.get(ci + 1), tzN = transpMap.get(ci + 1);
+      const ozP = occMap.get(ci - 1), tzP = transpMap.get(ci - 1);
       // Unsorted walk: instance order inside a mesh has no visual effect, so
       // the per-column sort was pure rebuild cost (tall Moon columns worst).
       for (const y of occ) {
@@ -725,7 +728,7 @@ function walkChunk(cx, cz, deadline = Infinity, prev = null) {
         if (isLiquid(id)) {
           for (let d = 0; d < LIQUID_DIRS.length; d++) {
             const [dx, dy, dz] = LIQUID_OFF[d];
-            if (!liquidFaceVisible(x, y, z, id, dx, dy, dz)) continue;
+            if (!liquidFaceVisible(bk, id, d)) continue;
             // Static pair: the front reads the outside color; only the
             // back of trapped air reads the pocket look (airpocket.js —
             // inside color, except lava which reuses the surface motif).
@@ -739,7 +742,7 @@ function walkChunk(cx, cz, deadline = Infinity, prev = null) {
             // trapped air. Air has no BLOCK_INFO entry (pocket flood
             // only); liquids are excluded from the content rule.
             const quad = [x, y, z, d];
-            const nb = getBlock(x + dx, y + dy, z + dz);
+            const nb = getBlockByKey(bk + LIQUID_KEY_OFF[d]);
             const nbInfo = BLOCK_INFO[nb];
             if (nbInfo && nbInfo.solid && !nbInfo.opaque) {
               pushQuad(liquidsClearOut, id, quad);
@@ -1339,9 +1342,11 @@ export function streamChunks(px, pz, eyeY = TERRAIN_REF_Y, fogFar = Infinity) {
       keepLoose.add(ck);
       if (Math.abs(dx) <= RD && Math.abs(dz) <= RD) keep.add(ck);
     }
-  // Pinned celestial chunks (Moon + planets) are never evicted: leaving
-  // them rebuilds the whole body chunk by chunk on every return. Memory
-  // for ~1.5k shell-only chunks, cleared with everything else on teardown.
+  // Pinned planet chunks are never evicted: leaving them rebuilds the
+  // whole body chunk by chunk on every return. Memory for ~1.5k
+  // shell-only chunks, cleared with everything else on teardown. (The
+  // Moon is deliberately unpinned — its column keys are the overworld's
+  // own, so pinning it would pin every ground chunk on the map.)
   // Dispose only outside the loose ring, and only once the slab also clears
   // the fogged range: border crossings never flicker a row while its
   // replacement streams in, and high flight never exposes an eviction.
@@ -1506,17 +1511,27 @@ export function maybeStream(px, pz, eyeY = TERRAIN_REF_Y, fogNear = 0, fogFar = 
   // celestial, chunk — so a growth burst spreads over frames instead of
   // spiking one. Queues only ever hold legitimately dirty chunks, so the
   // deferred work converges a few frames later under the same budgets.
-  const streamTotalMs = (behind ? CHUNK_BEHIND_BUDGET_MS : 8) * frameBudgetScale();
+  // Load-shed cap: the nominal totals above are refresh-scaled slices for
+  // transient catch-up, but a continuously fed queue (exploring into new
+  // terrain) would hold them every frame and eat the whole 60 FPS budget
+  // on top of the sim tick. When the sustained frame EMA is already past
+  // ~17 ms, the stream total shrinks toward a 2.5 ms floor (half the
+  // overrun is assumed streaming's own doing, so the cap converges instead
+  // of oscillating); at a healthy 60 FPS EMA it no longer binds. Sub-drains
+  // below are capped by what remains of this total, pine first.
+  const emaMs = frameEmaMs();
+  const shedMs = emaMs > 0 ? Math.max(2.5, 1000 / 60 - emaMs * 0.5) : Infinity;
+  const streamTotalMs = Math.min((behind ? CHUNK_BEHIND_BUDGET_MS : 8) * frameBudgetScale(), shedMs);
   const tDrains = performance.now();
   if (pendingPineRefresh.size) {
-    drainPineRefresh(px, eyeY, pz, behind ? CHUNK_BEHIND_BUDGET_MS / 2 : PINE_REMESH_BUDGET_MS);
+    drainPineRefresh(px, eyeY, pz, Math.min(behind ? CHUNK_BEHIND_BUDGET_MS / 2 : PINE_REMESH_BUDGET_MS, streamTotalMs));
   }
   // The chain boost holds until the backlog itself clears — not just while
   // the stroke is held — so a long chain's tail drains at 6 ms instead of
   // freezing voxels for seconds at the 2 ms base.
   const chainDrain = chainRemeshBoost || pendingRefresh.size > 0 ? CHAIN_REMESH_BOOST_MS : 2;
   if (pendingRefresh.size) {
-    drainPendingRefresh(px, eyeY, pz, behind ? CHUNK_BEHIND_BUDGET_MS / 2 : chainDrain);
+    drainPendingRefresh(px, eyeY, pz, Math.min(behind ? CHUNK_BEHIND_BUDGET_MS / 2 : chainDrain, Math.max(0, streamTotalMs - (performance.now() - tDrains))));
   }
   const spentSync = performance.now() - tDrains;
   // Celestial first (slack-budgeted, cheap shell chunks), then the window

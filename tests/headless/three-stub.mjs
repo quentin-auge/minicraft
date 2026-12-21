@@ -111,7 +111,43 @@ export const DirectionalLight = DummyLight;
 export const AmbientLight = DummyLight;
 export const HemisphereLight = DummyLight;
 export const Fog = dummy;
-export const BoxGeometry = DummyGeometry;
+// Real box attributes (24 verts, per-face normals, indexed) so merged-
+// geometry builders (farm.js mergedBoxes) run headless exactly as live.
+class StubBoxGeometry extends DummyGeometry {
+  constructor(w = 1, h = 1, d = 1) {
+    super();
+    const FACES = [
+      [[1, 0, 0], [[1, -1, -1], [1, -1, 1], [1, 1, 1], [1, 1, -1]]],
+      [[-1, 0, 0], [[-1, -1, 1], [-1, -1, -1], [-1, 1, -1], [-1, 1, 1]]],
+      [[0, 1, 0], [[-1, 1, -1], [1, 1, -1], [1, 1, 1], [-1, 1, 1]]],
+      [[0, -1, 0], [[-1, -1, 1], [1, -1, 1], [1, -1, -1], [-1, -1, -1]]],
+      [[0, 0, 1], [[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]]],
+      [[0, 0, -1], [[1, -1, -1], [-1, -1, -1], [-1, 1, -1], [1, 1, -1]]],
+    ];
+    const positions = [], normals = [], indices = [];
+    const mkAttr = (arr) => ({
+      array: new Float32Array(arr), count: arr.length / 3, itemSize: 3,
+      getX: (i) => arr[i * 3], getY: (i) => arr[i * 3 + 1], getZ: (i) => arr[i * 3 + 2],
+    });
+    FACES.forEach(([n, quad], f) => {
+      for (const [x, y, z] of quad) {
+        positions.push((x * w) / 2, (y * h) / 2, (z * d) / 2);
+        normals.push(...n);
+      }
+      const b = f * 4;
+      indices.push(b, b + 1, b + 2, b, b + 2, b + 3);
+    });
+    this.attributes.position = mkAttr(positions);
+    this.attributes.normal = mkAttr(normals);
+    this.index = { array: new Uint16Array(indices) };
+  }
+  translate(x, y, z) {
+    const a = this.attributes.position.array;
+    for (let i = 0; i < a.length; i += 3) { a[i] += x; a[i + 1] += y; a[i + 2] += z; }
+    return this;
+  }
+}
+export const BoxGeometry = StubBoxGeometry;
 export const PlaneGeometry = DummyGeometry;
 export const SphereGeometry = DummyGeometry;
 export const BufferGeometry = DummyGeometry;

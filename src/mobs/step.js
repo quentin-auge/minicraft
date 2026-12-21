@@ -9,7 +9,7 @@
 // (stepVertical), and the shared lane teardown (dropLane). Three-free;
 // positions are plain {x, y, z}.
 import { BLOCK_INFO, LOG, LEAVES, isLiquid, isSolidId } from "../core/blocks.js";
-import { getBlock, dimInfinite } from "../core/store.js";
+import { getBlock, dimInfinite, worldRevision, colTopIdx } from "../core/store.js";
 import { dropAllowed, floatTargetY } from "./livestock.js";
 import { mobCanFloat } from "./registry.js";
 import { normYaw } from "./corridor.js";
@@ -1049,17 +1049,48 @@ export function stepShoreHop(mob, dt) {
   return false;
 }
 
+// groundBelow memo: the herd re-reads the same columns several times per
+// tick (datum + windowed probes per mob, lite spot retries), and a column
+// scan is up to `depth` Map reads. The memo is stamped by worldRevision —
+// any voxel write, reset or dimension switch bumps it and the cache drops
+// whole, so a hit is always the live answer (bulk-write loops bump once
+// at their end, before any mob sensing reads). Bounded: full clear past
+// GROUND_CACHE_MAX columns.
+const GROUND_CACHE_MAX = 16384;
+const groundCache = new Map(); // colTopIdx -> Map<(top+100000)*2048+depth, top|null>
+let groundCacheRev = -1;
 export function groundBelow(px, py, pz, depth = 8) {
   const bx = Math.floor(px), bz = Math.floor(pz);
   const top = Math.floor(py);
+  if (worldRevision !== groundCacheRev) {
+    groundCache.clear();
+    groundCacheRev = worldRevision;
+  }
+  const cacheable = depth < 2048;
+  let inner = null, ikey = 0, ci = 0;
+  if (cacheable) {
+    ci = colTopIdx(bx, bz);
+    ikey = (top + 100000) * 2048 + depth;
+    inner = groundCache.get(ci);
+    if (inner && inner.has(ikey)) return inner.get(ikey);
+  }
   // Vertical datum (see ARCHITECTURE.md): bounded dims stop at the y = 0
   // floor; infinite dims scan below it — the depth cap bounds the cost
   // either way (8 by default; windowed reads pass their own window).
   const stop = dimInfinite() ? top - depth : 0;
+  let result = null;
   for (let by = top; by > top - depth && by >= stop; by--) {
-    if (isSolidCell(bx, by, bz)) return by + 1;
+    if (isSolidCell(bx, by, bz)) { result = by + 1; break; }
   }
-  return null;
+  if (cacheable) {
+    if (!inner) { inner = new Map(); groundCache.set(ci, inner); }
+    inner.set(ikey, result);
+    if (groundCache.size > GROUND_CACHE_MAX) {
+      groundCache.clear();
+      groundCacheRev = worldRevision;
+    }
+  }
+  return result;
 }
 
 // Ground top inside a step window measured from `fromCell`: the tall

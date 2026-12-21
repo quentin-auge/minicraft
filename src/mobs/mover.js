@@ -4238,6 +4238,23 @@ function cruiseLane(mob, dt, supported, floating, res, rand = Math.random, peerG
   return true;
 }
 
+// Cosmetic gait pose (scene only): alternating leg swing + tail sway from
+// legPhase, mirrored onto the root yaw. Shared by the full tick and the
+// farm.js lite LOD so distant walkers animate identically; neutral=true
+// parks the limbs (idle/blocked lite mobs never stand mid-stride).
+export function applyLegPose(mob, neutral = false) {
+  if (!mob.root) return;
+  const legs = mob.root.userData.legs ?? [];
+  for (let i = 0; i < legs.length; i++) {
+    legs[i].pivot.rotation.x = neutral ? 0
+      : Math.sin(mob.legPhase + (i % 2 ? Math.PI : 0) + (i > 1 ? 0.6 : 0)) * 0.5;
+  }
+  if (mob.root.userData.tailGroup) {
+    mob.root.userData.tailGroup.rotation.y = neutral ? 0 : Math.sin(mob.legPhase * 0.5) * 0.3;
+  }
+  mob.root.rotation.y = mob.yaw;
+}
+
 // Full per-mob tick: entry attraction, stuck detection, target refresh,
 // servo/roam/wander planes, gravity/float vertical, cosmetic gait (scene
 // only). pickTarget is injected (farm.js) so this stays world-free; it now
@@ -5189,14 +5206,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // Cosmetic: alternating leg swing + tail sway while walking (scene only).
   // Frozen mobs keep their restored phase: no moonwalking in place.
   if (!frozen) mob.legPhase += dt * mob.speed * 4;
-  if (mob.root) {
-    const legs = mob.root.userData.legs;
-    for (let i = 0; i < legs.length; i++) {
-      legs[i].pivot.rotation.x = Math.sin(mob.legPhase + (i % 2 ? Math.PI : 0) + (i > 1 ? 0.6 : 0)) * 0.5;
-    }
-    mob.root.userData.tailGroup.rotation.y = Math.sin(mob.legPhase * 0.5) * 0.3;
-    mob.root.rotation.y = mob.yaw;
-  }
+  applyLegPose(mob);
 }
 
 // Local stall gate (extracted from tickFarmMob): the fast path for

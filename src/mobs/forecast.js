@@ -1269,9 +1269,13 @@ export function planGroup(peers, dt, grid = null) {
   // see. Null when grid is null (full scan covers everything).
   const NS = Math.max(1, Math.round(PREDICT_T / FORECAST_STEP));
   const trajGrids = grid ? Array.from({ length: NS }, () => new Map()) : null;
+  // Ranks computed once per call (the sort comparator used to re-derive
+  // them O(n log n) times); state cannot change mid-sort, so identical.
+  const ranks = new Map();
+  for (const m of reservations.keys()) ranks.set(m, mobRank(m));
   const order = [...reservations.keys()]
-    .filter((m) => mobRank(m) >= 0)
-    .sort((a, b) => mobRank(b) - mobRank(a) ||
+    .filter((m) => ranks.get(m) >= 0)
+    .sort((a, b) => ranks.get(b) - ranks.get(a) ||
       (b.stuckT ?? 0) - (a.stuckT ?? 0) || (a._peerIdx ?? 0) - (b._peerIdx ?? 0));
   for (const mob of order) {
     // Sticky age accrues every group tick; a fresh sidestep re-stamps it.

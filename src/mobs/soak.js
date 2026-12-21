@@ -983,6 +983,17 @@ function nextHead(st, mob, q) {
   recomputeRoute(st, mob, q);
 }
 
+// Demotion release (farm.js LOD): hand the queued cells back to
+// pending first (still soaked-marked, dispatchable by anyone later),
+// then the field-for-field release above.
+export function releaseSoakToPending(mob) {
+  const st = stateFor(mob.dim ?? "over");
+  for (const c of mob._soakQueue ?? []) {
+    if (soakLive(c)) st.pending.set(cellKey(c.x, c.y, c.z), c);
+  }
+  releaseMob(mob);
+}
+
 function releaseMob(mob) {
   clearNav(mob);
   mob._soakQueue = null;

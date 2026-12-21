@@ -389,6 +389,14 @@ export function scatterTops(total, rand = Math.random) {
   const out = [];
   const taken = (x, y, z) => out.some(
     (s) => (s.x - x) ** 2 + (s.y - y) ** 2 + (s.z - z) ** 2 < 36);
+  const take = (top, ck) => {
+    if (!top) return false;
+    const p = { x: top.x + 0.5, y: top.y + 1, z: top.z + 0.5 };
+    if (taken(p.x, p.y, p.z)) return false;
+    pinned.add(ck);
+    out.push(p);
+    return true;
+  };
   for (const [dx, dy, dz, len] of OFFSETS) {
     if (len > 8 || out.length >= total) break;
     ensureTntCell(dx, 1 + dy, dz, null);
@@ -396,17 +404,9 @@ export function scatterTops(total, rand = Math.random) {
     if (!rec || rec.hole) continue;
     // One guaranteed top, then one random top: ~2 mobs per cloud spreads
     // the herd over the prefilled neighborhood before generating farther.
-    const s = scanCloudTop(rec);
-    if (s && !taken(s.x + 0.5, s.y + 1, s.z + 0.5)) {
-      pinned.add(cellKey(dx, 1 + dy, dz));
-      out.push({ x: s.x + 0.5, y: s.y + 1, z: s.z + 0.5 });
-    }
-    if (out.length >= total) break;
-    const r2 = randomCloudTop(rec, rand);
-    if (r2 && !taken(r2.x + 0.5, r2.y + 1, r2.z + 0.5)) {
-      pinned.add(cellKey(dx, 1 + dy, dz));
-      out.push({ x: r2.x + 0.5, y: r2.y + 1, z: r2.z + 0.5 });
-    }
+    const ck = cellKey(dx, 1 + dy, dz);
+    if (take(scanCloudTop(rec), ck) && out.length >= total) break;
+    take(randomCloudTop(rec, rand), ck);
   }
   return out;
 }

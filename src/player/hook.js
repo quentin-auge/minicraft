@@ -409,6 +409,11 @@ export function setMobAlpha(mob, alpha) {
   if (!root) return;
   if (mob._alpha === alpha) return;
   mob._alpha = alpha;
+  // Instanced herd bodies (farm quadrupeds) render through shared herd
+  // meshes, so per-mob alpha forwards to the sync's ghost pool instead
+  // of a root traverse (the setPaintTint pattern in paint.js).
+  const heldHook = root.userData?.setHeldAlpha;
+  if (typeof heldHook === "function") { heldHook(alpha); return; }
   const trans = alpha < 1;
   if (!root.userData.ghostCloned) {
     root.userData.ghostCloned = true;
@@ -443,6 +448,10 @@ export function setMobAlphaFaded(mob, alpha) {
   const root = mob?.root;
   if (!root) return;
   if (mob._alpha === alpha) return;
+  // Instanced herd bodies fade by value only (the ghost pool reads it
+  // every sync): forward and skip the clone establishment below.
+  const heldHook = root.userData?.setHeldAlpha;
+  if (typeof heldHook === "function") { heldHook(alpha); return; }
   if (!root.userData.ghostCloned) {
     setMobAlpha(mob, alpha);
     return;
