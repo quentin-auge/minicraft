@@ -142,7 +142,7 @@ assert.equal(quadInstanceCount("pig"), 0, "lod: cleared kind instances nothing")
 // contrast (dark cow spots) survives the multiply.
 for (const hex of [0x2255ff, 0xffdd22]) {
   const target = new StubColor(hex);
-  for (const kind of ["pig", "cow"]) {
+  for (const kind of ["pig", "cow", "wolf"]) {
     const avg = quadAvgColor(kind, "static");
     const ratio = normalizedTint(kind, "static", hex);
     for (const ch of ["r", "g", "b"]) {

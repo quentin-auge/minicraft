@@ -21,7 +21,7 @@ import {
   makeStepOk, makeCellFree, makeCellSolid, turnTo, moveClamped, moveVector, driveToward, strideTarget,
   dropLane, TURN_RATE, VIRTUAL_W, NO_EXPIRY, SPIN, descendOk, slideDeflect,
   segmentWalkable, aabbIntersectsSolid, mobFloatDrive, commitStanceCellY, datumFlatAt, groundStepOk, outerCornerPass,
-  SOFT_NOSE_GRACE,
+  SOFT_NOSE_GRACE, lipGraze,
 } from "./step.js";
 import { commitOwnsLevel } from "./arbiter.js";
 import { isLiquid } from "../core/blocks.js";
@@ -1103,7 +1103,7 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     const edge = c.diag === true
       || (c.via != null && mob.pos.y >= c.viaY - VIA_LEAVE_DROP);
     const base = makeStepOk(mob, supported, floating, mob.nose.along, mob.yaw, 0, shrink,
-      isStepCommit(mob) || latched === true, edge, c.entry === true ? SOFT_NOSE_GRACE : null);
+      isStepCommit(mob) || latched === true, edge, c.entry === true ? Math.max(SOFT_NOSE_GRACE, lipGraze(mob)) : null);
     const inner0 = blocked ? (nx, nz) => base(nx, nz) && !blocked(nx, nz) : base;
     // Seam-point lock (onewide.js): an ordinary commit never
     // re-crosses a corner point it just crossed within the episode

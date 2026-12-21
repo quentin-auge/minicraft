@@ -1,4 +1,4 @@
-// Farm livestock: pigs and cows from the generic quadruped plan. Types
+// Farm livestock: pigs, cows and wolves from the generic quadruped plan. Types
 // are dimension-agnostic (spawn policy is just a point supplier, the pen
 // by default); enterDimHerd restocks each dim fresh on boot/travel —
 // farm mobs deliberately do NOT persist across dimensions (TEMP herd).
@@ -63,21 +63,43 @@ const mergedMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness
 
 // Merge a list of colored boxes into one geometry (vertex colors carry
 // the per-part coat colors). Quadruped parts only — boxes in, box out.
+function faceName(x, y, z) {
+  return x > 0.5 ? "+x" : x < -0.5 ? "-x" : y > 0.5 ? "+y" : y < -0.5 ? "-y" : z > 0.5 ? "+z" : "-z";
+}
 function mergedBoxes(parts) {
   const positions = [], normals = [], colors = [], indices = [];
   const c = new THREE.Color();
   let base = 0;
   for (const p of parts) {
     const geo = new THREE.BoxGeometry(p.size[0], p.size[1], p.size[2]);
-    geo.translate(p.at[0], p.at[1], p.at[2]);
     c.setHex(p.color);
     const pos = geo.attributes.position, nor = geo.attributes.normal;
+    // Optional per-part rotX: rotate the local box about X, then translate.
+    const cosX = p.rotX ? Math.cos(p.rotX) : 1, sinX = p.rotX ? Math.sin(p.rotX) : 0;
     for (let i = 0; i < pos.count; i++) {
-      positions.push(pos.getX(i), pos.getY(i), pos.getZ(i));
-      normals.push(nor.getX(i), nor.getY(i), nor.getZ(i));
+      const vx = pos.getX(i);
+      let vy = pos.getY(i), vz = pos.getZ(i);
+      let nx = nor.getX(i), ny = nor.getY(i), nz = nor.getZ(i);
+      if (p.rotX) {
+        [vy, vz] = [vy * cosX - vz * sinX, vy * sinX + vz * cosX];
+        [ny, nz] = [ny * cosX - nz * sinX, ny * sinX + nz * cosX];
+      }
+      positions.push(vx + p.at[0], vy + p.at[1], vz + p.at[2]);
+      normals.push(nx, ny, nz);
       colors.push(c.r, c.g, c.b);
     }
-    for (const v of geo.index.array) indices.push(v + base);
+    // Optional `faces`: emit only the listed faces (flush color shells
+    // with no buried faces slicing through the translucent ghost pools).
+    if (p.faces) {
+      const idx = geo.index.array;
+      for (let i = 0; i < idx.length; i += 3) {
+        const n0 = idx[i];
+        if (!p.faces.includes(faceName(nor.getX(n0), nor.getY(n0), nor.getZ(n0)))) continue;
+        indices.push(idx[i] + base, idx[i + 1] + base, idx[i + 2] + base);
+      }
+    } else {
+      for (const v of geo.index.array) indices.push(v + base);
+    }
     base += pos.count;
     geo.dispose();
   }
@@ -95,7 +117,7 @@ function mergedBoxes(parts) {
 const quadGeomCache = new Map();
 const quadAvgCache = new Map(); // kind:which -> surface-weighted average coat color
 const _avgCol = new THREE.Color();
-function quadGeometryFor(kind, which) {
+export function quadGeometryFor(kind, which) {
   const key = `${kind}:${which}`;
   let geo = quadGeomCache.get(key);
   if (geo) return geo;
@@ -109,8 +131,17 @@ function quadGeometryFor(kind, which) {
       { ...spec.snout, color: col.snout },
       ...(spec.nostrils?.at ?? []).map((at) => ({ size: spec.nostrils.size, at, color: INK_COLOR })),
       ...(spec.horns?.at ?? []).map((at) => ({ size: spec.horns.size, at, color: HORN_COLOR })),
-      ...spec.eyes.at.map((at) => ({ size: spec.eyes.size, at, color: INK_COLOR })),
+      ...(spec.ears?.at ?? []).map((at) => ({ size: spec.ears.size, at, color: col[spec.ears.color] ?? col.body })),
+      ...spec.eyes.at.map((at) => ({ size: spec.eyes.size, at, color: col.eye ?? INK_COLOR })),
+      // Generic extra parts (flush shells/plates): color is a role key
+      // into the kind's color map, at single or per-instance list.
+      ...(spec.extras ?? []).flatMap((e) => {
+        const ats = Array.isArray(e.at[0]) ? e.at : [e.at];
+        return ats.map((at) => ({ size: e.size, at, color: col[e.color] ?? col.body, ...(e.faces ? { faces: e.faces } : {}) }));
+      }),
     ];
+  } else if (spec.tail.parts) {
+    parts = spec.tail.parts.map((tp) => ({ ...tp, color: col[tp.color] ?? col.body }));
   } else if (spec.tail.kind === "coil") {
     parts = [];
     for (let ti = 0; ti < spec.tail.segs; ti++) {
@@ -559,10 +590,10 @@ function disposeFarmMob(mob) {
   mobs.delete(mob);
 }
 
-for (const kind of ["pig", "cow"]) {
+for (const kind of ["pig", "cow", "wolf"]) {
   registerMobType({
     key: kind,
-    label: kind === "pig" ? "Pig" : "Cow",
+    label: LIVESTOCK_SPECS[kind].label ?? kind[0].toUpperCase() + kind.slice(1),
     capabilities: { walk: true, float: true, grabbable: true },
     create: (ctx) => makeFarmMob(kind, ctx),
     tick: (mob, dt) => {
@@ -684,10 +715,11 @@ export function spawnQuadrupedAt(kind, scene, x, z, y, rand = Math.random, dimNa
   return mob;
 }
 
-// Random-pair wrapper (legacy debug path, browser hook rig): picks cow or
-// pig, then places it like the registry spawn hooks do.
+// Random-kind wrapper (legacy debug path, browser hook rig): picks cow,
+// pig or wolf, then places it like the registry spawn hooks do.
+const FARM_KINDS = ["pig", "cow", "wolf"];
 export function spawnFarmMobAt(scene, x, z, y, rand = Math.random) {
-  const kind = rand() < 0.5 ? "cow" : "pig";
+  const kind = FARM_KINDS[Math.floor(rand() * FARM_KINDS.length) % FARM_KINDS.length];
   return spawnQuadrupedAt(kind, scene, x, z, y, rand);
 }
 
@@ -726,8 +758,9 @@ function boundedScatterSpots(dimName, total, rand) {
 
 // Enter a dimension's farm population, no persistence: wipe the dim's
 // farm mobs, restock the overworld pen, then scatter the wild herd
-// (100 pig + 100 cow where the spec carries `herd`). Called on boot and
-// on every portal travel, so the herd never accumulates across trips.
+// (the spec's `herd` count per herd kind where carried). Called on boot
+// and on every portal travel, so the herd never accumulates across trips.
+const HERD_KINDS = FARM_KINDS;
 export function enterDimHerd(scene, dimName = "over") {
   sceneRef = scene;
   activeDim = dimName;
@@ -737,11 +770,10 @@ export function enterDimHerd(scene, dimName = "over") {
   if (perKind > 0) {
     const rand = scatterRand(dimName);
     const spots = dimName === "tnt"
-      ? scatterTops(perKind * 2, rand)
-      : boundedScatterSpots(dimName, perKind * 2, rand);
+      ? scatterTops(perKind * HERD_KINDS.length, rand)
+      : boundedScatterSpots(dimName, perKind * HERD_KINDS.length, rand);
     spots.forEach((s, i) => {
-      const kind = i % 2 === 0 ? "pig" : "cow";
-      spawnQuadrupedAt(kind, scene, s.x, s.z, s.y, rand, dimName);
+      spawnQuadrupedAt(HERD_KINDS[i % HERD_KINDS.length], scene, s.x, s.z, s.y, rand, dimName);
     });
   }
   syncLegInstances(dimName); // legs visible behind the menu before tick 1

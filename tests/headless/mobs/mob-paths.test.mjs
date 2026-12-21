@@ -883,13 +883,13 @@ console.log("PASS turn nose overlap (muret + trench)");
 // (turn after a U-turn) — goal-gated like their branch tests, both body
 // plans. Bounds pin "no worse than before", not zero.
 const TURN_NOSE_ARMS = [
-  ["lstubret", (m) => Math.floor(m.pos.z) <= 0 && Math.floor(m.pos.x) === 0, 1500, [1], { pig: 35, cow: 45 }],
-  ["t", (m) => Math.floor(m.pos.z) === 2 && (Math.floor(m.pos.x) === 0 || Math.floor(m.pos.x) === 2), 1200, [500, 501], { pig: 35, cow: 40 }],
-  ["cross", (m) => ["1,3", "0,1", "2,1"].includes(`${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`), 1500, [900], { pig: 20, cow: 25 }],
+  ["lstubret", (m) => m.pos.z <= 1 + Math.max(0, m.nose.along + m.nose.r - 1.09) && Math.floor(m.pos.x) === 0, 1500, [1], { pig: 35, cow: 45, wolf: 60 }],
+  ["t", (m) => Math.floor(m.pos.z) === 2 && (Math.floor(m.pos.x) === 0 || Math.floor(m.pos.x) === 2), 1200, [500, 501], { pig: 35, cow: 40, wolf: 55 }],
+  ["cross", (m) => ["1,3", "0,1", "2,1"].includes(`${Math.floor(m.pos.x)},${Math.floor(m.pos.z)}`), 1500, [900], { pig: 20, cow: 25, wolf: 35 }],
 ];
 for (const kind of ["muret", "trench"]) {
   for (const [name, goal, maxTicks, seeds, bounds] of TURN_NOSE_ARMS) {
-    for (const animal of ["pig", "cow"]) {
+    for (const animal of ["pig", "cow", "wolf"]) {
       for (const seed of (animal === "pig" ? seeds : [seeds[0]])) {
         const r = runNoseOverlap(kind, name, { seed, maxTicks, goal, animal });
         assert.ok(r.done, `${kind}/${animal}/turn-nose ${name} seed${seed}: completed`);
@@ -945,9 +945,9 @@ function runStubEpisode(kind, animal) {
   }
   return { trace, hits, done };
 }
-const STUB_NOSE = { pig: 85, cow: 90 };
+const STUB_NOSE = { pig: 85, cow: 90, wolf: 110 };
 for (const kind of ["muret", "trench"]) {
-  for (const animal of ["pig", "cow"]) {
+  for (const animal of ["pig", "cow", "wolf"]) {
     const r = runStubEpisode(kind, animal);
     assert.ok(r.done, `${kind}/${animal}/stub-nose: mouth stop, U-turn, walked back`);
     assert.ok(r.hits <= STUB_NOSE[animal], `${kind}/${animal}/stub-nose: ${r.hits} nose ticks`);
@@ -1221,7 +1221,7 @@ console.log("PASS muret≡trench equivalence");
 // --- nose clearance: 1-wide terminal seeks stop at the front-tip boundary
 // for both body plans, then rotate and turn away without driving the head
 // through the terminal block.
-for (const animal of ["pig", "cow"]) {
+for (const animal of ["pig", "cow", "wolf"]) {
   buildRig("muret", LAYOUTS.deadend);
   const mob = makeTestMob(animal, 0.5, FEET, 1.5, 0);
   mob.lane = { axis: 0, entry: Math.PI, lockX: -1, lockZ: -1 };

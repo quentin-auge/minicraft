@@ -24,9 +24,9 @@ assert.equal(mobLabel("__spawn_zebra"), "Zebra");
 registerMobType({ key: "__spawn_plain" });
 assert.equal(mobLabel("__spawn_plain"), "__spawn_plain"[0].toUpperCase() + "__spawn_plain".slice(1));
 
-// --- selection defaults to the classic farm pair ---
+// --- selection defaults to the farm trio ---
 const fresh = createSpawnSelection();
-assert.deepEqual([...fresh.keys].sort(), ["cow", "pig"]);
+assert.deepEqual([...fresh.keys].sort(), ["cow", "pig", "wolf"]);
 assert.equal(fresh.cursor, 0);
 
 // --- cursor wraps at both ends ---

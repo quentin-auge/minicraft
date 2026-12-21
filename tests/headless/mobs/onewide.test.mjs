@@ -610,7 +610,7 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
   resetWorld("over"); setDimension("over");
   fill(-30, 0, -30, 32, 0, 30, STONE); // floor tops y=1
   for (const [x, top] of [[0, 2], [1, 3], [2, 4], [3, 5], [4, 6]]) fill(x, 0, 0, x, top - 1, 0, STONE);
-  for (const kind of ["pig", "cow"]) {
+  for (const kind of ["pig", "cow", "wolf"]) {
     const m = makeFarmMob(kind, -2.5, 1, 0.5, Math.PI / 2, kind === "pig" ? 91 : 92);
     m.target = null; m.wanderT = 1e9; m.stepRng = () => 0;
     let topped = -1, descended = -1, sawClimb = false, sawDescent = false;

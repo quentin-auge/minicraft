@@ -42,7 +42,7 @@
 // deterministic backstop after a refused or empty violet scan): the passage
 // opens with no approach walk.
 import { ENTRY_P, ENTRY_SCAN_T, ENTRY_TIMEOUT, ENTRY_COOL_T, ENTRY_STALL_T, CARDINALS, findEntries, dirVec, snapCardinal, normYaw, isTwoWideMouth, mouthPairCells, mouthKey, mouthCellKey } from "./corridor.js";
-import { makeCellFree, makeCellSolid, makeCellSolidTall, dropLane, NO_EXPIRY, segmentWalkable, mobFloatDrive, commitStanceCellY, datumCellAt, levelFreeAt, levelBankAt, levelSolidAt, effStepUp, makeStepOk, aabbIntersectsSolid, SOFT_NOSE_GRACE } from "./step.js";
+import { makeCellFree, makeCellSolid, makeCellSolidTall, dropLane, NO_EXPIRY, segmentWalkable, mobFloatDrive, commitStanceCellY, datumCellAt, levelFreeAt, levelBankAt, levelSolidAt, effStepUp, makeStepOk, aabbIntersectsSolid, SOFT_NOSE_GRACE, lipGraze } from "./step.js";
 import { roamSpan, ARRIVE_D, SPAN_MAX, exitMouth, ALIGN_T } from "./roam.js";
 import { navOnPath } from "./nav.js";
 import { isStepCommit, lipFlight } from "./stairs.js";
@@ -269,7 +269,10 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
       // handing off into a vetoed push would pivot in the graze, then
       // wedge right back where the re-approach already failed.
       const sup = ctx.supported ?? true, flt = ctx.floating ?? false;
-      const pushGate = makeStepOk(mob, sup, flt, mob.nose.along, pushYaw, 0, 0, false, false, SOFT_NOSE_GRACE);
+      // Nose shrink at least the lip graze: a long snout's disc
+      // touches the far bank past the slot while the body is still
+      // entering it (the landing fit's own allowance, one contract).
+      const pushGate = makeStepOk(mob, sup, flt, mob.nose.along, pushYaw, 0, 0, false, false, Math.max(SOFT_NOSE_GRACE, lipGraze(mob)));
       const step = Math.max(1e-4, (mob.speed ?? 0) * dt);
       const pushOk = pushGate(mob.pos.x + Math.sin(pushYaw) * step, mob.pos.z + Math.cos(pushYaw) * step);
       if (!(yawOk && (nearOk || ((r.stallT ?? 0) > ENTRY_STALL_T && pushOk)))) return true;

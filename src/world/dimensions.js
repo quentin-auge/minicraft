@@ -61,7 +61,7 @@ export const DIMENSIONS = [
     // moon snow, moon-band hotbar), band-sliced ultra wipes, black-above-
     // the-clouds sky (via the null env default).
     moon: true,
-    herd: 100, // wild pig/cow scatter per kind on entry (farm.js enterDimHerd)
+    herd: 100, // wild pig/cow/wolf scatter per kind on entry (farm.js enterDimHerd)
     ultra: { bands: true },
     skyGrapple: false,
     generate: (seed) => generateOverworld(seed, dimFloorY("over")),
@@ -84,7 +84,7 @@ export const DIMENSIONS = [
     // 256 plus the shared margin). Sky-grapple allowed (synthesized lattice
     // clouds past the fog).
     moon: false,
-    herd: 100, // wild pig/cow scatter per kind on entry (farm.js enterDimHerd)
+    herd: 100, // wild pig/cow/wolf scatter per kind on entry (farm.js enterDimHerd)
     ultra: { bands: false, cubeR: 256 + ULTRA_MARGIN },
     skyGrapple: true,
     generate: (seed) => generateTntDimension(seed),
@@ -147,7 +147,7 @@ export const DIMENSIONS = [
       space: false, dome: "nether",
     },
     fullView: true,
-    herd: 100, // wild pig/cow scatter per kind on entry (farm.js enterDimHerd)
+    herd: 100, // wild pig/cow/wolf scatter per kind on entry (farm.js enterDimHerd)
     moon: false,
     // Fixed level box (terrain plus margin on XZ, past the highest volcano
     // peak on top): summits go even from a sea-level ignition.

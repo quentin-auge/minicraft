@@ -1056,7 +1056,7 @@ function chainSpiralRig(levels = 16, topY = 24) {
   }
   return { floorTop: floorY + 1, floorY, topY };
 }
-for (const kind of ["pig", "cow"]) {
+for (const kind of ["pig", "cow", "wolf"]) {
   const { floorTop, topY } = chainSpiralRig();
   // The mob starts on the top plate, off the central pillar.
   const mob = makeMob(2.5, topY, 0.5, 0, mulberry32(7), kind);
@@ -1065,7 +1065,7 @@ for (const kind of ["pig", "cow"]) {
   assert.ok(minY(trace) <= floorTop + 1e-3,
     `chain-spiral: the yellow commit walks the chain spiral down (${minY(trace)} vs ${floorTop})`);
 }
-for (const kind of ["pig", "cow"]) {
+for (const kind of ["pig", "cow", "wolf"]) {
   const { floorTop, topY } = chainSpiralRig();
   const mob = makeMob(2.5, topY, 0.5, 0, mulberry32(7), kind);
   const plan = assignNav(mob, createTarget("block", { x: 6, y: floorTop - 1, z: 6 }));
@@ -1103,7 +1103,7 @@ function chainSpiralPlatesRig(levels = 16, topY = 24) {
   }
   return { floorTop: floorY + 1, topY };
 }
-for (const kind of ["pig", "cow"]) {
+for (const kind of ["pig", "cow", "wolf"]) {
   for (const mode of ["yellow", "nav"]) {
     const { floorTop, topY } = chainSpiralPlatesRig();
     const mob = makeMob(6.5, floorTop, 6.5, Math.atan2(-6, -6), mulberry32(11), kind);
@@ -1840,7 +1840,7 @@ function flightRigMatrix({ dx, dz, down, W, L, N, bare = false }) {
   for (const cfg of configs) {
     for (const [dx, dz] of DIRS8) {
       for (const down of [true, false]) {
-        for (const kind of ["pig", "cow"]) {
+        for (const kind of ["pig", "cow", "wolf"]) {
           const rig = flightRigMatrix({ dx, dz, down, ...cfg });
           const [sx, sy, sz] = rig.start;
           const mob = makeMob(sx, sy, sz, rig.yaw, mulberry32(11), kind);
@@ -1908,7 +1908,7 @@ function flightRigMatrix({ dx, dz, down, W, L, N, bare = false }) {
 }
 {
   for (const [dx, dz] of [[1, 0], [0, 1], [1, 1]]) {
-    for (const kind of ["pig", "cow"]) {
+    for (const kind of ["pig", "cow", "wolf"]) {
       const rig = flightRigMatrix({ dx, dz, down: false, W: 1, L: 1, N: 3 });
       // Submerge the start platform and the first two treads: the
       // flight surfaces between tread 2 and 3.
@@ -2025,7 +2025,7 @@ function orthogonalRig(legLen) {
 }
 for (const legLen of [1, 2]) {
   const { path, xc } = orthogonalRig(legLen);
-  for (const kind of ["pig", "cow"]) {
+  for (const kind of ["pig", "cow", "wolf"]) {
   // Down: from the west platform, east leg then the 90° north leg.
   let downSeen;
   {
@@ -2058,7 +2058,7 @@ console.log("PASS orthogonal-symmetry");
 
 // Colimaçon: the existing spiral rig climbed back up, ring cell by
 // ring cell in exact reverse of the descent.
-for (const kind of ["pig", "cow"]) {
+for (const kind of ["pig", "cow", "wolf"]) {
   spiralRig();
   const ring = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
   const path = ring.map(([x, z], i) => ({ x, z, y: 8 - i }));
@@ -2080,7 +2080,7 @@ console.log("PASS colimacon-up");
 // --- hop unification repro rigs: the 1x1-pad helix climbed (down
 // only until now) and a laned corridor ending in an orthogonal up
 // flight. Both must work with the same executor as the descent.
-for (const kind of ["pig", "cow"]) {
+for (const kind of ["pig", "cow", "wolf"]) {
   // Same helix as padHelixRig but lifted +16: the bounded datum
   // stops at y=0, so the test pads must live above the floor.
   resetWorld("over");
@@ -2105,7 +2105,7 @@ for (const kind of ["pig", "cow"]) {
 }
 console.log("PASS pad-up");
 
-for (const kind of ["pig", "cow"]) {
+for (const kind of ["pig", "cow", "wolf"]) {
   // Corridor in lane (servo latches it), dead-ending into an
   // orthogonal (90°) up flight: the lip take must accept the turn
   // when no flat cell continues ahead, and the climb must hop.
@@ -2172,7 +2172,7 @@ function assertContinuous(trace, label) {
   }
   return firstStep;
 }
-for (const kind of ["pig", "cow"]) {
+for (const kind of ["pig", "cow", "wolf"]) {
   const { path, topY } = longSpiralRig();
   const mob = makeMob(1.5, topY, 0.5, 0, mulberry32(11), kind);
   assert.equal(maybeTakeStair(mob, () => 0, { heading: 0 }), true, "long-spiral: down take");
@@ -2186,7 +2186,7 @@ for (const kind of ["pig", "cow"]) {
   assert.deepEqual(visitedPath(trace, path, path.length - 1), path.map((_, i) => i),
     "long-spiral down: every marche in order");
 }
-for (const kind of ["pig", "cow"]) {
+for (const kind of ["pig", "cow", "wolf"]) {
   const { path, topY } = longSpiralRig();
   const last = path[path.length - 1], prev = path[path.length - 2];
   const yaw = Math.atan2(prev.x - last.x, prev.z - last.z);
@@ -2334,7 +2334,7 @@ console.log("PASS nav-pinwheel-up");
     "nav-wall-spiral: never buried");
 }
 console.log("PASS nav-wall-spiral");
-for (const kind of ["pig", "cow"]) {
+for (const kind of ["pig", "cow", "wolf"]) {
   const { floorTop, topY } = chainSpiralRig();
   const mob = makeMob(6.5, floorTop, 6.5, Math.atan2(-6, -6), mulberry32(11), kind);
   const plan = assignNav(mob, createTarget("block", { x: 2, y: topY - 1, z: 0 }));
@@ -2435,7 +2435,7 @@ function pillarRingRig() {
   assert.ok(trace.every((p) => !aabbIntersectsSolid(p.x, p.y, p.z, mob.hw, mob.h)),
     "pillar-ring yellow: never buried");
 }
-for (const kind of ["pig", "cow"]) {
+for (const kind of ["pig", "cow", "wolf"]) {
   const path = pillarRingRig();
   const mob = makeMob(2.5, 13, -0.5, -Math.PI / 2, mulberry32(11), kind);
   const plan = assignNav(mob, createTarget("block", { x: 4, y: 19, z: 0 }));
@@ -2685,7 +2685,7 @@ console.log("PASS right-angle-diagonal");
   for (const [dx, dz] of [[1, 0], [0, 1], [1, 1], [1, -1]]) {
     for (const down of [true, false]) {
       const dir = down ? "down" : "up";
-      for (const kind of ["pig", "cow"]) {
+      for (const kind of ["pig", "cow", "wolf"]) {
         const rig = flightRigMatrix({ dx, dz, down, W: 1, L: 1, N: 6, bare: true });
         const [sx, sy, sz] = rig.start;
         const mob = makeMob(sx, sy, sz, rig.yaw, mulberry32(11), kind);
@@ -2965,7 +2965,7 @@ console.log("PASS nav-wall-descent");
     }
     return worst;
   };
-  for (const kind of ["pig", "cow"]) {
+  for (const kind of ["pig", "cow", "wolf"]) {
     for (const [name, sx, sz, yaw] of [
       ["centre", 0.5, 0.5, Math.PI / 4],
       ["west-edge", 0.15, 0.5, Math.PI / 4],
@@ -3050,7 +3050,7 @@ console.log("PASS single-cell-staging");
   };
   const tread1At = (trace, cell, lvl) =>
     trace.findIndex((p) => Math.floor(p.x) === cell[0] && Math.floor(p.z) === cell[1] && Math.abs(p.y - lvl) <= 0.6);
-  for (const kind of ["pig", "cow"]) {
+  for (const kind of ["pig", "cow", "wolf"]) {
     for (const [geo, sx, sz, yaw, tgtBlk, farPt] of [
       ["axial", 0.5, 0.5, Math.PI / 2, { x: 8, y: 13, z: 0 }, { x: 8.5, z: 0.5 }],
       ["axial", 0.5, 0.5, Math.PI / 4, { x: 8, y: 13, z: 0 }, { x: 8.5, z: 0.5 }],
@@ -3131,7 +3131,7 @@ console.log("PASS leaf-column-flights");
 // wiggle from the dock's bearing-to-centre steering (the dock faces
 // the edge axis once on the line, the roam heading lock owns the run).
 {
-  for (const kind of ["pig", "cow"]) {
+  for (const kind of ["pig", "cow", "wolf"]) {
     const h = {};
     for (let i = 1; i <= 6; i++) h[`${i},0`] = 8 + i;
     for (let x = 6; x <= 14; x++) for (let z = -4; z <= 4; z++) h[`${x},${z}`] = 14;
@@ -3177,7 +3177,7 @@ console.log("PASS axial-straightness");
     while (d < -Math.PI) d += 2 * Math.PI;
     return d;
   };
-  for (const kind of ["pig", "cow"]) {
+  for (const kind of ["pig", "cow", "wolf"]) {
     const h = {};
     for (let i = 1; i <= 6; i++) h[`${i},${i}`] = 8 + i;
     for (let x = 6; x <= 14; x++) for (let z = 6; z <= 14; z++) h[`${x},${z}`] = 14;
@@ -3230,7 +3230,7 @@ console.log("PASS diag-straightness");
     for (let x = 5; x <= 10; x++) for (let z = 5; z <= 10; z++) h[`${x},${z}`] = 13;
     buildColumns(h);
   };
-  for (const kind of ["pig", "cow"]) {
+  for (const kind of ["pig", "cow", "wolf"]) {
     for (const [name, sx, sz] of [["centre", 5.5, 5.5], ["off", 5.85, 5.15]]) {
       isoRig();
       const mob = makeMob(sx, 13, sz, -3 * Math.PI / 4, mulberry32(11), kind);
@@ -3287,7 +3287,7 @@ console.log("PASS iso-foot-descent");
     buildRig(h, { floor: 8 });
     for (let i = 1; i <= 6; i++) for (let y = 8; y < 8 + i; y++) setBlock(i, y, i, LEAVES);
   };
-  for (const kind of ["pig", "cow"]) {
+  for (const kind of ["pig", "cow", "wolf"]) {
     bottomRig();
     const mobY = makeMob(6.85, 14, 6.5, -Math.PI / 2, mulberry32(11), kind);
     mobY.lane = { axis: -Math.PI / 2, entry: Math.PI / 2, lockX: -1, lockZ: -1 };

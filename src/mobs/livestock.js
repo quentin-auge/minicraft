@@ -1,7 +1,7 @@
 // Farm-livestock specs and pen-spawn policy, three-free (headless-testable).
 // Visuals (farm.js) build meshes from LIVESTOCK_SPECS; movement dispatches
-// on the registry capability flags (walk + float for pigs and cows).
-// Anticipated kinds reuse the same shape: chicken/wolf/cat add jump,
+// on the registry capability flags (walk + float for pig, cow and wolf).
+// Anticipated kinds reuse the same shape: chicken/cat add jump,
 // fish swaps walk+float for swim, birds add fly.
 import { AIR, BLOCK_INFO, CLOUD, LEAVES, LOG, MOON, isLiquid } from "../core/blocks.js";
 import { hash2 } from "../core/noise.js";
@@ -16,8 +16,10 @@ export const FARM_WALK_DIVISOR = 2.2;
 // Quadruped body plan, in body-length units straight from master's pig/cow
 // builders: a new farm animal is data here, never a builder fork.
 // drop is the deepest legal step down, stepUp the highest legal step UP
-// (1 for every walker: stairs climb like they descend, through the
-// generalized step hop; jumpers will raise it further with its velocity).
+// — DRY windows only, per kind (pig/cow/wolf 1: stairs climb like they
+// descend, through the generalized step hop). Wet entry/exit steps
+// read through step.js `effStepUp` (the float drive's virtual +1), so
+// liquid steps stay at one block for every kind.
 export const LIVESTOCK_SPECS = {
   pig: {
     hw: 0.32, h: 0.92, drop: 1, stepUp: 1,
@@ -45,6 +47,35 @@ export const LIVESTOCK_SPECS = {
     tail: { kind: "strand", at: [0, 1.02, -0.63] },
     colors: { body: 0xf5f0eb, spot: 0x3b342f, leg: 0x6b5a48, snout: 0xde9aa0 },
   },
+  // Master's wolf, body plan as data: hw/h are his AABB (0.30/0.90), parts
+  // straight from makeWolfMesh. Same farm capabilities and dry windows as
+  // pig/cow (walk + float + grabbable, drop/stepUp 1) — NOT master's
+  // jumping kind: the collar master keeps hidden (WOLF_SHOW_COLLAR=false)
+  // is dropped, and the single grey fur needs no robes. Belly/tail shades
+  // are master's darken(fur, 0.72/0.58); ears take master's dark ear
+  // colour (the ears.color/coat keys in farm.js); the belly is a flush
+  // shell over the band the master's box shows below the body, so no
+  // buried face slices the translucent ghost pools. Debug paint roles
+  // follow pig/cow: belly/tail/ears are shade parts (the mode
+  // colour darkened to their luminance), nose/eyes stay ink fixed.
+  wolf: {
+    hw: 0.30, h: 0.90, drop: 1, stepUp: 1, label: "Wolf",
+    body: { size: [0.92, 0.58, 1.18], at: [0, 0.62, 0] },
+    head: { size: [0.54, 0.52, 0.56], at: [0, 0.82, 0.74] },
+    snout: { size: [0.34, 0.24, 0.44], at: [0, 0.74, 1.08] },
+    ears: { size: [0.16, 0.20, 0.12], at: [[-0.18, 1.14, 0.72], [0.18, 1.14, 0.72]], color: "ear", coat: "shade" },
+    eyes: { size: [0.08, 0.08, 0.02], at: [[-0.16, 0.92, 1.02], [0.16, 0.92, 1.02]] },
+    extras: [
+      { size: [0.72, 0.06, 0.82], at: [0, 0.30, 0.05], color: "belly", coat: "shade", faces: ["-y", "+x", "-x", "+z", "-z"] },
+      { size: [0.14, 0.10, 0.08], at: [0, 0.78, 1.30], color: "nose", coat: "fixed" },
+    ],
+    legs: { size: [0.18, 0.38, 0.18], at: [[-0.28, 0.19, -0.40], [0.28, 0.19, -0.40], [-0.28, 0.19, 0.40], [0.28, 0.19, 0.40]] },
+    tail: {
+      kind: "upright", at: [0, 0.60, -0.72],
+      parts: [{ size: [0.20, 0.20, 0.42], at: [0, 0, 0], color: "tail", coat: "shade", rotX: 0.35 }],
+    },
+    colors: { body: 0xc8cdd2, leg: 0xc8cdd2, snout: 0xd9c1a5, belly: 0x909497, tail: 0x74777a, ear: 0x1a1a1a, nose: 0x111111 },
+  },
 };
 
 // Body circles derived from the visual spec: core half-width plus nose
@@ -56,7 +87,7 @@ export const LIVESTOCK_SPECS = {
 // radius, so the slightest ray intersection latches — no margin, exact
 // extents. Physics keeps the tight hw/h; only picking reads grabR/grabH.
 // Pure and headless-testable.
-const CIRCLE_PARTS = ["body", "head", "snout", "eyes", "nostrils", "horns", "legs", "spots"];
+const CIRCLE_PARTS = ["body", "head", "snout", "ears", "eyes", "nostrils", "horns", "legs", "spots"];
 // Rearward slack for the tail group origin: exact for backward tails
 // (pig coil), a conservative overestimate for hanging ones (cow strand)
 // — stopping earlier near walls behind is always the safe direction.

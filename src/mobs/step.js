@@ -913,15 +913,35 @@ export function landingHasWayOn(mob, tx, ty, tz) {
   return false;
 }
 
+// Effective nose disc under a landing allowance: the allowance first
+// shrinks the radius (the lipGraze reach rule) — but when the disc
+// CENTRE itself already sits past the front cap (a long snout on a
+// 1-deep tread: centre ahead of the tread's far edge), shrinking the
+// radius cannot clear the riser ahead, so the centre pulls back by
+// the excess: the disc front caps at 0.99 ahead of the probe point,
+// i.e. the snout's penetration into the riser cell is the allowance.
+// Short snouts (front already ≤ cap) read bit-identical to the legacy
+// radius-only shrink.
+function noseDiscForAllow(mob, noseAllow) {
+  const r = Math.max(0.05, (mob.nose?.r ?? 0) - noseAllow);
+  let along = mob.nose?.along ?? 0;
+  if (noseAllow > 0) {
+    const over = along + r - 0.99;
+    if (over > 0) along = Math.max(0, along - over);
+  }
+  return { along, r };
+}
+
 // Landing fit at a hop target: the body fits exactly, the nose fits
 // within an allowance (0 keeps the legacy exact read), no liquid under
 // the feet, headroom clear. One rule behind the centre read and the lip
 // fallback below.
 function landingFitsAt(mob, tx, ty, tz, noseAllow, allowLiquid = false) {
   if (aabbIntersectsSolid(tx, ty, tz, mob.hw, mob.h)) return false;
-  const gx = tx + Math.sin(mob.yaw) * mob.nose.along;
-  const gz = tz + Math.cos(mob.yaw) * mob.nose.along;
-  if (aabbIntersectsSolid(gx, ty, gz, Math.max(0.05, mob.nose.r - noseAllow), mob.h)) return false;
+  const disc = noseDiscForAllow(mob, noseAllow);
+  const gx = tx + Math.sin(mob.yaw) * disc.along;
+  const gz = tz + Math.cos(mob.yaw) * disc.along;
+  if (aabbIntersectsSolid(gx, ty, gz, disc.r, mob.h)) return false;
   // A wet landing is only ever read for a floater hopping onto a
   // submerged tread: buoyancy takes the feet from the tread top to
   // the ride level on touchdown, so liquid at the feet is the way on,
@@ -939,13 +959,24 @@ function landingFitsAt(mob, tx, ty, tz, noseAllow, allowLiquid = false) {
 // reaching a crown cell only within that graze reads clear on leaves
 // exactly like on stone; deeper burial still refuses.
 function noseTouchesFoliage(mob, tx, ty, tz) {
-  const gx = tx + Math.sin(mob.yaw) * mob.nose.along;
-  const gz = tz + Math.cos(mob.yaw) * mob.nose.along;
-  const r = Math.max(0.05, mob.nose.r - lipGraze(mob));
-  for (let bx = Math.floor(gx - r); bx <= Math.floor(gx + r); bx++)
-    for (let by = Math.floor(ty); by <= Math.floor(ty + mob.h); by++)
-      for (let bz = Math.floor(gz - r); bz <= Math.floor(gz + r); bz++)
+  const disc = noseDiscForAllow(mob, lipGraze(mob));
+  const gx = tx + Math.sin(mob.yaw) * disc.along;
+  const gz = tz + Math.cos(mob.yaw) * disc.along;
+  const r = disc.r;
+  // Strict box overlap per cell (ox/oz > 0), like noseHitsSolid: a
+  // disc front resting exactly on a cell boundary touches nothing —
+  // the floor-inclusive range alone would veto the lip landing of a
+  // long snout whose capped front lands flush on the next tread's edge.
+  for (let bx = Math.floor(gx - r); bx <= Math.floor(gx + r); bx++) {
+    const ox = Math.min(gx + r, bx + 1) - Math.max(gx - r, bx);
+    if (ox <= 0) continue;
+    for (let bz = Math.floor(gz - r); bz <= Math.floor(gz + r); bz++) {
+      const oz = Math.min(gz + r, bz + 1) - Math.max(gz - r, bz);
+      if (oz <= 0) continue;
+      for (let by = Math.floor(ty); by <= Math.floor(ty + mob.h); by++)
         if (getBlock(bx, by, bz) === LEAVES) return true;
+    }
+  }
   return false;
 }
 
@@ -955,7 +986,7 @@ function noseTouchesFoliage(mob, tx, ty, tz) {
 // behaviour); longer snouts (cows) get the extra they need to thread
 // the same lips instead of grinding below them. The arc keeps the
 // shared graze; only the lip landing reads this.
-function lipGraze(mob) {
+export function lipGraze(mob) {
   const reach = (mob.nose?.along ?? 0) + (mob.nose?.r ?? 0);
   return Math.max(HOP_GRAZE, reach - 1 + 0.02);
 }
@@ -1439,7 +1470,12 @@ export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = 
       // current ride (buoyancy owns the depth), or a free lateral air exit
       // over any real landing — the column always drains, no drop limit.
       const fl = liquidDriftLevelAt(mob, nx, nz, mob.pos.y);
-      const destWet = liquidOverlapAt(nx, mob.pos.y, nz, 0.05, mob.h);
+      // Destination wet reads the nose disc too: a long snout wets
+      // the column (and commits) while the footprint still stands
+      // dry on the bank — centre-only reads would stall the entry
+      // stride one step short of the water forever.
+      const destWet = liquidOverlapAt(nx, mob.pos.y, nz, 0.05, mob.h)
+        || liquidOverlapAt(nx + Math.sin(yaw) * noseAlong, mob.pos.y, nz + Math.cos(yaw) * noseAlong, mob.nose.r, mob.h);
       if (fl) {
         y = fl.y;
         floatStep = true;
@@ -1465,6 +1501,15 @@ export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = 
     // cell by construction, and full-height reads would refuse every
     // stride of a legal drift. Everywhere else the fit stays exact.
     const gx = nx + Math.sin(yaw) * noseAlong, gz = nz + Math.cos(yaw) * noseAlong;
+    // Soft-probe disc centre: pulled back under the lip front cap
+    // when the disc centre itself sits past it (see the soft branch
+    // below) — fitAt reads this disc so the float fit and the soft
+    // drive gate are one contract, not two.
+    const rLip = Math.max(0.05, mob.nose.r - lipGraze(mob));
+    const effAlong = soft && noseAlong + rLip > 0.99
+      ? Math.max(0, 0.85 - (nr + 0.03))
+      : noseAlong;
+    const fgx = nx + Math.sin(yaw) * effAlong, fgz = nz + Math.cos(yaw) * effAlong;
     // The nose reaches the lid cell before the centre does: a drift
     // ride at the nose destination counts as lidded too.
     if (mob.liquid != null && !destLidded) {
@@ -1489,7 +1534,7 @@ export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = 
           || lidGrazeLegalAt(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h));
       const hEff = (destLidded || nowLidded) ? liquidGrazeHeight(mob.h) : mob.h;
       const fitAt = (yy) => !aabbIntersectsSolid(nx, yy, nz, hw, hEff)
-        && !aabbIntersectsSolid(gx, yy, gz, nr, hEff);
+        && !aabbIntersectsSolid(fgx, yy, fgz, nr, hEff);
       if (!fitAt(mob.pos.y)) return false;
       if (!fitAt(y)) y = mob.pos.y;
       if (centerHeadroom(nx, y, nz, hEff)) return true;
@@ -1508,8 +1553,27 @@ export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = 
     // stops the body. Probed at the step level (the float level afloat),
     // like every other disc check here.
     if (soft) {
+      // The soft disc centre pulls back when the disc centre itself
+      // sits past the lip front cap (noseDiscForAllow's trigger): a
+      // long snout would otherwise veto the stride before the dock
+      // can install the hop the landing fit already admitted — the
+      // drive and the landing read one graze contract. The pulled
+      // front caps at 0.85 ahead of the candidate (not 0.99): on a
+      // diagonal the disc meets the next tread's corner cell well
+      // before its front reaches the cap along the heading, and the
+      // side overlap past the grace would stall the turn short of
+      // dock range. Short snouts (front already under the cap) keep
+      // the exact centre, bit-identical.
+      const ex = fgx, ez = fgz;
       if (!noseOverDrop(mob, nx, nz, yaw) &&
-        noseHitsSolid(gx, y, gz, nr + 0.03, mob.h, Math.sin(yaw), Math.cos(yaw), SOFT_NOSE_GRACE)) return false;
+        noseHitsSolid(ex, y, ez, nr + 0.03, mob.h, Math.sin(yaw), Math.cos(yaw), SOFT_NOSE_GRACE)) return false;
+    } else if (noseShrink != null) {
+      // Entry-style shrunk probe: centre pulls back under the same
+      // front cap as the lip disc (noseDiscForAllow) — a long snout's
+      // disc centre alone crosses the far bank before the body can
+      // reach arrival radius of the slot, deadlocking the push.
+      const effAlong = Math.min(noseAlong, Math.max(0, 0.99 - nr));
+      if (aabbIntersectsSolid(nx + Math.sin(yaw) * effAlong, y, nz + Math.cos(yaw) * effAlong, nr, mob.h)) return false;
     } else if (aabbIntersectsSolid(gx, y, gz, nr, mob.h)) return false;
     if (floatDrive) {
       if (centerHeadroom(nx, y, nz, mob.h)) return true;
