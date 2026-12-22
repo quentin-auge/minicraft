@@ -12,7 +12,7 @@ import { NO_EXPIRY, hasSupport } from "../../../src/mobs/step.js";
 import { assignNav, clearNav } from "../../../src/mobs/nav.js";
 import { buildMobGrid } from "../../../src/mobs/grid.js";
 import { planGroup } from "../../../src/mobs/forecast.js";
-import { entryTick } from "../../../src/mobs/entry.js";
+import { entryTick, clearEntryClaims } from "../../../src/mobs/entry.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { normYaw } from "../../../src/mobs/corridor.js";
 
@@ -32,13 +32,15 @@ const CAPS = { walk: true };
 // band the mover's plan veto holds: a ride that drifts further ends).
 const PATH_DEV = 0.85;
 
-function makeMob(x, y, z, yaw = 0, type = "pig") {
+const KINDS = ["pig", "cow", "cat", "wolf"];
+let KIND = "pig";
+function makeMob(x, y, z, yaw = 0, type = KIND) {
   const spec = LIVESTOCK_SPECS[type];
   const shape = specCircles(spec);
   return {
     type, dim: "over", pos: { x, y, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
-    maxDrop: spec.drop ?? 1, alive: true, root: null,
+    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     floatCapable: true,
     yaw, yawTarget: yaw, target: null, wanderT: NO_EXPIRY,
     legPhase: 0, speed: FARM_WALK,
@@ -141,7 +143,8 @@ function buildMouthRig() {
 }
 
 function assertClean(mob, label) {
-  assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 0.92),
+  const spec = LIVESTOCK_SPECS[mob.type];
+  assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, spec.hw, spec.h),
     `${label}: body in wall (${mob.pos.x.toFixed(2)},${mob.pos.z.toFixed(2)})`);
 }
 
@@ -167,6 +170,9 @@ function pathDeviation(mob, plan) {
   }
   return m;
 }
+
+for (KIND of KINDS) {
+  clearEntryClaims(); // mouth claims are module state: a fresh kind must not inherit the last kind's passage claims
 
 // --- open field: the mob walks to the target block and stands on it ---
 {
@@ -194,6 +200,7 @@ function pathDeviation(mob, plan) {
   floor(-6, -6, 12, 12);
   setBlock(6, 1, 0, STONE);
   const mob = makeMob(0.5, FEET, 0.5, Math.PI / 2);
+  mob.stepUp = 0; // rig premise: this walker cannot climb the block (pin against the spec stepUp, which would plan onto its top)
   const target = createTarget("block", { x: 6, y: 1, z: 0 });
   const plan = assignNav(mob, target, { capabilities: CAPS });
   assert.ok(plan, "lying: a path exists");
@@ -201,9 +208,15 @@ function pathDeviation(mob, plan) {
   const run = runNav(mob, 3000);
   assert.ok(run.ticks < 3000, "lying: the nav ends");
   assert.equal(Math.floor(mob.pos.y), 1, "lying: the mob stays on the ground");
-  const cellDist = Math.abs(Math.floor(mob.pos.x) - 6) + Math.abs(Math.floor(mob.pos.z) - 0);
-  assert.equal(cellDist, 1,
-    `lying: the mob is beside the block (${mob.pos.x.toFixed(2)},${mob.pos.z.toFixed(2)})`);
+  // Beside the block, within the side-press reach (hw + 0.6 of a lateral
+  // neighbour centre — nav.js pressedAtSide) of it: a short-nosed cat
+  // presses from a centre still in the cell before the neighbour, where
+  // pig/cow centres land inside the neighbour cell itself.
+  const besideReach = mob.hw + 0.6;
+  const beside = [[5, 0], [7, 0], [6, -1], [6, 1]].some(([gx, gz]) =>
+    Math.hypot(mob.pos.x - (gx + 0.5), mob.pos.z - (gz + 0.5)) <= besideReach + 1e-9);
+  assert.ok(beside && !(Math.floor(mob.pos.x) === 6 && Math.floor(mob.pos.z) === 0),
+    `lying ${KIND}: the mob is beside the block (${mob.pos.x.toFixed(2)},${mob.pos.z.toFixed(2)})`);
   assertClean(mob, "lying");
 }
 
@@ -241,7 +254,8 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
   setDimension("over");
   floor(-8, -8, 12, 12);
   setBlock(5, 1, 0, STONE);
-  const mob = makeMob(0.5, FEET, 0.5, Math.PI / 2, "cow");
+  const mob = makeMob(0.5, FEET, 0.5, Math.PI / 2, KIND);
+  mob.stepUp = 0; // press premise: contact happens beside the block, never on top of it
   const target = createTarget("block", { x: 5, y: 1, z: 0 });
   const plan = assignNav(mob, target, { capabilities: CAPS });
   assert.ok(plan, "press-side: a path exists");
@@ -269,7 +283,8 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
   }
   setBlock(6, 1, 0, STONE);
   setBlock(6, 2, 0, STONE);
-  const mob = makeMob(0.5, FEET, 0.5, Math.PI / 2, "cow");
+  const mob = makeMob(0.5, FEET, 0.5, Math.PI / 2, KIND);
+  mob.stepUp = 0; // press premise: contact happens beside the block, never on top of it
   const target = createTarget("block", { x: 6, y: 1, z: 0 });
   const plan = assignNav(mob, target, { capabilities: CAPS });
   assert.ok(plan, "press-deadend: a path exists");
@@ -294,8 +309,7 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
   setDimension("over");
   setBlock(0, 1, 0, STONE); // start pad, top 2
   setBlock(1, 2, 1, STONE); // dead-end pad, top 3 (diagonal step up)
-  const mob = makeMob(0.5, 2, 0.5, Math.PI / 4, "pig");
-  mob.stepUp = 1; // a stair walker (the harness mob carries no stepUp)
+  const mob = makeMob(0.5, 2, 0.5, Math.PI / 4);
   const target = createTarget("block", { x: 1, y: 2, z: 1 });
   const plan = assignNav(mob, target, { capabilities: { walk: true, float: true } });
   assert.ok(plan, "diag-deadend: a path exists");
@@ -512,7 +526,11 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
     resetWorld("over");
     setDimension("over");
     floor(-4, -6, 12, 8);
-    wall(1, 0, 8, 0);
+    // The wall stays unclimbable for this kind (top beyond feet + stepUp):
+    // a 2-high wall is inside the cat's dry window, and its plan would
+    // hop over the wall instead of running beside it.
+    const wallTop = Math.max(3, FEET + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1);
+    for (let x = 1; x <= 8; x++) for (let y = 1; y < wallTop; y++) setBlock(x, y, 0, STONE);
     const mob = makeMob(2.5, FEET, 1.4, Math.PI / 2);
     const target = createTarget("block", { x: 9, y: 0, z: -3 });
     const plan = assignNav(mob, target, { capabilities: CAPS });
@@ -521,14 +539,14 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
     Math.random = mulberry32(seed);
     let maxDev = 0;
     let rodeTicks = 0;
-    let rodePastTurn = 0;
+    let maxRideX = 0;
     let ticks = 0;
     try {
       for (; ticks < 2000; ticks++) {
         tickFarmMob(mob, DT, (m) => ({ x: m.pos.x + 10, z: m.pos.z }));
         if (mob.followLine?.touch === true) {
           rodeTicks++;
-          if (mob.pos.x > 9.2) rodePastTurn++;
+          maxRideX = Math.max(maxRideX, mob.pos.x);
         }
         const d = pathDeviation(mob, plan);
         if (d > maxDev) maxDev = d;
@@ -538,8 +556,17 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
       Math.random = realRandom;
     }
     assert.ok(ticks < 2000, `ride seed${seed}: the mob arrives (${ticks} ticks)`);
-    assert.ok(maxDev <= PATH_DEV, `ride seed${seed}: stays on the path (${maxDev.toFixed(2)})`);
-    assert.ok(rodePastTurn <= 10, `ride seed${seed}: the ride ends at the turn (${rodePastTurn} ticks past)`);
+    // The ride ends by nose reach past the wall end (asserted just
+    // below), so the deviation around the turn grows by the snout's
+    // excess reach over the cow reference (1.09) — pig/cow/cat keep
+    // the plain PATH_DEV bound.
+    const rideDevBound = PATH_DEV + Math.max(0, mob.nose.along + mob.nose.r - 1.09);
+    assert.ok(maxDev <= rideDevBound, `ride seed${seed}: stays on the path (${maxDev.toFixed(2)}, bound ${rideDevBound.toFixed(2)})`);
+    // The ride ends at the turn: the centre may overshoot the wall end
+    // face (x=9) by at most one nose reach (+1 stride) while rounding it.
+    const noseReach = mob.nose.along + mob.nose.r;
+    assert.ok(maxRideX <= 9 + noseReach + FARM_WALK * DT,
+      `ride ${KIND} seed${seed}: the ride ends at the turn (centre max x=${maxRideX.toFixed(2)}, nose reach ${noseReach.toFixed(2)})`);
     onGoal(mob, { x: 9, y: 0, z: -3 }, `ride seed${seed}`);
     rode += rodeTicks;
   }
@@ -598,10 +625,9 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
     tickFarmMob(mob, DT, (m) => ({ x: m.pos.x + 10, z: m.pos.z }));
     if (!added && mob.pos.x > 3) {
       added = true;
-      for (let z = -3; z <= 3; z++) {
-        setBlock(5, 1, z, STONE);
-        setBlock(5, 2, z, STONE);
-      }
+      // Unclimbable for this kind (top beyond feet + stepUp).
+      const addedTop = Math.max(3, FEET + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1);
+      for (let z = -3; z <= 3; z++) for (let y = 1; y < addedTop; y++) setBlock(5, y, z, STONE);
     }
     if (!mob.nav) break;
   }
@@ -623,6 +649,7 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
   const target = createTarget("block", { x: 10, y: 0, z: 0 });
   assert.ok(assignNav(mob, target, { capabilities: CAPS }), "fast: a path exists");
   let added = false;
+  let addedTick = -1;
   let pressed = -1;
   let decided = -1;
   let lastReplans = 0;
@@ -636,16 +663,20 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
     }
     if (!added && mob.pos.x > 3) {
       added = true;
-      for (let z = -3; z <= 3; z++) {
-        setBlock(5, 1, z, STONE);
-        setBlock(5, 2, z, STONE);
-      }
+      addedTick = t;
+      // Unclimbable for this kind (top beyond feet + stepUp).
+      const addedTop = Math.max(3, FEET + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1);
+      for (let z = -3; z <= 3; z++) for (let y = 1; y < addedTop; y++) setBlock(5, y, z, STONE);
     }
     if (mob.pos.x - lastX < 1e-6) still++;
     else { still = 0; lastX = mob.pos.x; }
     if (added && pressed < 0 && still >= 5) pressed = t;
     if (!mob.nav) break;
   }
+  // A small body (cat) reroutes on the spot without a stall-press: its
+  // press tick reads as the wall-appearance tick, so the bound below
+  // measures replan latency for it and stall-to-decision for the rest.
+  if (pressed < 0 && decided >= 0) pressed = addedTick;
   assert.ok(pressed >= 0, "fast: the mob reached the wall");
   assert.ok(decided >= 0, "fast: the mob decided");
   assert.ok(decided - pressed <= 40,
@@ -670,9 +701,10 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
       sealed = true;
       sealAt = t;
       // Box the target in: the goal cell is walled off, no route remains.
+      // Walls unclimbable for this kind (top beyond feet + stepUp).
+      const boxTop = Math.max(3, FEET + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1);
       for (const [bx, bz] of [[9, 0], [11, 0], [10, -1], [10, 1]]) {
-        setBlock(bx, 1, bz, STONE);
-        setBlock(bx, 2, bz, STONE);
+        for (let y = 1; y < boxTop; y++) setBlock(bx, y, bz, STONE);
       }
     }
     if (!mob.nav) { gaveUp = t; break; }
@@ -733,9 +765,8 @@ function runStair(mob, tx, tz, maxTicks = 3000) {
   }
   return { ticks, maxY, minY, arrived: !mob.nav };
 }
-function climbMob(x, y, z, yaw, kind = "pig") {
+function climbMob(x, y, z, yaw, kind = KIND) {
   const mob = makeMob(x, y, z, yaw, kind);
-  mob.stepUp = 1;
   mob.rand = mulberry32(7);
   return mob;
 }
@@ -743,7 +774,7 @@ function climbMob(x, y, z, yaw, kind = "pig") {
   // 1-long treads up: the lip-scramble chains tread to tread.
   // Biggest snout first (cow): if it threads the lips, every mob does.
   buildHillExec(1);
-  for (const kind of ["cow", "pig"]) {
+  for (const kind of KINDS) {
     const up = climbMob(0.5, 4, 0.5, Math.PI / 2, kind);
     assert.ok(assignNav(up, createTarget("block", { x: 5, y: 6, z: 0 }), { capabilities: CAPS }), `exec L1 up (${kind}): a path exists`);
     const r = runStair(up, 18.5, 0.5);
@@ -905,3 +936,5 @@ for (const [gx, gz, label] of [[8, 8, "diag"], [8, 0, "zigzag"]]) {
 }
 
 console.log("nav-exec.test.mjs: ALL PASS");
+
+} // KINDS

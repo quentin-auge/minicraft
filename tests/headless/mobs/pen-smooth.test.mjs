@@ -30,7 +30,7 @@ function makeTestMob(kind, x, y, z, yaw) {
   return {
     type: kind, dim: "over", pos: { x, y, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
-    maxDrop: spec.drop ?? 1, alive: true, root: null,
+    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     floatCapable: true,
     yaw, yawTarget: yaw, target: null, wanderT: NO_EXPIRY,
     legPhase: 0, speed: FARM_WALK,
@@ -58,13 +58,13 @@ function buildPenRing() {
     const gz = mob.pos.z + Math.cos(mob.yaw) * mob.nose.along;
     return aabbIntersectsSolid(gx, mob.pos.y, gz, mob.nose.r, mob.h);
   };
-  for (const [label, sx, sz, tx, tz, useNav] of [
+  for (const KIND of ["pig", "cow", "cat", "wolf"]) for (const [label, sx, sz, tx, tz, useNav] of [
     ["out", 4.5, 1.8, 0.5, 0.5, false], ["out", 4.5, 1.8, 0.5, 0.5, true],
     ["in", 0.5, -0.3, 4.5, 0.5, false], ["in", 0.5, -0.3, 4.5, 0.5, true],
   ]) {
     for (let s = 1; s <= 4; s++) {
       buildPenRing();
-      const mob = makeTestMob("pig", sx, FEET, sz, Math.atan2(tx - sx, tz - sz));
+      const mob = makeTestMob(KIND, sx, FEET, sz, Math.atan2(tx - sx, tz - sz));
       const out = { x: tx, z: tz };
       if (useNav) assignNav(mob, out, { capabilities: { walk: true } });
       else mob.target = { ...out };
@@ -93,7 +93,7 @@ function buildPenRing() {
       } finally {
         Math.random = realRandom;
       }
-      const tag = `pen-hole-smooth ${useNav ? "nav" : "free"} ${label} seed${s}`;
+      const tag = `pen-hole-smooth ${KIND} ${useNav ? "nav" : "free"} ${label} seed${s}`;
       assert.ok(done >= 0, `${tag}: threaded the hole (t=${done})`);
       assert.equal(rub, 0, `${tag}: no nose contact near the hole (got ${rub} ticks)`);
       assert.equal(rubSlow, 0, `${tag}: no slowed rub (got ${rubSlow})`);

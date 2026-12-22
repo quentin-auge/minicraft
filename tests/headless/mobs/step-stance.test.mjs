@@ -28,11 +28,12 @@ function mulberry32(a) {
   };
 }
 
-function makeMob(x, y, z, yaw, rand) {
-  const spec = LIVESTOCK_SPECS.pig;
+const KINDS = ["pig", "cow", "cat", "wolf"];
+function makeMob(x, y, z, yaw, rand, kind = "pig") {
+  const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
-    type: "pig", dim: "over", pos: { x, y, z }, vel: { y: 0 },
+    type: kind, dim: "over", pos: { x, y, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
     maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     yaw, yawTarget: yaw, target: null, wanderT: 1e9,
@@ -60,31 +61,35 @@ function stanceRig(L) {
   }
 }
 
-// The drop predicate reads the stance, not the fractional feet.
-{
-  assert.equal(dropAllowed(103.001, 102, 1, 0), true, "drop: 1 down from a +0.001 stance is legal");
-  assert.equal(dropAllowed(103.0, 102, 1, 0), true, "drop: 1 down from an exact stance is legal");
-  assert.equal(dropAllowed(103.001, 101, 1, 0), false, "drop: 2 down from a +0.001 stance is still refused");
-  assert.equal(dropAllowed(103.001, 104, 1, 0), false, "drop: up is still refused for walkers");
-  assert.equal(dropAllowed(20.001, 19, 1, 0), true, "drop: same rule low down");
+// The drop predicate reads the stance, not the fractional feet. The
+// window edges are each kind's own spec values (pig/cow 1/1, cat 5/5).
+for (const KIND of KINDS) {
+  const spec = LIVESTOCK_SPECS[KIND];
+  const drop = spec.drop ?? 1, up = spec.stepUp ?? 0;
+  assert.equal(dropAllowed(103.001, 103 - drop, drop, up), true, `drop ${KIND}: ${drop} down from a +0.001 stance is legal`);
+  assert.equal(dropAllowed(103.0, 103 - drop, drop, up), true, `drop ${KIND}: ${drop} down from an exact stance is legal`);
+  assert.equal(dropAllowed(103.001, 103 - drop - 1, drop, up), false, `drop ${KIND}: ${drop + 1} down from a +0.001 stance is refused`);
+  assert.equal(dropAllowed(103.001, 103 + up + 1, drop, up), false, `drop ${KIND}: beyond stepUp ${up} up is refused`);
+  assert.equal(dropAllowed(103.001, 104, drop, up), 1 <= up, `drop ${KIND}: +1 up reads stepUp ${up}`);
+  assert.equal(dropAllowed(20.001, 20 - drop, drop, up), true, `drop ${KIND}: same rule low down`);
 }
 console.log("PASS drop-stance");
 
-// The scan finds the head of a flight from a fractional stance — at any height.
-for (const L of [20, 76, 103]) {
+// The scan finds the head of a flight from a fractional stance — at any height, for every kind.
+for (const KIND of KINDS) for (const L of [20, 76, 103]) {
   stanceRig(L);
-  const mob = makeMob(0.5, L + 0.001, 0.5, Math.PI / 2, mulberry32(7));
+  const mob = makeMob(0.5, L + 0.001, 0.5, Math.PI / 2, mulberry32(7), KIND);
   const found = scanStep(mob);
-  assert.ok(found != null, `scan@${L}: a 1-drop ahead of a +0.001 stance is offered`);
-  assert.equal(found.y, L - 1, `scan@${L}: the landing reads one below the tread`);
+  assert.ok(found != null, `scan ${KIND}@${L}: a 1-drop ahead of a +0.001 stance is offered`);
+  assert.equal(found.y, L - 1, `scan ${KIND}@${L}: the landing reads one below the tread`);
 }
 console.log("PASS scan-stance");
 
 // The yellow commit walks the flight from a fractional stance.
-{
+for (const KIND of KINDS) {
   const L = 103;
   stanceRig(L);
-  const mob = makeMob(0.5, L + 0.001, 0.5, Math.PI / 2, mulberry32(7));
+  const mob = makeMob(0.5, L + 0.001, 0.5, Math.PI / 2, mulberry32(7), KIND);
   mob.stepRng = () => 0;
   let minY = Infinity, steps = 0;
   for (let t = 0; t < 900; t++) {
@@ -98,10 +103,10 @@ console.log("PASS scan-stance");
 console.log("PASS stance-walk");
 
 // The green plan walks it too, to a floor target.
-{
+for (const KIND of KINDS) {
   const L = 103;
   stanceRig(L);
-  const mob = makeMob(0.5, L + 0.001, 0.5, Math.PI / 2, mulberry32(7));
+  const mob = makeMob(0.5, L + 0.001, 0.5, Math.PI / 2, mulberry32(7), KIND);
   const plan = assignNav(mob, createTarget("block", { x: 6, y: L - 2, z: 0 }));
   assert.ok(plan != null, "stance-plan: the plan routes the flight");
   let minY = Infinity;

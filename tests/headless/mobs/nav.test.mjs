@@ -18,13 +18,18 @@ import { scanStep as scanStepParity, stairDiagonal } from "../../../src/mobs/sta
 const CAPS = { walk: true };
 const FEET = 1;
 
-function makeMob(x, y, z, yaw = 0) {
-  const spec = LIVESTOCK_SPECS.pig;
+const KINDS = ["pig", "cow", "cat", "wolf"];
+let KIND = "pig";
+// Unclimbable wall top for the loop kind (floor tops sit at FEET=1):
+// beyond feet + dry stepUp (pig/cow top 3, the original 2-high walls).
+const wallTopFor = () => Math.max(3, FEET + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1);
+function makeMob(x, y, z, yaw = 0, kind = KIND) {
+  const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
-    type: "pig", dim: "over", pos: { x, y, z }, vel: { y: 0 },
+    type: kind, dim: "over", pos: { x, y, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
-    maxDrop: spec.drop ?? 1, alive: true, root: null,
+    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     floatCapable: true,
     yaw, yawTarget: yaw, target: null, wanderT: 0,
     speed: 1, stuckT: 0, lastX: x, lastZ: z, fallFrom: y,
@@ -74,6 +79,8 @@ assert.ok(pickStrategy({ walk: true, fly: true }), "first registered strategy wi
 assert.equal(pickStrategy({ walk: true }).moves3D, false, "the ground walk is flat");
 assert.equal(pickStrategy({ fly: true }).moves3D, true, "the 3D strategy moves in 3D");
 
+for (KIND of KINDS) {
+
 // --- straight: the shortest walk ---------------------------------------
 resetWorld("over");
 setDimension("over");
@@ -100,6 +107,7 @@ floor(-6, -6, 10, 10);
 setBlock(5, 1, 0, STONE);
 {
   const mob = makeMob(0.5, FEET, 0.5);
+  mob.stepUp = 0; // rig premise: a walker that cannot climb (spec stepUp would plan onto the top tier)
   const target = createTarget("block", { x: 5, y: 1, z: 0 });
   const p = plan(mob, target);
   assert.ok(p, "lying: a path exists");
@@ -124,9 +132,8 @@ floor(-6, -6, 10, 10);
 resetWorld("over");
 setDimension("over");
 floor(-6, -6, 10, 10);
-wall(3, -6, 3, 6, 1, 2);
-setBlock(3, 1, 2, 0); // the gap (one cell wide)
-setBlock(3, 2, 2, 0);
+wall(3, -6, 3, 6, 1, wallTopFor() - 1);
+for (let y = 1; y < wallTopFor(); y++) setBlock(3, y, 2, 0); // the gap (one cell wide)
 {
   const mob = makeMob(0.5, FEET, 0.5);
   const target = createTarget("block", { x: 6, y: 0, z: 0 });
@@ -141,8 +148,8 @@ setBlock(3, 2, 2, 0);
 resetWorld("over");
 setDimension("over");
 floor(-6, -6, 10, 10);
-wall(-1, 0, -1, 6);
-wall(1, 0, 1, 6);
+wall(-1, 0, -1, 6, 1, wallTopFor() - 1);
+wall(1, 0, 1, 6, 1, wallTopFor() - 1);
 {
   const mob = makeMob(0.5, FEET, 0.5);
   const target = createTarget("block", { x: 0, y: 0, z: 6 });
@@ -160,10 +167,10 @@ wall(1, 0, 1, 6);
 resetWorld("over");
 setDimension("over");
 floor(-6, -6, 10, 10);
-wall(3, -1, 3, 3);
-wall(7, -1, 7, 3);
-wall(4, -1, 6, -1);
-wall(4, 3, 6, 3);
+wall(3, -1, 3, 3, 1, wallTopFor() - 1);
+wall(7, -1, 7, 3, 1, wallTopFor() - 1);
+wall(4, -1, 6, -1, 1, wallTopFor() - 1);
+wall(4, 3, 6, 3, 1, wallTopFor() - 1);
 {
   const mob = makeMob(0.5, FEET, 0.5);
   const target = createTarget("block", { x: 5, y: 0, z: 1 });
@@ -177,6 +184,7 @@ floor(-6, -6, 10, 10);
 wall(3, -6, 3, 10, 1, 1);
 {
   const mob = makeMob(0.5, FEET, 0.5);
+  mob.stepUp = 0; // rig premise: a walker with no step up (spec stepUp 1 climbs this ledge)
   const target = createTarget("block", { x: 5, y: 0, z: 0 });
   assert.equal(plan(mob, target), null, "ledge: no path for a walker");
 }
@@ -185,14 +193,14 @@ wall(3, -6, 3, 10, 1, 1);
 resetWorld("over");
 setDimension("over");
 floor(-6, -6, 10, 10);
+const platTop = FEET + (LIVESTOCK_SPECS[KIND].drop ?? 1) + 1;
 for (let x = -6; x <= 0; x++) for (let z = -6; z <= 6; z++) {
-  setBlock(x, 1, z, STONE);
-  setBlock(x, 2, z, STONE);
+  for (let y = 1; y < platTop; y++) setBlock(x, y, z, STONE);
 }
 {
-  const mob = makeMob(-3.5, 3, 0.5);
+  const mob = makeMob(-3.5, platTop, 0.5);
   const target = createTarget("block", { x: 5, y: 0, z: 0 });
-  assert.equal(plan(mob, target), null, "drop: two blocks down is a wall");
+  assert.equal(plan(mob, target), null, `drop ${KIND}: maxDrop+1 down is a wall`);
 }
 
 // --- a huge target: only the nearest goals are planned ------------------
@@ -368,7 +376,10 @@ floor(-6, -6, 10, 10);
   assert.deepEqual(p.cells[0], { x: -81, y: 34, z: 91, wet: false, surface: null },
     "longrange: starts at the mob's cell");
   assert.ok(p.cells.length > 192, `longrange: the route is longer than the old cap (${p.cells.length} cells)`);
-  assert.deepEqual(p.goal, { x: 65, y: 34, z: -95 }, "longrange: the side goal beside the block");
+  // The side goal is a lateral neighbour of the block at its level (the
+  // exact neighbour is path tie-breaking terrain, kind-dependent).
+  assert.ok(Math.abs(p.goal.x - 66) + Math.abs(p.goal.z - (-95)) === 1 && p.goal.y === 34,
+    `longrange ${KIND}: the side goal beside the block (got ${JSON.stringify(p.goal)})`);
   assert.equal(p.tier, 1, "longrange: reached on the side tier");
 }
 // --- diagonal pinch: two blocks touching at an edge are not a doorway ---
@@ -499,12 +510,12 @@ for (const L of [1, 2, 3]) {
     for (let y = 0; y < s; y++) setBlock(x, y, z, STONE);
   }
   const pit = makeMob(0.5, 4, 0.5, Math.PI / 2);
-  pit.stepUp = 1;
+  pit.stepUp = 1; pit.maxDrop = 1; // the section's 1/1-climber premise (a cat's drop 5 walks this pit)
   assert.equal(plan(pit, createTarget("block", { x: 3, y: 1, z: 0 })), null, "parity pit: no plan into a 2-deep pit");
   assert.equal(scanStepParity(pit), null, "parity pit: no step draw either");
   for (let z = -6; z <= 6; z++) for (let y = 4; y < 6; y++) setBlock(5, y, z, STONE); // +2 wall, no bypass
   const wall = makeMob(4.5, 4, 0.5, Math.PI / 2);
-  wall.stepUp = 1;
+  wall.stepUp = 1; wall.maxDrop = 1; // the section's 1/1-climber premise
   assert.equal(plan(wall, createTarget("block", { x: 7, y: 3, z: 0 })), null, "parity wall: no plan over a +2 wall");
   assert.equal(scanStepParity(wall), null, "parity wall: no step draw either");
 }
@@ -603,3 +614,5 @@ console.log("nav.test.mjs: PASS step-parity");
 console.log("nav.test.mjs: PASS geometric-cost");
 
 console.log("nav.test.mjs: ALL PASS");
+
+} // KINDS

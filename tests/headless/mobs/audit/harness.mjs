@@ -19,7 +19,7 @@ import { mobMode } from "../../../../src/mobs/modes.js";
 import { isStepCommit, stepBeforeTakeoff } from "../../../../src/mobs/stairs.js";
 import { onewideGhost } from "../../../../src/mobs/onewide.js";
 
-for (const kind of ["pig", "cow", "wolf"]) {
+for (const kind of ["pig", "cow", "cat", "wolf"]) {
   registerMobType({ key: kind, capabilities: { walk: true, float: true, grabbable: true } });
 }
 

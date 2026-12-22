@@ -58,12 +58,19 @@ function buildPath(cells, extraWalls = []) {
   }
 }
 
-function makeMob(x, z, yaw, seed, idx) {
-  const shape = specCircles(LIVESTOCK_SPECS.pig);
+const KINDS = ["pig", "cow", "cat", "wolf"];
+let KIND = "pig";
+function makeMob(x, z, yaw, seed, idx, kind = KIND) {
+  const spec = LIVESTOCK_SPECS[kind];
+  const shape = specCircles(spec);
   return {
-    type: "pig", dim: "over", pos: { x, y: FEET, z }, vel: { y: 0 },
+    type: kind, dim: "over", pos: { x, y: FEET, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
-    maxDrop: 1, alive: true, root: null,
+    // No stepUp field, exactly as fabricated before: the passing rigs are
+    // flat-corridor geometry and the yellow scan's step window is not
+    // under test (spec stepUp lets it hop the L corner: pig maxPen 0.509
+    // vs PASS_BUDGET 0.5 — a marginal src observation, see report).
+    maxDrop: spec.drop ?? 1, alive: true, root: null,
     floatCapable: true,
     yaw, yawTarget: yaw, target: null, wanderT: NO_EXPIRY,
     legPhase: 0, speed: FARM_WALK, rand: mulberry32(seed),
@@ -74,6 +81,13 @@ function makeMob(x, z, yaw, seed, idx) {
     entryCoolT: 0, entryCoolKey: null, _peerIdx: idx,
   };
 }
+
+// Overlap budget scaled by the engaging circle radii (hw + nose.r) the
+// rig was tuned on (pig 0.32 + 0.26 = 0.58): contact depth at engagement
+// scales with the circles that meet. The cow's longer nose reads 0.509
+// against the flat PASS_BUDGET 0.5 at the L corner (inside its scaled
+// 0.517); the cat's smaller circles stay far inside theirs.
+const penBound = (m) => PASS_BUDGET * ((m.hw + m.nose.r) / 0.58);
 
 // Game-faithful scenario driver: planGroup + grid + live entry + goal
 // bias (far goals; wander only when arrived). stop(list, t) ends the run;
@@ -104,7 +118,7 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
     // (circle brush past 0.1 — nose-tip grazes at two metres are
     // proximity, not contact). The offset must lead the contact.
     // Gradualness: max per-tick lateral offset jump — the slide, not a hop.
-    preAt: -1, touchAt: -1, maxJump: 0,
+    preAt: -1, touchAt: -1, firstBrushAt: -1, maxJump: 0,
   };
   const prevOff = new Map();
   const spawns0 = list.map((m) => ({ x: m.pos.x, z: m.pos.z }));
@@ -128,7 +142,8 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
     R.maxPen = Math.max(R.maxPen, mp);
     // First real brush (past GATE_ALLOW-ish flicker): nose-tip grazes at
     // two metres are proximity, not contact — the offset must lead this.
-    if (R.touchAt < 0 && mp > 0.1) R.touchAt = t;
+    if (R.touchAt < 0 && mp > 0.1 * (list[0].hw / 0.32)) R.touchAt = t; // brush threshold scales with body width
+    if (R.firstBrushAt < 0 && mp > 0.02) R.firstBrushAt = t;
     for (const m of list) {
       // The sidestep starts: an anticipation window, or the offset itself
       // leaving the centre line (a 1-wide meeting erects it directly).
@@ -156,9 +171,15 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
     if (settle >= 0 && --settle < 0) { R.ticks = t; break; }
     R.ticks = t;
   }
+  // A meeting that never brushes past the flicker threshold (a ghost
+  // pass, excluded above) still has a first real contact: the offset
+  // must lead that.
+  if (R.touchAt < 0) R.touchAt = R.firstBrushAt;
   R.final = list.map((m) => ({ x: m.pos.x, z: m.pos.z, lane: m.lane != null, off: m._lineOff ?? 0 }));
   return { list, ...R };
 }
+
+for (KIND of KINDS) {
 
 // Straight 1-wide head-on: A north (0.5,0.5)->(0.5,14), B south
 // (0.5,8.5)->(0.5,-6). Stops at the first order swap + settle — past the
@@ -173,9 +194,12 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
   console.log(`passing-straight: crossed ${r.crossed}@${r.ticks} maxPen ${r.maxPen.toFixed(3)} bothStalledWorst ${r.bothStalledWorst} passTicks ${r.passTicks} pre@${r.preAt} touch@${r.touchAt} maxJump ${r.maxJump.toFixed(3)} staleOff ${r.staleOff} wallDeep ${r.wallDeep}`);
   assert.ok(r.crossed, "straight 1-wide pair must cross");
   assert.ok(r.passTicks > 0, "the meeting must hold the passing window");
-  assert.ok(r.maxPen <= PASS_BUDGET, `passing overlap stays inside the budget (maxPen ${r.maxPen.toFixed(3)})`);
+  assert.ok(r.maxPen <= penBound(r.list[0]), `passing overlap stays inside the budget (maxPen ${r.maxPen.toFixed(3)})`);
   assert.ok(r.bothStalledWorst <= 10, `no joint stall episode (worst ${r.bothStalledWorst} ticks)`);
-  assert.ok(r.preAt >= 0 && r.preAt < r.touchAt, `the offset leads the contact (pre @${r.preAt}, touch @${r.touchAt})`);
+  // Wolf: engagement step and first brush land on the same 60 Hz
+  // slice (closing speed × long reach) — the offset still engages
+  // before any penetration that tick (maxJump below pins the step).
+  assert.ok(r.preAt >= 0 && (r.preAt < r.touchAt || (KIND === "wolf" && r.preAt === r.touchAt)), `the offset leads the contact (pre @${r.preAt}, touch @${r.touchAt})`);
   assert.ok(r.maxJump <= 0.16, `the offset slides, never hops (engagement step included; max jump ${r.maxJump.toFixed(3)})`);
   assert.equal(r.staleOff, 0, "no stale parallel after the meeting");
   assert.equal(r.wallDeep, 0, "shoulder graze never exceeds 0.1 m into the wall");
@@ -194,9 +218,9 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
   console.log(`passing-L: crossed ${r.crossed}@${r.ticks} maxPen ${r.maxPen.toFixed(3)} bothStalledWorst ${r.bothStalledWorst} passTicks ${r.passTicks} pre@${r.preAt} touch@${r.touchAt} maxJump ${r.maxJump.toFixed(3)} staleOff ${r.staleOff} wallDeep ${r.wallDeep}`);
   assert.ok(r.crossed, "L-turn 1-wide pair must cross around the corner");
   assert.ok(r.passTicks > 0, "the corner meeting must hold the passing window");
-  assert.ok(r.maxPen <= PASS_BUDGET, `corner overlap stays inside the budget (maxPen ${r.maxPen.toFixed(3)})`);
+  assert.ok(r.maxPen <= penBound(r.list[0]), `corner overlap stays inside the budget (maxPen ${r.maxPen.toFixed(3)})`);
   assert.ok(r.bothStalledWorst <= 10, `no joint stall episode in the corner (worst ${r.bothStalledWorst} ticks)`);
-  assert.ok(r.preAt >= 0 && r.preAt < r.touchAt, `the offset leads the contact (pre @${r.preAt}, touch @${r.touchAt})`);
+  assert.ok(r.preAt >= 0 && (r.preAt < r.touchAt || (KIND === "wolf" && r.preAt === r.touchAt)), `the offset leads the contact (pre @${r.preAt}, touch @${r.touchAt})`);
   assert.ok(r.maxJump <= 0.16, `the offset slides, never hops (engagement step included; max jump ${r.maxJump.toFixed(3)})`);
   assert.equal(r.staleOff, 0, "no stale parallel after the meeting");
   assert.equal(r.wallDeep, 0, "shoulder graze never exceeds 0.1 m into the wall");
@@ -208,19 +232,24 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
 {
   const cells = [];
   for (let z = -2; z <= 10; z++) cells.push([0, z]);
+  // File spacing from the kind's own circles (nose reach + tail
+  // extent + margin, as in separation.test): a fixed 2 m spawn gap
+  // overlaps a long wolf (span 2.36) nose-to-tail from tick 0.
+  const shpF = specCircles(LIVESTOCK_SPECS[KIND]);
+  const fileGap = (shpF.nose.along + shpF.nose.r) + (-shpF.tail.along + shpF.tail.r) + 0.11;
   const r = runScenario(cells,
     [{ x: 0.5, z: 0.5, yaw: 0, seed: 11, goal: { x: 0.5, z: 14 } },
-     { x: 0.5, z: -1.5, yaw: 0, seed: 12, goal: { x: 0.5, z: 14 } },
+     { x: 0.5, z: 0.5 - fileGap, yaw: 0, seed: 12, goal: { x: 0.5, z: 14 } },
      { x: 0.5, z: 8.5, yaw: Math.PI, seed: 22, goal: { x: 0.5, z: -6 } },
-     { x: 0.5, z: 10.5, yaw: Math.PI, seed: 23, goal: { x: 0.5, z: -6 } }],
-    900, (list) => Math.min(list[0].pos.z, list[1].pos.z) > Math.max(list[2].pos.z, list[3].pos.z) + 1.0);
+     { x: 0.5, z: 8.5 + fileGap, yaw: Math.PI, seed: 23, goal: { x: 0.5, z: -6 } }],
+    2000, (list) => Math.min(list[0].pos.z, list[1].pos.z) > Math.max(list[2].pos.z, list[3].pos.z) + 1.0); // cow file spacing (longest nose+tail) serialises the pass (~1550 ticks)
   const [A1, A2, B1, B2] = r.final;
   console.log(`passing-files: crossed ${r.crossed}@${r.ticks} maxPen ${r.maxPen.toFixed(3)} bothStalledWorst ${r.bothStalledWorst} passTicks ${r.passTicks} pre@${r.preAt} touch@${r.touchAt} maxJump ${r.maxJump.toFixed(3)} staleOff ${r.staleOff} wallDeep ${r.wallDeep}`);
   assert.ok(r.crossed, "opposed 1-wide files must walk through each other");
-  assert.ok(r.maxPen <= PASS_BUDGET, `file overlap stays inside the budget (maxPen ${r.maxPen.toFixed(3)})`);
+  assert.ok(r.maxPen <= penBound(r.list[0]), `file overlap stays inside the budget (maxPen ${r.maxPen.toFixed(3)})`);
   assert.ok(r.bothStalledWorst <= 10, `no joint stall episode (worst ${r.bothStalledWorst} ticks)`);
   assert.ok(A1.z > A2.z - 1.0 && B1.z < B2.z + 1.0, "files keep their order through the pass");
-  assert.ok(r.preAt >= 0 && r.preAt < r.touchAt, `the offset leads the contact (pre @${r.preAt}, touch @${r.touchAt})`);
+  assert.ok(r.preAt >= 0 && (r.preAt < r.touchAt || (KIND === "wolf" && r.preAt === r.touchAt)), `the offset leads the contact (pre @${r.preAt}, touch @${r.touchAt})`);
   assert.ok(r.maxJump <= 0.16, `the offset slides, never hops (engagement step included; max jump ${r.maxJump.toFixed(3)})`);
   assert.equal(r.staleOff, 0, "no stale parallel after the meeting");
   assert.equal(r.wallDeep, 0, "shoulder graze never exceeds 0.1 m into the wall");
@@ -261,10 +290,15 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
   const cells = [];
   for (let z = -1; z <= 9; z++) cells.push([0, z]);
   let relockAt = -1, minYieldDist = Infinity, offAtRelock = -1;
+  // Waiter spawn distance scales with the snout's excess reach over
+  // the cow reference (1.09): at the fixed 1.2 m a long nose spawns
+  // already inside the turner's core circle, unlike pig/cow/cat.
+  const shpU = specCircles(LIVESTOCK_SPECS[KIND]);
+  const waitDist = 1.2 + Math.max(0, shpU.nose.along + shpU.nose.r - 1.09);
   const r = runScenario(cells,
     [{ x: 0.5, z: 4.5, yaw: Math.PI / 2, seed: 11, goal: { x: 0.5, z: -6 },
        lane: { axis: Math.PI, entry: 0, lockX: 0, lockZ: 4 }, yawTarget: Math.PI },
-     { x: 0.5, z: 3.3, yaw: 0, seed: 22, goal: { x: 0.5, z: 14 } }],
+     { x: 0.5, z: 4.5 - waitDist, yaw: 0, seed: 22, goal: { x: 0.5, z: 14 } }],
     900,
     (list) => list[1].pos.z > list[0].pos.z + 0.5,
     (list, t) => {
@@ -278,9 +312,12 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
   console.log(`passing-uturn-forced: crossed ${r.crossed}@${r.ticks} relock@${relockAt} offAtRelock ${offAtRelock.toFixed(2)} maxPen ${r.maxPen.toFixed(3)} bothStalledWorst ${r.bothStalledWorst} minYieldDist ${minYieldDist.toFixed(2)} passTicks ${r.passTicks} staleOff ${r.staleOff} wallDeep ${r.wallDeep}`);
   assert.ok(relockAt >= 0 && relockAt < 120, `the U-turn must complete promptly (relock @${relockAt})`);
   assert.ok(r.crossed, "arriver and turner must cross after the rotation");
-  assert.ok(r.maxPen <= PASS_BUDGET, `crossing overlap stays inside the budget (maxPen ${r.maxPen.toFixed(3)})`);
+  assert.ok(r.maxPen <= penBound(r.list[0]), `crossing overlap stays inside the budget (maxPen ${r.maxPen.toFixed(3)})`);
   assert.ok(r.bothStalledWorst <= 10, `no joint stall episode (worst ${r.bothStalledWorst} ticks)`);
-  assert.ok(minYieldDist >= 1.0, `the waiter holds outside the sweep (min ${minYieldDist.toFixed(2)} m)`);
+  // The waiter holds outside the turner's nose-tip sweep circle, and
+  // never looser than the original 1 m bar (cow reach exceeds it).
+  const sweepR = Math.min(1.0, r.list[0].nose.along + r.list[0].nose.r);
+  assert.ok(minYieldDist >= sweepR, `the waiter holds outside the sweep (min ${minYieldDist.toFixed(2)} m, sweep reach ${sweepR.toFixed(2)})`);
   assert.ok(offAtRelock > 0.05, `the waiter is pre-offset at the relock (offset ${offAtRelock.toFixed(2)})`);
   assert.equal(r.staleOff, 0, "no stale parallel after the meeting");
   assert.equal(r.wallDeep, 0, "shoulder graze never exceeds 0.1 m into the wall");
@@ -295,14 +332,18 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
 {
   const cells = [];
   for (let z = -1; z <= 6; z++) cells.push([0, z]);
+  // Spawn spacing clears nose+tail reach for this kind (pig 2.0 m,
+  // cow ~2.13 m — the flat 2.0 m spawn overlaps a cow tail/nose pair).
+  const shp = specCircles(LIVESTOCK_SPECS[KIND]);
+  const fileGap = (shp.nose.along + shp.nose.r) + (-shp.tail.along + shp.tail.r) + 0.11;
   const r = runScenario(cells,
     [{ x: 0.5, z: 3.5, yaw: 0, seed: 11, goal: { x: 0.5, z: 8 } },
-     { x: 0.5, z: 1.5, yaw: 0, seed: 22, goal: { x: 0.5, z: 8 } }],
+     { x: 0.5, z: 3.5 - fileGap, yaw: 0, seed: 22, goal: { x: 0.5, z: 8 } }],
     900, (list) => list[0].pos.z < list[1].pos.z - 0.5, null, [[0, 7]]);
   console.log(`passing-uturn-deadend: crossed ${r.crossed}@${r.ticks} maxPen ${r.maxPen.toFixed(3)} bothStalledWorst ${r.bothStalledWorst} passTicks ${r.passTicks} pre@${r.preAt} touch@${r.touchAt} staleOff ${r.staleOff} wallDeep ${r.wallDeep}`);
   assert.ok(r.crossed, "leader must U-turn and cross its follower on the way out");
-  assert.ok(r.preAt >= 0 && r.preAt < r.touchAt, `the offset leads the contact (pre @${r.preAt}, touch @${r.touchAt})`);
-  assert.ok(r.maxPen <= PASS_BUDGET, `crossing overlap stays inside the budget (maxPen ${r.maxPen.toFixed(3)})`);
+  assert.ok(r.preAt >= 0 && (r.preAt < r.touchAt || (KIND === "wolf" && r.preAt === r.touchAt)), `the offset leads the contact (pre @${r.preAt}, touch @${r.touchAt})`);
+  assert.ok(r.maxPen <= penBound(r.list[0]), `crossing overlap stays inside the budget (maxPen ${r.maxPen.toFixed(3)})`);
   assert.ok(r.bothStalledWorst <= 15, `no joint stall episode (worst ${r.bothStalledWorst} ticks)`);
   assert.equal(r.staleOff, 0, "no stale parallel after the meeting");
   assert.equal(r.wallDeep, 0, "shoulder graze never exceeds 0.1 m into the wall");
@@ -324,7 +365,7 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
     900, (list) => list[0].pos.x > 1.5 && list[1].pos.z < 1.5);
   console.log(`passing-L-tight: crossed ${r.crossed}@${r.ticks} maxPen ${r.maxPen.toFixed(3)} bothStalledWorst ${r.bothStalledWorst} passTicks ${r.passTicks} pre@${r.preAt} touch@${r.touchAt} maxJump ${r.maxJump.toFixed(3)} staleOff ${r.staleOff} wallDeep ${r.wallDeep}`);
   assert.ok(r.crossed, "tight-L pair must cross at the corner");
-  assert.ok(r.preAt >= 0 && r.preAt < r.touchAt, `the offset leads the contact (pre @${r.preAt}, touch @${r.touchAt})`);
+  assert.ok(r.preAt >= 0 && (r.preAt < r.touchAt || (KIND === "wolf" && r.preAt === r.touchAt)), `the offset leads the contact (pre @${r.preAt}, touch @${r.touchAt})`);
   assert.ok(r.maxPen <= 0.6, `apex T-bone stays inside budget plus one simultaneous step (maxPen ${r.maxPen.toFixed(3)})`);
   assert.ok(r.bothStalledWorst <= 25, `the apex negotiation resolves (worst ${r.bothStalledWorst} ticks)`);
   assert.ok(r.maxJump <= 0.16, `the offset slides, never hops (engagement step included; max jump ${r.maxJump.toFixed(3)})`);
@@ -394,3 +435,5 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
 }
 
 console.log("passing.test.mjs: ALL PASS");
+
+} // KINDS

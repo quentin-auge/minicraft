@@ -30,7 +30,7 @@ import { isLiquid } from "../core/blocks.js";
 import { mobXZLimit } from "../world/level.js";
 import {
   groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, liquidSurface,
-  NO_EXPIRY, commitStanceCellY, effStepUp, segmentWalkable, dropLane, diagSweepSupportOk,
+  NO_EXPIRY, commitStanceCellY, effStepUp, segmentWalkable, dropLane, diagSweepSupportOk, shoreHopFromCell,
 } from "./step.js";
 import { dirVec, normYaw } from "./corridor.js";
 import { peerYOverlap } from "./collide.js";
@@ -1946,10 +1946,21 @@ export function navCommit(mob) {
         const early = !onTakeoff && diagonal && stanceY === e.viaY && supportedHere
           && segmentWalkable(mob, mob.pos.x, mob.pos.z, viaPt.x, viaPt.z);
         if (onTakeoff || early) {
-          fl = buildFlight(nav, mob, j);
-          nav._flight = fl;
-          if (mob.lane != null
-            && Math.abs(normYaw(mob.lane.axis - fl.axisYaw)) > 0.35) dropLane(mob);
+          const built = buildFlight(nav, mob, j);
+          // The planner's cell graph believes the march hop; the shore
+          // validator owns the arc. Dy1 marches walk and keep the
+          // cell-level read; a dy>=2 march hop must validate. A casquette over the takeoff cell
+          // blocks the arc the graph cannot see — latching the flight
+          // anyway would drop the corridor lane every tick (below) and
+          // grind the wall until the watchdog. An invalid march never
+          // latches: ordinary pursuit + the servo corridor carry the
+          // mob to a cell whose hop validates, and the replan follows.
+          if (built && ((built.march.level - built.march.viaY) < 2 || shoreHopFromCell(mob, Math.sin(built.axisYaw), Math.cos(built.axisYaw), built.fromCell.x, built.fromCell.z))) {
+            fl = built;
+            nav._flight = fl;
+            if (mob.lane != null
+              && Math.abs(normYaw(mob.lane.axis - fl.axisYaw)) > 0.35) dropLane(mob);
+          }
         } else if (e.via && stanceY === e.viaY && supportedHere) {
           // A core crossing must start from its tread: hold in place at
           // the takeoff level instead of letting pursuit walk the body

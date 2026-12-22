@@ -13,6 +13,7 @@ import { assignNav } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { peerPenAt, peerStepOk } from "../../../src/mobs/mover.js";
 import { mobMode } from "../../../src/mobs/modes.js";
+import { LIVESTOCK_SPECS } from "../../../src/mobs/livestock.js";
 import { runScene, makeFarmMob } from "./audit/harness.mjs";
 import { ONEWIDE_SHAPES, placeOnShape } from "./audit/scenes.mjs";
 
@@ -25,12 +26,16 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
       for (let z = Math.min(z0, z1); z <= Math.max(z0, z1); z++) setBlock(x, y, z, id);
 }
 
-// Solid block with the given cells carved out (floor y = 0, walls 1..2).
+// Solid block with the given cells carved out (floor y = 0 top 1).
+// Walls stand 6 above the floor (tops y=7): above every kind's step
+// window (cat stepUp 5), so a carved wall reads as a flank for all
+// three kinds, not a steppable lip for the cat. Pig/cow behaviour is
+// unchanged (their flank reads were already impassable at +2).
 function carve(cells, extraOpen = []) {
   resetWorld("over");
   setDimension("over");
-  fill(-12, 0, -12, 24, 2, 24, STONE);
-  for (const [x, z] of [...cells, ...extraOpen]) fill(x, 1, z, x, 2, z, AIR);
+  fill(-12, 0, -12, 24, 6, 24, STONE);
+  for (const [x, z] of [...cells, ...extraOpen]) fill(x, 1, z, x, 6, z, AIR);
 }
 
 function mob(kind, x, z, yaw, seed) {
@@ -40,8 +45,8 @@ function mob(kind, x, z, yaw, seed) {
 }
 
 // --- R1: the 1-wide cell rule over every shape ---------------------------
-{
-  const probe = mob("pig", 0.5, 0.5, 0, 1);
+for (const probeKind of ["pig", "cow", "cat", "wolf"]) {
+  const probe = mob(probeKind, 0.5, 0.5, 0, 1);
   for (const [name, cells] of Object.entries(ONEWIDE_SHAPES)) {
     carve(cells);
     for (const [x, z] of cells) assert.ok(isOnewideCell(probe, x, z), `R1 ${name}: (${x},${z}) is 1-wide`);
@@ -57,14 +62,14 @@ function mob(kind, x, z, yaw, seed) {
   assert.ok(isOnewideCell(probe, 3, 1) && isOnewideCell(probe, 5, 1), "R1: the door gap and corridor read in");
   carve([...Array.from({ length: 6 }, (_, i) => [i, 0]), ...Array.from({ length: 6 }, (_, i) => [i, 1])]);
   assert.ok(!isOnewideCell(probe, 2, 0), "R1: a 2-wide corridor reads out");
-  console.log("PASS onewide-r1-cells");
+  console.log(`PASS onewide-r1-cells (${probeKind})`);
 }
 
 // --- R2 + R4: every member gets a context; meetings only between neighbours
 {
   const cells = ONEWIDE_SHAPES.straight;
   carve(cells);
-  const list = [mob("pig", 1.5, 0.5, Math.PI / 2, 2), mob("cow", 2.9, 0.5, -Math.PI / 2, 3), mob("pig", 4.3, 0.5, -Math.PI / 2, 4),
+  const list = [mob("pig", 1.5, 0.5, Math.PI / 2, 2), mob("cat", 2.9, 0.5, -Math.PI / 2, 3), mob("pig", 4.3, 0.5, -Math.PI / 2, 4),
     mob("cow", 8.5, 0.5, Math.PI / 2, 5), mob("pig", 11.5, 0.5, -Math.PI / 2, 6)];
   for (let i = 0; i < 6; i++) prepareOnewide(list, DT);
   assert.ok(list.every((m) => m._onewide?.closed), "R2: all five members of a closed rail get a closed context");
@@ -122,7 +127,7 @@ function runOne(list) {
 }
 {
   carve(ONEWIDE_SHAPES.straight);
-  const lead = mob("pig", 6.5, 0.5, Math.PI / 2, 13), foll = mob("cow", 4.4, 0.5, Math.PI / 2, 14);
+  const lead = mob("pig", 6.5, 0.5, Math.PI / 2, 13), foll = mob("cat", 4.4, 0.5, Math.PI / 2, 14);
   lead.speed *= 0.4;
   let file = false, maxOff = 0;
   tickN([lead, foll], 120, () => {
@@ -192,7 +197,7 @@ function jam(list, seconds) {
   const a = mob("pig", 5.5, 0.5, Math.PI / 2, 51), b = mob("pig", 6.4, 0.5, -Math.PI / 2, 52);
   // A parked third body touching a from behind (no meeting: speed 0): it
   // never ghosts and keeps colliding.
-  const c = mob("cow", 4.4, 0.5, -Math.PI / 2, 53);
+  const c = mob("cat", 4.4, 0.5, -Math.PI / 2, 53);
   c.speed = 0;
   const list = [a, b, c];
   for (const m of list) m._adv = 0;
@@ -225,7 +230,7 @@ function crossRun(arm, n, seed, seconds = 30) {
     const mobs = [];
     for (let k = 0; k < n; k++) {
       const [dx, dz] = arms[k];
-      mobs.push(makeFarmMob(k % 2 ? "cow" : "pig", arm * dx + 0.5, 1, arm * dz + 0.5, Math.atan2(-dx, -dz), s * 100 + k));
+      mobs.push(makeFarmMob(["pig", "cow", "cat", "wolf"][k % 3], arm * dx + 0.5, 1, arm * dz + 0.5, Math.atan2(-dx, -dz), s * 100 + k));
     }
     return { mobs };
   } }, { seconds, seed });
@@ -287,7 +292,7 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
     const r = runScene({ name: "t-junction", build: () => {
       carve(cells);
       return { mobs: [mob("pig", 1.5, 0.5, Math.PI / 2, seed * 10 + 1), mob("cow", 9.5, 0.5, -Math.PI / 2, seed * 10 + 2),
-        mob("pig", 5.5, 4.5, Math.PI, seed * 10 + 3)] };
+        mob("cat", 5.5, 4.5, Math.PI, seed * 10 + 3)] };
     } }, { seconds: 30, seed });
     assert.ok(r.stuck.maxS < 2, `t-junction#${seed}: no stall of 2 s or more (${JSON.stringify(r.stuckEps[0] ?? null)})`);
     assert.equal(r.wallTicks, 0, `t-junction#${seed}: no body in rock`);
@@ -331,12 +336,13 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
 // a lone mob); the 1x1 case never changes cell at all — both must
 // accumulate exposure encounters and take the rim step.
 {
+  for (const animal of ["pig", "cow", "cat", "wolf"]) {
   for (const len of [1, 2, 3]) {
     resetWorld("over");
     setDimension("over");
     fill(-30, 0, -30, 32, 1, 30, STONE); // ground tops y=2
     fill(0, 1, 0, len - 1, 1, 0, AIR); // trench bottoms y=1
-    const m = mob("pig", 0.5, 0.5, Math.PI / 2, 30 + len);
+    const m = mob(animal, 0.5, 0.5, Math.PI / 2, 30 + len);
     let sawStep = false, exited = false;
     tickN([m], 3600, () => {
       if (m.roam?.step === true) sawStep = true;
@@ -344,8 +350,9 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
       const inTrench = cx >= 0 && cx < len && cz === 0 && Math.abs(m.pos.y - 1) < 0.01;
       if (!inTrench && Math.abs(m.pos.y - 2) < 0.1) exited = true;
     });
-    assert.ok(sawStep, `trench-${len}x1: a step commit installs out of the trench`);
-    assert.ok(exited, `trench-${len}x1: the lone mob steps back out to rim level`);
+    assert.ok(sawStep, `trench-${animal}-${len}x1: a step commit installs out of the trench`);
+    assert.ok(exited, `trench-${animal}-${len}x1: the lone mob steps back out to rim level`);
+  }
   }
   console.log("PASS onewide-trench-pocket");
 }
@@ -394,17 +401,20 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
 // walled +2 and whose side rims are walled +2 everywhere except one
 // north gap mid-trench. Lip visits accumulate at the gap's lip cell
 // on every pass; the exit installs there, never at an end.
-{
+for (const animal of ["pig", "cow", "cat", "wolf"]) {
+  // End/rim walls stand stepUp+2 above the trench floor (impassable
+  // to this kind): pig walls top y=4 (blocks y2..3), cat top y=8.
+  const wallTopY = (LIVESTOCK_SPECS[animal].stepUp ?? 1) + 3;
   resetWorld("over");
   setDimension("over");
   fill(-30, 0, -30, 32, 1, 30, STONE); // ground tops y=2
   fill(0, 1, 0, 9, 1, 0, AIR); // trench bottoms y=1, x=0..9
-  fill(-1, 2, 0, -1, 2, 0, STONE); // west end wall tops y=3
-  fill(10, 2, 0, 10, 2, 0, STONE); // east end wall tops y=3
-  fill(0, 2, -1, 4, 2, -1, STONE); // north rim walls y=3 west of the gap
-  fill(6, 2, -1, 9, 2, -1, STONE); // north rim walls y=3 east of the gap
-  fill(0, 2, 1, 9, 2, 1, STONE); // south rim walls y=3 everywhere
-  const m = mob("pig", 0.5, 0.5, Math.PI / 2, 77);
+  fill(-1, 2, 0, -1, wallTopY - 1, 0, STONE); // west end wall
+  fill(10, 2, 0, 10, wallTopY - 1, 0, STONE); // east end wall
+  fill(0, 2, -1, 4, wallTopY - 1, -1, STONE); // north rim walls west of the gap
+  fill(6, 2, -1, 9, wallTopY - 1, -1, STONE); // north rim walls east of the gap
+  fill(0, 2, 1, 9, wallTopY - 1, 1, STONE); // south rim walls everywhere
+  const m = mob(animal, 0.5, 0.5, Math.PI / 2, 77);
   let firstTarget = null, firstLip = null, escaped = false;
   tickN([m], 5400, (t) => {
     if (firstTarget == null && m.roam?.step === true) {
@@ -414,12 +424,12 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
     const cx = Math.floor(m.pos.x), cz = Math.floor(m.pos.z);
     if (Math.abs(m.pos.y - 2) < 0.1 && !(cx >= 0 && cx <= 9 && cz === 0)) escaped = true;
   });
-  assert.ok(firstTarget != null, "trench-middle: a step commit installs out of the trench");
+  assert.ok(firstTarget != null, `trench-middle ${animal}: a step commit installs out of the trench`);
   assert.ok(firstTarget.z === -0.5 && firstTarget.x === 5.5 && firstLip.x === 5 && firstLip.z === 0,
-    `trench-middle: the exit is the mid-trench north gap taken cardinally (target ${firstTarget.x},${firstTarget.z} from lip ${firstLip.x},${firstLip.z})`);
-  assert.ok(escaped, "trench-middle: the mob climbs out through the gap");
-  console.log("PASS onewide-trench-middle-exit");
+    `trench-middle ${animal}: the exit is the mid-trench north gap taken cardinally (target ${firstTarget.x},${firstTarget.z} from lip ${firstLip.x},${firstLip.z})`);
+  assert.ok(escaped, `trench-middle ${animal}: the mob climbs out through the gap`);
 }
+console.log("PASS onewide-trench-middle-exit");
 // --- trench-5 straight exit: a lone mob pacing a straight 5-cell
 // trench (ends and sides all open) exits straight out an end —
 // approach-relative tier 0 — never a side diagonal taken mid-turn
@@ -523,7 +533,7 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
   fill(-30, 0, -30, 32, 0, 30, STONE); // ground tops y=1
   fill(-6, 1, 0, 6, 1, 0, STONE); // muret tops y=2
   const a = makeFarmMob("pig", -3.5, 2, 0.5, Math.PI / 2, 42); a.target = null;
-  const b = makeFarmMob("cow", 3.5, 2, 0.5, -Math.PI / 2, 43); b.target = null;
+  const b = makeFarmMob("cat", 3.5, 2, 0.5, -Math.PI / 2, 43); b.target = null;
   let sawClosedLane = false, sawMeeting = false, exited = false;
   tickN([a, b], 3600, () => {
     for (const m of [a, b]) {
@@ -610,7 +620,12 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
   resetWorld("over"); setDimension("over");
   fill(-30, 0, -30, 32, 0, 30, STONE); // floor tops y=1
   for (const [x, top] of [[0, 2], [1, 3], [2, 4], [3, 5], [4, 6]]) fill(x, 0, 0, x, top - 1, 0, STONE);
-  for (const kind of ["pig", "cow", "wolf"]) {
+  for (const kind of ["pig", "cow", "cat", "wolf"]) {
+    // Descent goal from the drop window: the floor east of the top
+    // cell is 5 below it (top y=6, floor y=1) — inside a drop-5 cat's
+    // window, so the cat exits east off the top in yellow; pig/cow
+    // (drop 1) can only retrace west down the treads to x<1.
+    const dropEast = (LIVESTOCK_SPECS[kind].drop ?? 1) >= 5;
     const m = makeFarmMob(kind, -2.5, 1, 0.5, Math.PI / 2, kind === "pig" ? 91 : 92);
     m.target = null; m.wanderT = 1e9; m.stepRng = () => 0;
     let topped = -1, descended = -1, sawClimb = false, sawDescent = false;
@@ -630,7 +645,7 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
         const cell = `${Math.floor(m.pos.x)},${Math.floor(m.pos.z)},${Math.round(m.pos.y * 10)}`;
         if (cell === tickN._cell) { still++; maxStill = Math.max(maxStill, still); }
         else { tickN._cell = cell; still = 0; }
-        if (descended < 0 && m.pos.y <= 1 + 1e-3 && m.pos.x < 1) descended = t;
+        if (descended < 0 && m.pos.y <= 1 + 1e-3 && (dropEast || m.pos.x < 1)) descended = t;
       }
     });
     assert.ok(sawClimb, `${kind}-deadend-stair: the yellow chain climbs the flight`);
@@ -723,7 +738,7 @@ const DIAG_CELLS = Array.from({ length: 13 }, (_, i) => [i, i]);
   // File on the diagonal strip: same direction never sidesteps (R6).
   diagStripWorld("drop");
   const lead = makeFarmMob("pig", 6.5, 2, 6.5, Math.PI / 4, 41); lead.target = null; lead.speed *= 0.4;
-  const foll = makeFarmMob("cow", 4.4, 2, 4.4, Math.PI / 4, 42); foll.target = null;
+  const foll = makeFarmMob("cat", 4.4, 2, 4.4, Math.PI / 4, 42); foll.target = null;
   let file = false, maxOff = 0;
   tickN([lead, foll], 600, () => {
     const mt = foll._onewide?.meetings?.get(lead);
@@ -776,6 +791,25 @@ for (const [n, seed] of [[3, 1], [3, 2], [5, 1], [5, 2]]) {
   assert.ok(r.peer.solidCoreMax <= N_CORE, `${tag}: cores never merge outside a ghost pass (${r.peer.solidCoreMax})`);
   assert.ok((r.onewide?.lostRailS ?? 0) < 0.3, `${tag}: members keep their rail (${r.onewide?.lostRailS}s off)`);
   console.log(`PASS onewide-diag-crowd-n${n}#${seed}`);
+}
+{
+  // Cat pair on the diagonal strip: the cat's hw (0.16) lets it
+  // sidestep off the strip line during the meeting (footing narrows
+  // at the corner_touch cells), so the pair resolves by the cat
+  // yielding off-strip rather than an on-strip swap — crossings
+  // reads 0 by design. What must hold: a meeting opens and the
+  // bodies get past each other (separation after the meeting).
+  diagStripWorld("drop");
+  const a = makeFarmMob("cat", 0.5, 2, 0.5, Math.PI / 4, 11); a.target = null; a.wanderT = 1e9;
+  const b = makeFarmMob("pig", 12.5, 2, 12.5, -3 * Math.PI / 4, 12); b.target = null; b.wanderT = 1e9;
+  let meetSeen = false, separated = false;
+  tickN([a, b], 1800, () => {
+    if (a._onewide?.meetings?.get(b)?.active || b._onewide?.meetings?.get(a)?.active) meetSeen = true;
+    if (meetSeen && Math.hypot(a.pos.x - b.pos.x, a.pos.z - b.pos.z) > 3.5) separated = true;
+  });
+  assert.ok(meetSeen, "diag cat pair: a meeting opens on the strip");
+  assert.ok(separated, "diag cat pair: the meeting resolves — bodies separate past meeting range");
+  console.log("PASS onewide-diag-cat-pair");
 }
 {
   // Exit: the strip merges into a flat apron at the same datum — the mob
@@ -887,7 +921,7 @@ function checkerWorld(half = 7) {
 {
   checkerWorld();
   const a = makeFarmMob("pig", -5.5, 2, -5.5, Math.PI / 4, 21); a.target = null; a.wanderT = 1e9;
-  const b = makeFarmMob("cow", 5.5, 2, 5.5, -3 * Math.PI / 4, 22); b.target = null; b.wanderT = 1e9;
+  const b = makeFarmMob("cat", 5.5, 2, 5.5, -3 * Math.PI / 4, 22); b.target = null; b.wanderT = 1e9;
   // On a degree-4 lattice a head-on meeting resolves at the junction
   // cell: the picks diverge onto different branches (a sidestep into a
   // void corner is refused by footing, so nobody squeezes abreast).
@@ -918,7 +952,7 @@ for (const seed of [1, 2]) {
     checkerWorld();
     const spots = [[-4.5, -4.5], [4.5, 4.5], [-4.5, 3.5], [3.5, -4.5]];
     const mobs = spots.map(([x, z], i) => {
-      const m = makeFarmMob(i % 2 ? "cow" : "pig", x, 2, z, i % 2 ? -3 * Math.PI / 4 : Math.PI / 4, s * 100 + i);
+      const m = makeFarmMob(["pig", "cow", "cat", "wolf"][i % 3], x, 2, z, i % 2 ? -3 * Math.PI / 4 : Math.PI / 4, s * 100 + i);
       m.target = null; m.wanderT = 1e9;
       return m;
     });
@@ -1022,7 +1056,7 @@ function seamCrossRun(mobSeed = 31) {
   // the meeting resolves by yield/ghost along the centre line.
   seamWorld("void");
   const a = makeFarmMob("pig", 0.5, 2, 0.5, Math.PI / 4, 61);
-  const b = makeFarmMob("cow", 3.5, 2, 3.5, -3 * Math.PI / 4, 62);
+  const b = makeFarmMob("cat", 3.5, 2, 3.5, -3 * Math.PI / 4, 62);
   for (const m of [a, b]) { m.target = null; m.wanderT = 1e9; }
   const goalA = { x: 3.5, y: 2, z: 3.5 }, goalB = { x: 0.5, y: 2, z: 0.5 };
   a.target = goalA; a.roam = { mode: "commit", heading: Math.PI / 4, target: goalA, tgt: goalA, t: 0, span: 99, runT: 0 };
@@ -1310,7 +1344,7 @@ function seamCrossRun(mobSeed = 31) {
   fill(0, 1, 0, 1, 1, 1, STONE); fill(2, 1, 2, 3, 1, 3, STONE);
   const defs = [
     ["pig", 0.5, 0.5, 3, 3, 101], ["cow", 3.5, 3.5, 0, 0, 102],
-    ["pig", 0.5, 1.5, 3, 2, 103], ["cow", 2.5, 3.5, 1, 0, 104],
+    ["cat", 0.5, 1.5, 3, 2, 103], ["cow", 2.5, 3.5, 1, 0, 104],
   ];
   const mobs = defs.map(([kind, sx, sz, tx, tz, seed]) => {
     const m = makeFarmMob(kind, sx, 2, sz, Math.atan2((tx + 0.5) - sx, (tz + 0.5) - sz), seed);
@@ -1353,7 +1387,7 @@ function seamCrossRun(mobSeed = 31) {
   const tops = [];
   for (let i = 0; i <= 7; i++) { const top = i % 2 === 0 ? 2 : 3; tops.push(top); setBlock(i, top - 1, i, STONE); }
   const a = makeFarmMob("pig", 0.5, tops[0], 0.5, Math.PI / 4, 201);
-  const b = makeFarmMob("cow", 7.5, tops[7], 7.5, -3 * Math.PI / 4, 202);
+  const b = makeFarmMob("cat", 7.5, tops[7], 7.5, -3 * Math.PI / 4, 202);
   assert.ok(assignNav(a, createTarget("block", { x: 7, y: tops[7] - 1, z: 7 })), "stair-cross: plan A exists");
   assert.ok(assignNav(b, createTarget("block", { x: 0, y: tops[0] - 1, z: 0 })), "stair-cross: plan B exists");
   let arrA = -1, arrB = -1;

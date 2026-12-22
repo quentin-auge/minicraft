@@ -10,7 +10,8 @@
 // positions are plain {x, y, z}.
 import { BLOCK_INFO, LOG, LEAVES, isLiquid, isSolidId } from "../core/blocks.js";
 import { getBlock, dimInfinite, worldRevision, colTopIdx } from "../core/store.js";
-import { dropAllowed, floatTargetY } from "./livestock.js";
+import { dropAllowed, floatTargetY, WET_STEP } from "./livestock.js";
+export { WET_STEP };
 import { mobCanFloat } from "./registry.js";
 import { normYaw } from "./corridor.js";
 import { GRAVITY, TERMINAL_VELOCITY, applyGravity, clampFall, gravityAt } from "../core/launch.js";
@@ -23,7 +24,8 @@ import { WALL_ALLOW } from "./collide.js";
 import {
   liquidDriftLevelAt, liquidLandingBelow, liquidLiddedRideAt,
   liquidSurfaceTopAt, floatRideTargetY, liquidOverlapAt, bodyClearOfLiquid, liquidExitClear,
-  liquidRideTargetY, liquidLidTargetAt, liquidGrazeHeight, liquidFootprintLidded,
+  liquidRideTargetY, liquidLidTargetAt, liquidGrazeHeight, liquidFootprintLidded, liquidBodyFitsAt,
+  liquidRideLevelFor,
 } from "./liquidcolumn.js";
 
 // Base stride speed straight from master's pig/cow walk; the divisor slows
@@ -572,8 +574,22 @@ export function commitStanceCellY(mob) {
   }
   return Math.floor(mob.pos.y + 1e-3);
 }
+// Wet step window (normative, global): liquid entry/exit steps cap at
+// 1 for EVERY mob — banks only, never a wet multi-hop, whatever the
+// kind's dry window. The per-kind custom stepUp/drop is dry-only;
+// wet reads go through these two helpers and nothing else (no spec
+// field, no per-mob override — one rule, one owner).
+export function wetStepUpOf(mob) {
+  return WET_STEP;
+}
+export function wetDropOf(mob) {
+  return WET_STEP;
+}
 export function effStepUp(mob) {
-  return Math.max(mob.stepUp ?? 0, mobFloatDrive(mob) ? 1 : 0);
+  // Afloat the global wet window decides; dry walkers keep their
+  // registry stepUp.
+  if (mobFloatDrive(mob)) return wetStepUpOf(mob);
+  return mob.stepUp ?? 0;
 }
 // Scan depth for a windowed ground read spanning `up` above and
 // `maxDrop` below the stance cell (one rule, floor of 8): the window
@@ -581,6 +597,76 @@ export function effStepUp(mob) {
 export function stepWindowDepth(up, maxDrop) {
   return Math.max(8, up + maxDrop + 2);
 }
+// Every fitting dry surface in the window, datum-first then by distance
+// (+1, −1, +2, −2, …) — the candidate list behind supportCellAt (which
+// reads the first: the datum surface is the continuous stance) and the
+// planner's multi-surface edges (a floating block over a datum-fitting
+// floor is a second stance in the same column: the goal on its top is
+// only reachable through the higher surface's edge).
+export function drySurfacesList(mob, x, z, fromCell, up, downWin) {
+  const bx = Math.floor(x), bz = Math.floor(z);
+  const fits = (g) => {
+    if (!isSolidCell(bx, g - 1, bz) || isSolidCell(bx, g, bz)) return false;
+    // A higher dry surface reached THROUGH a liquid layer (a flooded
+    // tunnel cell under its roof) is not a dry stance: the wet volume
+    // owns that cell, and shadowing it with the roof would make the
+    // flooded interior unreachable in the graph.
+    for (let cy = Math.min(fromCell, g); cy < Math.max(fromCell, g); cy++) {
+      if (isLiquid(getBlock(bx, cy, bz))) return false;
+    }
+    return !isLiquid(getBlock(bx, g, bz))
+      && liquidSurface(x, g + 0.01, z, mob.hw, mob.h) == null
+      // Liquid immediately above the head: the wet volume owns this
+      // cell (a body-sized air pocket under a slab is a wet stance,
+      // not a dry one — the dry read would shadow the wet edge and
+      // strand wet goals in the slab).
+      && !isLiquid(getBlock(bx, Math.floor(g + mob.h) + 1, bz))
+      && !aabbIntersectsSolid(x, g + 0.01, z, mob.hw, mob.h)
+      && centerHeadroom(x, g + 0.01, z, mob.h);
+  };
+  const out = [];
+  if (fits(fromCell)) out.push(fromCell);
+  const maxDy = Math.max(Math.ceil(up - 1e-3), Math.ceil(downWin - 1e-3));
+  for (let d = 1; d <= maxDy; d++) {
+    if (d <= up + 1e-3 && fits(fromCell + d)) out.push(fromCell + d);
+    if (d <= downWin + 1e-3 && fits(fromCell - d)) out.push(fromCell - d);
+  }
+  return out;
+}
+// Memoized sameLevelStanceAt for the hop validators: the gate reads
+// below consult it per descriptor attempt (ladder x profile tries),
+// and the answer depends only on the cells + body dims — stamped by
+// worldRevision like the ground cache.
+const isoCache = new Map();
+let isoCacheRev = -1;
+function sameLevelStanceCached(mob, cx, cz, g, exX = null, exZ = null) {
+  if (worldRevision !== isoCacheRev) { isoCacheRev = worldRevision; isoCache.clear(); }
+  const key = `${mob.dim}|${mob.hw},${mob.h},${mob.stepUp},${mob.maxDrop}|${cx},${cz},${g},${exX},${exZ}`;
+  let v = isoCache.get(key);
+  if (v === undefined) { v = sameLevelStanceAt(mob, cx, cz, g, exX, exZ); isoCache.set(key, v); }
+  return v;
+}
+export function supportSurfacesAt(mob, x, z, fromCell, upMax = null, downMax = null) {
+  const maxDrop = mob.maxDrop ?? 1, up = upMax ?? effStepUp(mob);
+  const downWin = downMax ?? (mobFloatDrive(mob) ? wetDropOf(mob) : maxDrop);
+  return drySurfacesList(mob, x, z, fromCell, up, downWin);
+}
+
+// The one isolation read behind every "isolated top" rule (the planner's
+// extra-surface edges in moves.js, the step scan's isolated extra
+// surfaces and pad tread in stairs.js): does any neighbour column hold
+// a fitting dry stance at exactly level g (the excluded cell aside)?
+// A surface with such a neighbour continues sideways — it is a tread
+// of a run, reached by walking, never by a direct hop onto it.
+export function sameLevelStanceAt(mob, cx, cz, g, exX = null, exZ = null) {
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+    const nx = cx + dx, nz = cz + dz;
+    if (nx === exX && nz === exZ) continue;
+    if (supportSurfacesAt(mob, nx + 0.5, nz + 0.5, g, 0, 0).includes(g)) return true;
+  }
+  return false;
+}
+
 // Stance support at (x, z) measured from an explicit stance cell: dry
 // ground within [-maxDrop, +up] with fit + headroom, or a float surface in
 // the same mid-to-mid window ridden at the float level. One rule wet or dry:
@@ -590,36 +676,49 @@ export function stepWindowDepth(up, maxDrop) {
 // up defaults to the datum step-up (virtual +1 afloat); lateral wall reads
 // pass up = 0 so a bank stays a wall face to parade while staying steppable
 // for commits.
-export function supportCellAt(mob, x, z, fromCell, upMax = null) {
+export function supportCellAt(mob, x, z, fromCell, upMax = null, downMax = null) {
   const maxDrop = mob.maxDrop ?? 1, up = upMax ?? effStepUp(mob);
-  const g = groundWindowAt(x, z, fromCell, up, stepWindowDepth(up, maxDrop));
-  if (g != null) {
-    const dy = g - fromCell;
-    if (dy >= -maxDrop - 1e-3 && dy <= up + 1e-3
-      && !isLiquid(getBlock(Math.floor(x), Math.floor(g), Math.floor(z)))
-      // A dry stance is a dry body: liquid overlapping the body over a
-      // dry feet cell (a thin layer over a bed pocket) reads floating
-      // in execution, so the datum must not shadow the wet volume.
-      && liquidSurface(x, g + 0.01, z, mob.hw, mob.h) == null
-      && !aabbIntersectsSolid(x, g + 0.01, z, mob.hw, mob.h)
-      && centerHeadroom(x, g + 0.01, z, mob.h)) {
-      return { cell: g, y: g + 0.01, dry: true };
-    }
-  }
+  // Drop window: an explicit downMax (planner wet edges) wins; a mob
+  // afloat right now decides from its wet stance, so the shore drop
+  // caps at the wet window; dry walkers keep maxDrop (the dry window).
+  const downWin = downMax ?? (mobFloatDrive(mob) ? wetDropOf(mob) : maxDrop);
+  // Datum surface first: a fitting dry stance exactly at fromCell is
+  // the continuous one — a higher surface inside the window (a tunnel
+  // roof, a stacked plate overhead) must never shadow the floor the
+  // mob would actually walk on at this level. Beyond the datum, the
+  // surfaces inside the window are tried by distance from it (+1, −1,
+  // +2, −2, …): a stair tread under its ceiling slab is dy+1, the slab
+  // top dy+3 — the tread is the stance, the slab top only when nothing
+  // nearer fits. A dry stance is a dry body: liquid overlapping the
+  // body over a dry feet cell (a thin layer over a bed pocket) reads
+  // floating in execution, so those candidates never shadow the wet
+  // volume branch below.
+  const surfaces = drySurfacesList(mob, x, z, fromCell, up, downWin);
+  if (surfaces.length) return { cell: surfaces[0], y: surfaces[0] + 0.01, dry: true };
   if (!mobCanFloat(mob)) return null;
   const topY = fromCell + 1 + up;
   const s2 = waterSurfaceTopAt(x, z, mob.hw, topY, maxDrop + up + 4);
   if (s2 == null) return null;
   // Wet window runs one deeper than dry: a surface one below the feet rides
   // mid-to-mid at dy = -2 (the float cell sits a full cell below the dry
-  // tread), so step down onto water one below needs dy >= -(maxDrop + 1).
-  // Rise entries read flat (dy = 0 from dry, +1 afloat) like before.
+  // tread), so step down onto water one below needs dy >= -(wetDrop + 1).
+  // Rise entries read flat (dy = 0 from dry, +1 afloat) like before. Both
+  // bounds cap at the wet window (entry is a liquid move even from dry:
+  // a walker enters/descends water only within 1, never its dry window).
   const dy = s2 - fromCell - 1;
-  if (dy < -maxDrop - 1 - 1e-3 || dy > up + 1e-3) return null;
-  const y = floatTargetY(s2, mob.h);
-  if (aabbIntersectsSolid(x, y, z, mob.hw, mob.h)) return null;
-  if (!centerHeadroom(x, y, z, mob.h)) return null;
-  return { cell: s2 - 1, y, wet: true, surface: s2 };
+  const wUp = Math.min(up, wetStepUpOf(mob)), wDown = Math.min(downWin, wetDropOf(mob));
+  if (dy < -wDown - 1 - 1e-3 || dy > wUp + 1e-3) return null;
+  // The ride is the drift-aware level the executor actually rides
+  // (liquidRideLevelFor: natural float level, else the highest lower
+  // pose fitting under a lid at graze height) — reading only the
+  // natural level here refused every lidded stance whose drift fits.
+  const ride = liquidRideLevelFor(mob, x, z, s2);
+  if (!ride) return null;
+  if (!liquidBodyFitsAt(x, ride.y, z, mob.hw, mob.h)) return null;
+  if (!centerHeadroom(x, ride.y, z, liquidGrazeHeight(mob.h))) return null;
+  // Lidded stamp: a ride below the natural float level is a lid drift
+  // (the same read moves.js rideLidded stamps on volume stances).
+  return { cell: s2 - 1, y: ride.y, wet: true, surface: s2, lidded: ride.y < floatTargetY(s2, mob.h) - 1e-3 };
 }
 export function datumSupportAt(mob, x, z, upMax = null) {
   return supportCellAt(mob, x, z, commitStanceCellY(mob), upMax);
@@ -760,17 +859,110 @@ function hopClearance(mob) {
 // from the feet, floating takeoffs from the water (top at most at the
 // surface — a higher rim is a wall). The arc is solved for a clearance
 // peak above the highest rim on the way (mob-height adjusted), landing
-// exactly on the target top; a pressed start falls back to lift-then-go.
-// Returns a hop descriptor or null.
-// Eligibility is the stance rule and nothing else (window top + landing
-// fit + arc), so this read and the planner graph (moves.js stanceEdge,
-// which offers the same support) can never disagree: a solo flush block
-// in open water is a legal landing, way back into the water included.
-// `opts.requireWayOn` is the ONE opt-out: the landing must also have a
-// dry way on (landingHasWayOn) — the liquid-column regime only, where a
-// pillar top level with the surface under a lid is a strand, never an
-// exit. No other caller passes it.
+// exactly on the target top; a pressed start re-poses (the dock) or
+// refuses (the planner ghost) — never a delayed-horizontal arc.
+// Returns a hop descriptor or null. opts.targetY (the dock's slot level)
+// prefers that exact surface in the window over the nearest-to-feet read:
+// a floating block over a datum-fitting floor otherwise reads as the floor
+// underneath and the dock hops under its own goal.
+// Signed distance along (ux, uz) from point (px, pz) to the entry plane
+// of cell (cx, cz): positive ahead of the cell, negative once inside
+// its footprint (distance past the entry face). The canonical takeoff
+// measure for climb hops: the body's FRONT point against this plane
+// is angle-independent (perpendicular and diagonal arrivals install
+// at the same front distance, so the straddle — and the pitch that
+// rides it — lands at the same hop fraction), unlike centre-to-slot
+// distance, whose plane crossing shifts with the approach angle.
+export function distToCellEntry(px, pz, ux, uz, cx, cz) {
+  let t0 = -Infinity, t1 = Infinity;
+  if (Math.abs(ux) < 1e-9) {
+    if (px < cx || px > cx + 1) return Infinity;
+  } else {
+    let a = (cx - px) / ux, b = (cx + 1 - px) / ux;
+    if (a > b) { const t = a; a = b; b = t; }
+    t0 = Math.max(t0, a); t1 = Math.min(t1, b);
+  }
+  if (Math.abs(uz) < 1e-9) {
+    if (pz < cz || pz > cz + 1) return Infinity;
+  } else {
+    let a = (cz - pz) / uz, b = (cz + 1 - pz) / uz;
+    if (a > b) { const t = a; a = b; b = t; }
+    t0 = Math.max(t0, a); t1 = Math.min(t1, b);
+  }
+  return t0 <= t1 ? t0 : Infinity;
+}
+
+// Canonical front-to-plane window for dy>=2 climb takeoffs (metres):
+// any descriptor installs only once the front point is within this
+// distance of the landing cell's entry plane (negative = already
+// past it, the pressed dock). Farther out the mob walks closer first
+// — the same window perpendicular and diagonal, so the wall-climb
+// animation starts at the same hop fraction in both, and the takeoff
+// happens at the wall, not a cell out.
+const CLIMB_FRONT_WINDOW = 0.10;
+
+// The body's front reach (nose along + radius, hw fallback) and the
+// front point's signed distance to a cell's entry plane along (ux,uz):
+// the one front measure every climb read shares (the generator's
+// canonical window, the rigid gate's pressed test, the mover dock's
+// pressed/back-off tests) — positive ahead of the plane, negative
+// once inside the cell footprint.
+export function frontReachOf(mob) {
+  return (mob.nose?.along ?? mob.hw) + (mob.nose?.r ?? mob.hw);
+}
+export function frontPointDist(mob, x, z, ux, uz, cx, cz) {
+  const fa = frontReachOf(mob);
+  return distToCellEntry(x + ux * fa, z + uz * fa, ux, uz, cx, cz);
+}
+// A front point this far past the entry plane reads pressed (the
+// dock's back-off trigger; inside the graze the lip pose is normal).
+export const PRESSED_FRONT_EPS = 0.03;
+
+// Does the shore validator accept a hop toward (dx,dz) from cell (cx,cz)'s
+// canonical takeoff pose — centred in the cell, front inside the climb
+// window at the cell's dir-side edge? The live pose refuses far poses
+// by construction (the front-window canonicalization), so executability
+// of a plan/commit move from a cell is judged at the pose the dock
+// would actually take off from, never at wherever the body happens to
+// stand mid-crossing. Pure read (ghost pose).
+// opts.targetY: judge the hop onto that exact surface (the planner's
+// extra-surface edge, the roam scan's found tread) — a validating hop
+// onto any other surface (an intermediate tread under the goal) does
+// not make the edge executable. opts.fromY/fromX/fromZ: the takeoff
+// cell's stance level/line when the caller plans from a node the mob
+// does not currently stand on (planner expansion).
+export function shoreHopFromCell(mob, dx, dz, cx, cz, opts = {}) {
+  const len = Math.hypot(dx, dz) || 1;
+  const ux = dx / len, uz = dz / len;
+  const fa = frontReachOf(mob);
+  // Canonical pose: the body's actual line clamped into the cell
+  // (a diagonal approach hugs its corner — a centred ghost there
+  // stands in the flank wall), shifted along the ray until the front
+  // point sits just outside the adjacent landing cell's entry plane
+  // (the dock's own window, measured the dock's own way).
+  const clampIn = (v, c) => Math.min(c + 0.85, Math.max(c + 0.15, v));
+  let gx = clampIn(opts.fromX ?? mob.pos.x, cx), gz = clampIn(opts.fromZ ?? mob.pos.z, cz);
+  const lx = cx + Math.round(ux), lz = cz + Math.round(uz);
+  const t0 = distToCellEntry(gx + ux * fa, gz + uz * fa, ux, uz, lx, lz);
+  if (Number.isFinite(t0)) {
+    const d = t0 - 0.05;
+    gx += ux * d; gz += uz * d;
+  }
+  const yaw = Math.atan2(ux, uz);
+  const ghost = { ...mob, pos: { x: gx, y: opts.fromY ?? mob.pos.y, z: gz }, yaw, yawTarget: yaw };
+  // The canonical pose must be a pose a body can stand in: the
+  // front-window shift can push a long-snouted body back into the
+  // wall behind the takeoff cell (a 1-cell trench cell is shallower
+  // than the snout reach) — such a pose is unreachable, and the
+  // baseline-relative centre rule must not legitimise it.
+  if (aabbIntersectsSolid(gx, ghost.pos.y, gz, Math.max(0.05, mob.hw - HOP_GRAZE), mob.h)) return false;
+  const hop = shoreExitTarget(ghost, ux, uz, opts.targetY != null ? { targetY: opts.targetY } : {});
+  if (!hop) return false;
+  return opts.targetY == null || Math.floor(hop.toY) === opts.targetY;
+}
+
 export function shoreExitTarget(mob, dx, dz, opts = {}) {
+  const targetY = opts.targetY ?? null;
   const len = Math.hypot(dx, dz) || 1;
   const nx = dx / len, nz = dz / len;
   const afloat = mobFloatDrive(mob);
@@ -788,25 +980,59 @@ export function shoreExitTarget(mob, dx, dz, opts = {}) {
   // above that ceiling is a wall; a walker reads feet + stepUp.
   const effUp = effStepUp(mob);
   const hi = afloat ? surface - 1 + effUp + SHORE_EXIT_EPS : feetY + up;
-  const lo = feetY - maxDrop;
-  // Walking surface in the step window: the highest solid top inside
-  // [lo, hi]. Stacked plates (a chain spiral stamps the same column
-  // every turn) put future treads overhead in the column — reading the
-  // column from above the window would mistake them for the surface
-  // (or a wall) and refuse every hop; a solid wall through the window
-  // still reads its in-window top here and the arc clearance below
-  // refuses the crossing instead.
-  const windowTop = (cx, cz) => {
-    for (let by = Math.floor(hi - 1 + 1e-3); by >= Math.floor(lo) - 1; by--) {
-      if (isSolidCell(cx, by, cz)) return by + 1;
+  const lo = feetY - (afloat ? wetDropOf(mob) : maxDrop);
+  // Walking surface in the step window: the solid top NEAREST the feet
+  // inside [lo, hi]. Stacked plates (a chain spiral stamps the same
+  // column every turn) put future treads overhead in the column — the
+  // highest top in a wide window aliases them (the hop would aim
+  // through the tread below at the restamp above); the nearest top is
+  // the surface the body actually steps onto. A solid wall through
+  // the window still reads its in-window top here (it is the only
+  // surface) and the arc clearance below refuses the crossing instead.
+  // Rim reads (rim=true) keep the obstacle semantics — but only a WALL
+  // is a rim: a surface with air under it (a lintel over a door, a
+  // ceiling slab over a tread) is passed UNDER, and the arc clearance
+  // sampling owns that collision. A wall is solid contiguously from
+  // the window floor to its top.
+  const windowTop = (cx, cz, rim = false) => {
+    let best = null, bestKey = null;
+    for (let g = Math.ceil(lo - 1e-3); g <= Math.floor(hi + 1e-3); g++) {
+      if (!isSolidCell(cx, g - 1, cz) || isSolidCell(cx, g, cz)) continue;
+      if (rim) {
+        let wall = true;
+        for (let by = dimInfinite() ? Math.floor(lo) : Math.max(0, Math.floor(lo)); by < g; by++) {
+          if (!isSolidCell(cx, by, cz)) { wall = false; break; }
+        }
+        if (wall) best = g;
+        continue;
+      }
+      // Rank: an explicit target level first, then nearest to it, then
+      // nearest the feet (ties keep the higher surface, loop order).
+      const key = targetY != null
+        ? [g === targetY ? 0 : 1, Math.abs(g - targetY), Math.abs(g - feetY)]
+        : [Math.abs(g - feetY)];
+      const better = bestKey == null
+        || key[0] < bestKey[0]
+        || (key[0] === bestKey[0] && (key.length < 2 || key[1] < bestKey[1]
+          || (key[1] === bestKey[1] && key[2] <= bestKey[2])));
+      if (better) { best = g; bestKey = key; }
     }
-    return null;
+    return best;
   };
   for (let t = mob.hw + 0.05; t <= mob.hw + 1.5; t += 0.15) {
     const px = mob.pos.x + nx * t, pz = mob.pos.z + nz * t;
     const top = windowTop(Math.floor(px), Math.floor(pz));
     if (top == null) continue;
     if (top < lo - 1e-3) continue;
+    // Two named target modes: `targetY` alone is a bias (windowTop's
+    // scoring — nav installs keep it: stacked-plate rays legitimately
+    // validate intermediate candidates); `exactTarget` makes it a
+    // filter (the dock owns a slot: only candidates landing at that
+    // level validate, so a ray crossing a taller wall top first never
+    // returns that wall's hop for the dock to reject forever — the
+    // yellow diagonal grind: install, reject, stall, abandon — and
+    // the scan keeps walking to the slot-level column beyond).
+    if (opts.exactTarget && targetY != null && top !== targetY) continue;
     const tx = Math.floor(px) + 0.5, tz = Math.floor(pz) + 0.5, ty = top + 0.01;
     // A hop must change cells: hopping onto the stance cell's own centre
     // walks in place (the old 1 s re-arm cool used to mask it by forcing
@@ -840,21 +1066,37 @@ export function shoreExitTarget(mob, dx, dz, opts = {}) {
       const ex = Math.floor(px), ez = Math.floor(pz);
       const qx = Math.min(Math.max(mob.pos.x, ex + 0.01), ex + 0.99);
       const qz = Math.min(Math.max(mob.pos.z, ez + 0.01), ez + 0.99);
-      if ((qx !== tx || qz !== tz) && !noseTouchesFoliage(mob, qx, ty, qz)
-        && landingFitsAt(mob, qx, ty, qz, lipGraze(mob), wetLanding)) {
-        hx = qx; hz = qz;
-      } else continue;
+      // The mob-side lip is only the first candidate: under a ceiling
+      // over the takeoff tread (a 1-high tunnel flight) the lip's rear
+      // overhang sits inside that ceiling slab while the centre's nose
+      // sits inside the next riser — the fitting window lies between.
+      // Sweep lip -> centre for the first pose that fits.
+      let lipOk = false;
+      if (qx !== tx || qz !== tz) {
+        for (let sIdx = 0; sIdx <= 12 && !lipOk; sIdx++) {
+          const f = sIdx / 12;
+          const cxp = qx + (tx - qx) * f, czp = qz + (tz - qz) * f;
+          if (!noseTouchesFoliage(mob, cxp, ty, czp)
+            && landingFitsAt(mob, cxp, ty, czp, lipGraze(mob), wetLanding)) {
+            hx = cxp; hz = czp; lipOk = true;
+          }
+        }
+      }
+      if (!lipOk) continue;
     }
-    // Regime opt-out only (see the header): a landing with no dry way on
-    // is a perch under a lid. The default rule admits it like the graph.
-    if (opts.requireWayOn && !landingHasWayOn(mob, hx, ty, hz)) continue;
+    // Perch rule: a landing with no dry way on is refused by default
+    // (a dock hop onto a roof edge strands the tread-to-tread climb);
+    // open-water exits admit it explicitly (`requireWayOn: false` —
+    // solo-block shore parity with the planner graph, float rig).
+    // The liquid-column regime always passes true.
+    if (opts.requireWayOn !== false && !landingHasWayOn(mob, hx, ty, hz)) continue;
     // Highest rim on the way out: the arc must peak past it with clearance.
     // Windowed like the surface read above — an overhead plate in the
     // takeoff column is not a rim the arc must clear.
     let rim = top;
     for (const s of [0.25, 0.5, 0.75]) {
       const qx = mob.pos.x + (hx - mob.pos.x) * s, qz = mob.pos.z + (hz - mob.pos.z) * s;
-      const qt = windowTop(Math.floor(qx), Math.floor(qz));
+      const qt = windowTop(Math.floor(qx), Math.floor(qz), true);
       if (qt != null && qt > rim) rim = qt;
     }
     // Ballistic solve for a clearance peak above the rim (mob-height
@@ -863,29 +1105,190 @@ export function shoreExitTarget(mob, dx, dz, opts = {}) {
     // +0.5 bank without ever moon-jumping.
     const dist = Math.hypot(hx - mob.pos.x, hz - mob.pos.z);
     const dy = ty - feetY;
-    const peakNeed = Math.max(dy, rim - feetY, 0) + hopClearance(mob);
-    const vy0 = Math.sqrt(Math.max(1e-6, 2 * GRAVITY * peakNeed));
-    const disc0 = vy0 * vy0 - 2 * GRAVITY * dy;
-    if (disc0 < 0) continue;
-    const dur = Math.min(0.6, Math.max(0.25, (vy0 + Math.sqrt(disc0)) / GRAVITY));
-    const peak = (vy0 * vy0) / (2 * GRAVITY);
-    const vx = (hx - mob.pos.x) / Math.max(1e-3, dur);
-    const vz = (hz - mob.pos.z) / Math.max(1e-3, dur);
-    // Ballistic clearance along the whole arc, densely sampled from the
-    // first instants: a hop starting pressed against the rim must not
-    // graze the rim's top corner on the way up (the old four samples from
-    // 15% of the arc missed exactly that, the body cut into the rim).
-    const base = { fromX: mob.pos.x, fromY: feetY, fromZ: mob.pos.z, toX: hx, toY: ty, toZ: hz, t: 0, dur, vx, vz, vy0, peak, delay: 0 };
-    if (hopArcClear(mob, base)) return base;
-    // Lift-then-go: rise in place until the feet clear the rim top, then
-    // travel — the same parabola, horizontal motion delayed. A swimmer
-    // pressed against a rim level with the water leaves this way.
-    const disc = vy0 * vy0 - 2 * GRAVITY * (rim + 0.02 - feetY);
-    if (disc < 0) continue;
-    const delay = (vy0 - Math.sqrt(disc)) / GRAVITY;
-    if (!(delay > 0) || delay > dur * 0.7) continue;
-    const lift = { ...base, delay, vx: (hx - mob.pos.x) / (dur - delay), vz: (hz - mob.pos.z) / (dur - delay) };
-    if (hopArcClear(mob, lift)) return lift;
+    // Canonical front window for dy>=2 dry climbs (CLIMB_FRONT_WINDOW
+    // above): any descriptor that validates while the front point is
+    // still farther than the window from the landing cell's entry
+    // plane is refused — the drive walks closer and the same
+    // descriptor revalidates inside the window. One takeoff window
+    // for every descriptor kind and approach angle, so the straddle
+    // (and the pitch riding it) lands at the same hop fraction
+    // perpendicular or diagonal. Descriptor order is flat ladder →
+    // profile: the exact ballistic arc owns every climb it flies
+    // clean (horizontal from tick 0, smallest validated clearance),
+    // and the sliced profile exists only for the pockets no rigid
+    // arc can thread (lidded landings, 1-high niches).
+    const climbUx = dist > 1e-3 ? (hx - mob.pos.x) / dist : 0;
+    const climbUz = dist > 1e-3 ? (hz - mob.pos.z) / dist : 0;
+    const climbFront = frontReachOf(mob);
+    const climbFrontDist = !afloat && dy >= 2 && dist > 1e-3
+      ? frontPointDist(mob, mob.pos.x, mob.pos.z, climbUx, climbUz, Math.floor(hx), Math.floor(hz))
+      : -Infinity;
+    const tooEarly = climbFrontDist > CLIMB_FRONT_WINDOW;
+    // Profile candidate builder (the pocket block after the flat
+    // ladder): duration
+    // bounds the centre kernel slope (lerp + ±35% moving-average
+    // transition ≈ 2.43·dy/dur) by the gravity rate for the drop
+    // window — the bound the continuity traces assert per tick.
+    const tryProfile = () => {
+      const aBack = -(mob.tail?.along ?? -mob.hw) + (mob.tail?.r ?? mob.hw);
+      const dur = Math.max(0.45, dist / 2.2, Math.abs(dy) / 8,
+        (Math.abs(dy) * 2.43) / Math.sqrt(2 * GRAVITY * Math.max(1, maxDrop)));
+      for (const liftMax of [0.15, 0.05, 0.02, 0]) {
+        const cand = { fromX: mob.pos.x, fromY: feetY, fromZ: mob.pos.z, toX: hx, toY: ty, toZ: hz, t: 0, dur,
+          vx: (hx - mob.pos.x) / dur, vz: (hz - mob.pos.z) / dur, vy0: 0, peak: 0, delay: 0,
+          profile: true, liftMax, aFront: climbFront, aBack, profUp: up, profDn: maxDrop, hw: mob.hw,
+          frontDist: dy >= 2 ? climbFrontDist : (dist > 1e-3
+            ? frontPointDist(mob, mob.pos.x, mob.pos.z, climbUx, climbUz, Math.floor(hx), Math.floor(hz))
+            : -Infinity) };
+        if (profileArcClear(mob, cand)) return cand;
+      }
+      return null;
+    };
+    // One clearance ladder, smallest first: the lightest arc the
+    // validator accepts is the jump (a normal hop barely clears the
+    // rim, and a descent launch adds nothing past the fall). Larger
+    // clearances stay as retries for rims the low arc grazes. Under a
+    // low ceiling (a tread pocket with one cell of headroom) the low
+    // arc is also the only one that fits at all — the dense sampling
+    // still refuses any true clip at every rung.
+    const clearLadder = dy < 0 ? [0.03, 0.1, 0.3, 0.6, 1, 1.7, 2.6, 4] : [1, 1.7, 2.6, 4, 6, 9];
+    // Continuity cap on launch velocity: the per-tick vertical step
+    // of a hop (vy0/60) must stay inside the kind's fall-rate bound
+    // (the drop window's gravity rate) — a rung that needs more
+    // than that reads as a teleport however clean its arc is, so
+    // the ladder stops there and other descriptors/routes own it.
+    const vyCap = Math.max(18, Math.sqrt(2 * GRAVITY * Math.max(1, maxDrop)) + 1.2);
+    for (const clearK of clearLadder) {
+      const peakNeed = Math.max(dy, rim - feetY, 0) + hopClearance(mob) * clearK;
+      // The rim/window read is capped at `hi`: an arc may not peak
+      // past the window ceiling + one clearance to leap over a wall
+      // standing above the window toward a landing beyond it (a rim
+      // above the surface never admits an exit that way).
+      if (peakNeed > (hi - feetY) + hopClearance(mob) + 0.02) continue;
+      const vy0 = Math.sqrt(Math.max(1e-6, 2 * GRAVITY * peakNeed));
+      if (vy0 > vyCap) continue;
+      const disc0 = vy0 * vy0 - 2 * GRAVITY * dy;
+      if (disc0 < 0) continue;
+      // No duration cap: a +5 cat leap solves to ~0.67 s, and clipping it
+      // to 0.6 s would snap the touchdown early (the pose never reaches
+      // the tread inside the arc). Duration follows the physics solve.
+      const dur = Math.max(0.25, (vy0 + Math.sqrt(disc0)) / GRAVITY);
+      const peak = (vy0 * vy0) / (2 * GRAVITY);
+      const vx = (hx - mob.pos.x) / Math.max(1e-3, dur);
+      const vz = (hz - mob.pos.z) / Math.max(1e-3, dur);
+      // Ballistic clearance along the whole arc, densely sampled from the
+      // first instants: a hop starting pressed against the rim must not
+      // graze the rim's top corner on the way up (the old four samples from
+      // 15% of the arc missed exactly that, the body cut into the rim).
+      const base = { fromX: mob.pos.x, fromY: feetY, fromZ: mob.pos.z, toX: hx, toY: ty, toZ: hz, t: 0, dur, vx, vz, vy0, peak, delay: 0 };
+      if (hopArcClear(mob, base)) return tooEarly ? null : base;
+    }
+    // Through-door rise (the one vertical-gain case): the landing
+    // tread is lidded (a solid directly over the landing cell — a
+    // 1-high door in a wall face) AND the tread continues at the
+    // same level beyond the landing cell along the hop direction
+    // (floor on the far side). No travelling arc can gain the tread
+    // level before the body's front reaches the door plane (the
+    // front would cross the wall below the opening), so the body
+    // rises in the open column at the lip to tread level and the
+    // ordinary drive walks in level next tick. A dead-end pocket
+    // (a niche backed by wall, no same-level stance beyond) never
+    // qualifies: its entry is the horizontal profile below. An
+    // open climb never qualifies either (nothing lidded over it).
+    const tryThroughRise = () => {
+      if (afloat || dy <= 0 || tooEarly) return null;
+      const lx = Math.floor(hx), lz = Math.floor(hz);
+      const lidded = isSolidCell(lx, Math.floor(ty) + 1, lz);
+      const sx = lx + Math.sign(hx - mob.pos.x), sz = lz + Math.sign(hz - mob.pos.z);
+      const beyond = (sx !== lx || sz !== lz)
+        && supportSurfacesAt(mob, sx + 0.5, sz + 0.5, top, 0, 0).includes(top)
+        && landingFitsAt(mob, sx + 0.5, ty, sz + 0.5, 0, false);
+      if (lidded && beyond && landingFitsAt(mob, mob.pos.x, ty, mob.pos.z, lipGraze(mob), wetLanding)) {
+        let clear = true;
+        for (let ry = feetY + 0.1; ry < ty && clear; ry += 0.1) {
+          if (aabbIntersectsSolid(mob.pos.x, ry, mob.pos.z, Math.max(0.05, mob.hw - HOP_GRAZE), mob.h)) clear = false;
+        }
+        const vy0R = Math.sqrt(Math.max(1e-6, 2 * GRAVITY * dy));
+        const riseDesc = { fromX: mob.pos.x, fromY: feetY, fromZ: mob.pos.z, toX: mob.pos.x, toY: ty, toZ: mob.pos.z, t: 0, dur: vy0R / GRAVITY, vx: 0, vz: 0, vy0: vy0R, peak: dy, throughRise: true };
+        if (clear) {
+          const checkHp = { ...riseDesc, toX: hx, toZ: hz };
+          for (let i = 1; i <= 24 && clear; i++) {
+            const t = (i / 24) * riseDesc.dur;
+            if (!rigidClimbClear(mob, checkHp, t, hopPose(checkHp, t))) clear = false;
+          }
+        }
+        if (clear) return riseDesc;
+      }      return null;
+    };
+    // Profile arc (1-high stepped pockets and tunnels): when every flat
+    // arc clips, the body bridges the riser slice by slice — each slice
+    // along the travel axis rides the tread under it (front slices on
+    // the high tread, rear slices still on the low one) plus a small
+    // shared lift. No rigid pitch can cross a corridor whose clearance
+    // equals its step (the front-top/rear-bottom corners contradict for
+    // every angle); the sliced profile is the two-sub-box model taken
+    // to N slices, and the visual pitch follows the front/rear tread
+    // slope. Multi-block profile leaps additionally require the centre
+    // box itself to stay clear (profileArcClear): threading stacked
+    // plates slice-by-slice while the centre buries into the plate
+    // overhead is refused there. Close range only: from a pressed dock
+    // the profile bridges the riser; from far out the flat arc (or the
+    // walk closer) owns the hop, and a long profile hop landing
+    // dead-centre in a 1-wide doorway pins the lane that forms on
+    // touchdown. Climbs only: descents keep the flat arc (its landing
+    // speed is the gravity rate the continuity traces bound; a profile
+    // descent's centre kernel runs hotter). Never onto living foliage:
+    // the centre point grazes the crown cells beside the tread while
+    // the slices ride their tops, and the shove cannot free a mob
+    // grown into a crown (the noseTouchesFoliage rule for lip landings)
+    // — flat arcs own those hops. Dry
+    // only: wet banks hop into open air.
+    // This is also the pocket-entry arc: a 1-high niche in a wall
+    // face is entered horizontally slice by slice (front slices
+    // ride the niche floor while rear slices are still low), never
+    // by rising in place at the takeoff.
+    // Close range only (centre dist <= 1.35, as before): the canonical
+    // front window refuses too-early installs above, but a profile
+    // leap from farther out lets the sliced model thread restamped
+    // plates while the centre kernel buries into them (the chain-plates
+    // shortcut). dy>=2 additionally needs the front inside 0.45.
+    // A through-door (lidded landing, floor beyond) takes the rise
+    // before the profile whenever it gains a whole tread level
+    // (dy>=1): gaining tread level at the lip and walking in level
+    // draws clean, where the sliced profile buries the rendered
+    // body in the wall below the door. Below one level the rise is
+    // degenerate (the body already rides at the tread level — the
+    // profile/flat travel owns the entry, and a rise would loop in
+    // place under the door).
+    if (dy >= 1) { const rise = tryThroughRise(); if (rise) return rise; }
+    if (!afloat && dy > 0 && dist <= 1.35 && (dy < 2 || climbFrontDist <= 0.45) && getBlock(Math.floor(hx), top - 1, Math.floor(hz)) !== LEAVES) {
+      const cand = tryProfile();
+      if (cand) return tooEarly ? null : cand;
+    }
+    // Lift-then-go (last resort, any height): from a lip stance the
+    // body's centre box already overlaps the riser corner, and on
+    // corner geometries (a post top beside the takeoff tread) every
+    // travelling arc centre-clips the corner while the profile
+    // kernel lags into it. Rise in place until the feet clear the
+    // rim top (the box overlap never grows past its standing
+    // baseline), then travel the same parabola. Reached only when
+    // flat, through-rise and profile all refuse — open climbs from
+    // canonical poses never see it.
+    if (dy > 0 && !tooEarly) {
+      for (const clearK of [1, 0.6, 0.3]) {
+        const peakNeed = Math.max(dy, rim - feetY, 0) + hopClearance(mob) * clearK;
+        const vy0L = Math.sqrt(Math.max(1e-6, 2 * GRAVITY * peakNeed));
+        const disc0L = vy0L * vy0L - 2 * GRAVITY * dy;
+        if (disc0L < 0) continue;
+        const durL = Math.max(0.25, (vy0L + Math.sqrt(disc0L)) / GRAVITY);
+        const discL = vy0L * vy0L - 2 * GRAVITY * (rim + 0.02 - feetY);
+        if (discL < 0) continue;
+        const delayL = (vy0L - Math.sqrt(discL)) / GRAVITY;
+        if (!(delayL > 0) || delayL > durL * 0.7) continue;
+        const lift = { fromX: mob.pos.x, fromY: feetY, fromZ: mob.pos.z, toX: hx, toY: ty, toZ: hz, t: 0, dur: durL, vx: (hx - mob.pos.x) / Math.max(1e-3, durL - delayL), vz: (hz - mob.pos.z) / Math.max(1e-3, durL - delayL), vy0: vy0L, peak: peakNeed, delay: delayL };
+        if (hopArcClear(mob, lift)) return lift;
+      }
+    }
   }
   return null;
 }
@@ -893,8 +1296,7 @@ export function shoreExitTarget(mob, dx, dz, opts = {}) {
 // Dry way on from a hop landing: at least one of the 8 one-cell strides
 // from the landing reaches dry ground within the legal drop, with room for
 // the body. The water just left never counts — a landing whose only way on
-// is back into it is a perch. Sole consumer: the requireWayOn opt-out of
-// shoreExitTarget (liquid-column regime); open-water hops never ask.
+// is back into it is a perch.
 export function landingHasWayOn(mob, tx, ty, tz) {
   // Strides land on neighbouring cell CENTRES (√2 out on diagonals):
   // a 1.0 m diagonal point still sits inside the landing pad's own
@@ -913,6 +1315,10 @@ export function landingHasWayOn(mob, tx, ty, tz) {
   return false;
 }
 
+// Landing fit at a hop target: the body fits exactly, the nose fits
+// within an allowance (0 keeps the legacy exact read), no liquid under
+// the feet, headroom clear. One rule behind the centre read and the lip
+// fallback below.
 // Effective nose disc under a landing allowance: the allowance first
 // shrinks the radius (the lipGraze reach rule) — but when the disc
 // CENTRE itself already sits past the front cap (a long snout on a
@@ -931,11 +1337,6 @@ function noseDiscForAllow(mob, noseAllow) {
   }
   return { along, r };
 }
-
-// Landing fit at a hop target: the body fits exactly, the nose fits
-// within an allowance (0 keeps the legacy exact read), no liquid under
-// the feet, headroom clear. One rule behind the centre read and the lip
-// fallback below.
 function landingFitsAt(mob, tx, ty, tz, noseAllow, allowLiquid = false) {
   if (aabbIntersectsSolid(tx, ty, tz, mob.hw, mob.h)) return false;
   const disc = noseDiscForAllow(mob, noseAllow);
@@ -1004,6 +1405,32 @@ export function lipGraze(mob) {
 // both directions aim at the landing cell centre (a climb's hop may
 // touch down on its lip fallback internally, but the slot aim is
 // the centre in both directions).
+// Ceiling-band law for a climb edge (planner graph and step scan share
+// it): rising from (fromX,fromY,fromZ) to (toX,toY,toZ), any solid in
+// the takeoff column across the swept band [fromY+1, toY+1] is a lid
+// the body passes through while still over the takeoff column —
+// unless the landing column carries a lid over its own swept band
+// [toY+1, toY+1+dy] (stepped tunnels: the ceiling follows every tread
+// and the profile hop rides both). A casquette segment ending at the
+// landing column blocks every rise through it at any clearance.
+export function ceilingBandBlocked(fromX, fromZ, fromY, toX, toZ, toY, h = 1) {
+  if (toY <= fromY) return false;
+  const dy = toY - fromY;
+  // A lid over the takeoff column only blocks if the body actually
+  // reaches it while still over that column: the centre kernel crosses
+  // the column boundary near mid-rise, top at fromY + dy/2 + h. A
+  // floating slab four levels over a dy5 takeoff (a house overhang
+  // cell) never meets the kernel — the profile hop rides under it.
+  const kernelTop = fromY + dy / 2 + h;
+  let covered = false;
+  for (let y = fromY + 1; y <= toY + 1 && !covered; y++) covered = isSolidCell(fromX, y, fromZ) && y < kernelTop;
+  if (!covered) return false;
+  for (let y = toY + 1; y <= toY + 1 + dy; y++) {
+    if (isSolidCell(toX, y, toZ)) return false;
+  }
+  return true;
+}
+
 export function stairStepEdge(mob, fromCell, cx, cz, g, opts = {}) {
   const up = opts.up ?? effStepUp(mob);
   const maxDrop = mob.maxDrop ?? 1;
@@ -1018,32 +1445,596 @@ export function stairStepEdge(mob, fromCell, cx, cz, g, opts = {}) {
   return { cell: fl.surface - 1, dy, wet: true };
 }
 
-// Hop pose at time t (horizontal motion starts after `delay`).
+// Raw tread top under a profile hop's centre at fraction c of the travel.
+// Centre reads stay inside the ±1.6 window (hopProfileTop centreOnly):
+// the pose kernel's offset must stay bounded — a column whose nearest
+// tread sits a full window away (a restamped column mid-leap) would
+// otherwise step the offset by the whole window distance and spike
+// the centre slope past the gravity bound the traces assert. The
+// slices keep the full-window read (their collision model).
+function profileRawAt(hp, c) {
+  const cc = Math.min(1, Math.max(0, c));
+  return hopProfileTop(hp, hp.fromX + hp.vx * (cc * hp.dur), hp.fromZ + hp.vz * (cc * hp.dur),
+    hp.fromY + (hp.toY - hp.fromY) * cc, true);
+}
+const PROF_INT_N = 200;
+// Cumulative integral of the profile offset (raw tread − lerp reference)
+// over hop fraction, sampled once per hop descriptor (200 trapezoid
+// steps): the moving average in profilePoseY then reads exact window
+// integrals — discrete samples would reintroduce the very steps being
+// smoothed (each sample crossing a riser jumps the average by Δ/K).
+function profileOffsetIntegral(hp) {
+  if (hp._offInt) return hp._offInt;
+  const F = new Float64Array(PROF_INT_N + 1);
+  const off = (c) => profileRawAt(hp, c) - (hp.fromY + (hp.toY - hp.fromY) * c);
+  let prev = off(0), acc = 0;
+  for (let i = 1; i <= PROF_INT_N; i++) {
+    const v = off(i / PROF_INT_N);
+    acc += (prev + v) * 0.5 / PROF_INT_N;
+    F[i] = acc;
+    prev = v;
+  }
+  hp._offInt = F;
+  return F;
+}
+function profileOffsetSmooth(hp, s) {
+  const F = profileOffsetIntegral(hp);
+  const at = (x) => {
+    const c = Math.min(1, Math.max(0, x)) * PROF_INT_N;
+    const i0 = Math.min(PROF_INT_N - 1, Math.floor(c));
+    const f = c - i0;
+    return F[i0] * (1 - f) + F[i0 + 1] * f;
+  };
+  const a = Math.max(0, s - 0.35), b = Math.min(1, s + 0.35);
+  return (at(b) - at(a)) / Math.max(1e-9, b - a);
+}
+// Centre height of a profile hop at fraction s: the lerp reference plus
+// the moving-averaged profile offset (±35% of the hop), anchored to the
+// true endpoints (the raw offset steps a full riser the moment the
+// centre crosses a column boundary — a teleport read — while the slices
+// the validator tests step at their own crossings regardless; this only
+// shapes the centre point the executor writes).
+function profilePoseY(hp, s) {
+  const refY = hp.fromY + (hp.toY - hp.fromY) * s;
+  const end0 = hp.fromY + profileOffsetSmooth(hp, 0);
+  const end1 = hp.toY + profileOffsetSmooth(hp, 1);
+  return refY + profileOffsetSmooth(hp, s)
+    + (hp.fromY - end0) * (1 - s) + (hp.toY - end1) * s
+    + (hp.liftMax ?? 0) * Math.sin(Math.PI * s);
+}
+
+// Hop pose at time t (horizontal motion starts after `delay`). A profile
+// hop replaces the parabola's height with the tread profile under the
+// centre plus its lift bump (see profileArcClear).
 function hopPose(hp, t) {
   const th = Math.max(0, t - (hp.delay ?? 0));
+  const x = hp.fromX + hp.vx * th, z = hp.fromZ + hp.vz * th;
+  if (hp.profile) {
+    const s = hp.dur > 0 ? Math.min(1, Math.max(0, th / hp.dur)) : 0;
+    return { x, y: profilePoseY(hp, s), z };
+  }
   return {
-    x: hp.fromX + hp.vx * th,
+    x,
     y: hp.fromY + hp.vy0 * t - 0.5 * GRAVITY * t * t,
-    z: hp.fromZ + hp.vz * th,
+    z,
   };
+}
+// The pitch the executor writes at time t (stepShoreHop): tread-slope
+// base for profile hops, arc tangent for flat hops — one law below.
+function hopPitchOf(mob, hp, t, p) {
+  return hp.profile
+    ? hopArcPitch(mob, hp, t, profilePitchAt(hp, p) * profilePitchRamp(hp, t))
+    : hopArcPitch(mob, hp, t, 0);
+}
+// Rigid rendered-body clearance for climbs: the executor draws ONE
+// rigid pitched body (farm.js writeMobInstances rotates about the
+// grounded edge), but the centre-box and slice validators model other
+// shapes — a profile hop's slices ride their treads while the written
+// centre pose lags the smoothing, so the nose/bottom edge can cut
+// through the target block while every slice reads clear. Sample the
+// same silhouette edges (same pivot transform, same pitch law) and
+// refuse when a front point penetrates deeper than its takeoff-pose
+// baseline plus its allowance (the landing column never exempt
+// from a pressed takeoff). Descents keep their reads (falls walk
+// off lips).
+function rigidClimbClear(mob, hp, t, p) {
+  if (hp.toY - hp.fromY <= 0) return true;
+  const dist = Math.hypot(hp.toX - hp.fromX, hp.toZ - hp.fromZ);
+  const ux = dist > 1e-6 ? (hp.toX - hp.fromX) / dist : Math.sin(mob.yaw), uz = dist > 1e-6 ? (hp.toZ - hp.fromZ) / dist : Math.cos(mob.yaw);
+  const aFront = hp.aFront ?? frontReachOf(mob);
+  const aBack = hp.aBack ?? (-(mob.tail?.along ?? -mob.hw) + (mob.tail?.r ?? mob.hw));
+  // Full body half-width, not the graze-shrunk one: the rendered
+  // mesh is mob.hw wide, so a flank block at the body's lateral edge
+  // (a block touching the landing edge on the path) is judged at
+  // the width the drawing actually occupies.
+  const hwLat = Math.max(0.05, mob.hw);
+  // Gate: nothing solid within nose/tail reach of the centre pose.
+  if (!aabbIntersectsSolid(p.x, p.y, p.z, Math.max(aFront, aBack) + hwLat, mob.h)) return true;
+  const hgt = mob.h ?? 1;
+  // Silhouette sample set (the rendered parts, not the physics
+  // discs): feet ends short both ways (front/rear feet reach
+  // ~1.6·hw on every farm spec — the tail tip and snout tip at feet
+  // level are empty air behind/below the parts), the snout/head
+  // front reaches aFront only at snout height and above, the top
+  // line runs from the rear feet to the head front. A bottom edge
+  // stretched to the snout tip would condemn every dy1 step-up
+  // (the empty air under the head crosses the riser below its top).
+  const feetFront = Math.max(hwLat, mob.hw * 1.6);
+  const pts = [];
+  // Front hemisphere only (lz >= 0): rear points (tail, rear feet)
+  // graze whatever stands behind the takeoff under leap pitch —
+  // the centre-box world's accepted tail graze, not a cut through
+  // the target block ahead this gate exists to refuse.
+  const segsB = Math.max(2, Math.ceil(feetFront / 0.12));
+  for (let i = 0; i <= segsB; i++) {
+    const lz = feetFront * (i / segsB);
+    pts.push([-hwLat, 0.01, lz], [0, 0.01, lz], [hwLat, 0.01, lz]);
+  }
+  // Head-top front extent: the head box front, not the snout tip
+  // (the disc front at top height is empty air above the snout —
+  // judging it condemns arcs whose real head clears by centimetres).
+  const aTop = Math.min(aFront, (mob.nose?.along ?? mob.hw) + (mob.nose?.r ?? mob.hw) * 0.5);
+  for (const lx of [-hwLat, 0, hwLat]) pts.push([lx, hgt * 0.58, aFront], [lx, hgt * 0.85, aTop]);
+  const segsT = Math.max(2, Math.ceil(aTop / 0.12));
+  for (let i = 0; i <= segsT; i++) pts.push([0, hgt - 0.01, aTop * (i / segsT)]);
+  const worldOf = (pitch, q, lx, ly, lz) => {
+    const cpX = Math.cos(pitch), spX = Math.sin(pitch);
+    const pzP = (pitch >= 0 ? -1 : 1) * (mob.hw ?? 0.16);
+    const wx0 = q.x + pzP * (1 - cpX) * ux, wy0 = q.y - pzP * spX, wz0 = q.z + pzP * (1 - cpX) * uz;
+    const ry = ly * cpX + lz * spX, rz = -ly * spX + lz * cpX;
+    return [wx0 + lx * uz + rz * ux, wy0 + ry, wz0 - lx * ux + rz * uz];
+  };
+  const cellAt = (w) => {
+    const bx = Math.floor(w[0]), by = Math.floor(w[1]), bz = Math.floor(w[2]);
+    if (!isSolidCell(bx, by, bz)) return null;
+    return { key: bx + "," + bz,
+      depth: Math.min(w[0] - bx, bx + 1 - w[0], w[1] - by, by + 1 - w[1], w[2] - bz, bz + 1 - w[2]) };
+  };
+  // Baseline: the takeoff pose itself may already sit a point inside
+  // a neighbouring column (the dock's lip pose, feet/snout grazing
+  // the riser face — landingFitsAt's allowance world, and the mover
+  // only ever collides the centre disc). A point still inside its
+  // baseline COLUMN is that standing overlap leaving (rising
+  // through the column's stacked cells grows any nearest-face
+  // distance while exiting — judged against a fixed allowance it
+  // would condemn every departure); entering any OTHER column's
+  // solid deeper than the graze is the cut this gate exists to
+  // refuse. The LANDING column follows the same baseline rule —
+  // EXCEPT from a pressed takeoff (centre disc already at the
+  // landing face): there the snout/feet start inside the target
+  // block and every exemption lets the arc rise straight through
+  // it (a wall-mounted block jumped from the wall face), so a
+  // pressed takeoff loses the landing-column exemption entirely
+  // and the dock backs off to a pose where the arc is clean.
+  let base = rigidBaseCache.get(hp);
+  if (!base) {
+    const p0 = hopPose(hp, 0), pitch0 = hopPitchOf(mob, hp, 0, p0);
+    base = pts.map(([lx, ly, lz]) => {
+      const c = cellAt(worldOf(pitch0, p0, lx, ly, lz));
+      return c ? { key: c.key, depth: c.depth } : null;
+    });
+    // Pressed in the front-point measure (the centre reading shifted
+    // by the front reach: entryDist(front) = entryDist(centre) − reach).
+    base.pressed = frontPointDist(mob, p0.x, p0.z, ux, uz, Math.floor(hp.toX), Math.floor(hp.toZ))
+      <= hwLat + HOP_GRAZE - frontReachOf(mob);
+    rigidBaseCache.set(hp, base);
+  }
+  const landKey = Math.floor(hp.toX) + "," + Math.floor(hp.toZ);
+  const pitch = hopPitchOf(mob, hp, t, p);
+  for (let i = 0; i < pts.length; i++) {
+    const [lx, ly, lz] = pts[i];
+    // Front points (snout/head front) read under the lip allowance
+    // the landing fit already grants (landingFitsAt's one graze
+    // contract): a long snout's corner passing centimetres past
+    // the next riser's top corner at touchdown is that allowance,
+    // not a cut through the target. Feet/top points keep the arc
+    // graze.
+    let allow = lz >= aTop - 1e-6 ? lipGraze(mob) : HOP_GRAZE;
+    // Feet-row points (ly ~ 0) starting on the riser face (a lip pose
+    // on a floating pad) exit through the landing column's entry
+    // face: their sampled depth peaks between samples by up to half
+    // a sample step of point travel. Grant exactly that sampling
+    // slack (≤1 cm) to feet points only — snout/head points keep the
+    // exact graze, so a flank block on the path is still refused.
+    if (ly <= 0.05) {
+      let slack;
+      if (hp.profile) {
+        const nn = Math.min(80, Math.max(40, Math.ceil(dist / 0.03)));
+        slack = (dist + Math.abs(hp.toY - hp.fromY)) / nn * 0.5;
+      } else {
+        const vp = Math.hypot(dist, Math.abs(hp.vy0 ?? 0) * hp.dur * 0.5);
+        const nn = Math.min(260, Math.max(20, vp / 0.015));
+        slack = vp / nn * 0.5;
+      }
+      allow += Math.min(0.01, slack);
+    }
+    const c = cellAt(worldOf(pitch, p, lx, ly, lz));
+    if (!c || c.depth <= allow) continue;
+    if (c.key === landKey) {
+      if (base.pressed || c.depth > (base[i]?.depth ?? 0) + allow) return false;
+    } else if (c.key !== base[i]?.key) return false;
+  }
+  return true;
+}
+const rigidBaseCache = new WeakMap();
+// The one rigid-gate rule, shared by the flat and profile validators
+// (and the mover dock's pressed tests): when the rendered-body read
+// owns a climb at all.
+// - dy<1: never (descents keep the centre read).
+// - Profile hops onto a lidded landing: never — the sliced model is
+//   the clearance there by construction (a 1-high pocket straddle
+//   buries silhouette points by design); flat arcs get no pocket
+//   exemption.
+// - dy>=2: always, EXCEPT pad-to-pad diagonals (both surfaces
+//   isolated, diagonal travel — corner threading over void corners
+//   is the seam model used across the mover; gating it off would
+//   strand the mob at the pad edge).
+// - dy=1: only onto an ISOLATED landing from non-isolated ground
+//   with a same-level cell behind the takeoff — the wall-mounted
+//   block case (a single top on a face, jumped from open floor,
+//   where a back-off stance exists). Ordinary dy1 stairs are
+//   exempt: their lip poses put snout/feet inside the next tread's
+//   column by construction (the landingFitsAt graze world), and
+//   judging that exit condemns every step-up; pad-to-pad dy1 hops
+//   are exempt the same way (the takeoff pad is already isolated).
+export function rigidGateApplies(mob, hp) {
+  const dy = hp.toY - hp.fromY;
+  if (dy < 1) return false;
+  if (hp.profile && isSolidCell(Math.floor(hp.toX), Math.floor(hp.toY) + 1, Math.floor(hp.toZ))) return false;
+  const diagonal = Math.abs(hp.toX - hp.fromX) > 1e-6 && Math.abs(hp.toZ - hp.fromZ) > 1e-6;
+  const padToPad = diagonal
+    && !sameLevelStanceCached(mob, Math.floor(hp.fromX), Math.floor(hp.fromZ), Math.floor(hp.fromY + 1e-3))
+    && !sameLevelStanceCached(mob, Math.floor(hp.toX), Math.floor(hp.toZ), Math.floor(hp.toY + 1e-3));
+  if (dy >= 2) return !padToPad;
+  const landIso = !sameLevelStanceCached(mob, Math.floor(hp.toX), Math.floor(hp.toZ), Math.floor(hp.toY + 1e-3));
+  if (!landIso || padToPad) return false;
+  if (!sameLevelStanceCached(mob, Math.floor(hp.fromX), Math.floor(hp.fromZ), Math.floor(hp.fromY + 1e-3))) return false;
+  // Only where a back-off exists: the cell directly behind the
+  // takeoff (against the hop direction) must hold the takeoff
+  // level. A lane dead-end turn has a wall in its back — the lip
+  // pose there is the only stance the geometry offers, and the
+  // ordinary arc reads it as before.
+  const bx = Math.floor(hp.fromX) - Math.sign(hp.toX - hp.fromX);
+  const bz = Math.floor(hp.fromZ) - Math.sign(hp.toZ - hp.fromZ);
+  const g = Math.floor(hp.fromY + 1e-3);
+  return supportSurfacesAt(mob, bx + 0.5, bz + 0.5, g, 0, 0).includes(g);
 }
 const HOP_SAMPLES = 20;
 // Mid-flight graze allowance (m): the arc is a fast ballistic sweep, so a
 // sub-cell graze of a jamb face reads as clear — like the nose and passing
 // graces elsewhere. Real intersections (deep overlap) still refuse, and the
 // landing fit below stays exact.
-const HOP_GRAZE = 0.03;
+export const HOP_GRAZE = 0.03;
+// Worst penetration depth of the centre box (half-width hw, height
+// mob.h) into any solid cell at pose p: per cell the min overlap on
+// the three axes, maximised over cells (0 = clear). The centre read
+// below is baseline-relative: a lip stance already overlaps the
+// riser corner by construction (the standing overhang), so a hop
+// may exit that overlap but never deepen it past the graze — the
+// same departure rule the rigid silhouette applies per point.
+function boxPenDepth(mob, p, hw) {
+  let worst = 0;
+  const x0 = Math.floor(p.x - hw), x1 = Math.floor(p.x + hw);
+  const z0 = Math.floor(p.z - hw), z1 = Math.floor(p.z + hw);
+  const y0 = Math.floor(p.y), y1 = Math.floor(p.y + mob.h - 1e-4);
+  for (let by = y0; by <= y1; by++) {
+    const oy = Math.min(p.y + mob.h, by + 1) - Math.max(p.y, by);
+    if (oy <= 0) continue;
+    for (let bx = x0; bx <= x1; bx++) {
+      const ox = Math.min(p.x + hw, bx + 1) - Math.max(p.x - hw, bx);
+      if (ox <= 0) continue;
+      for (let bz = z0; bz <= z1; bz++) {
+        const oz = Math.min(p.z + hw, bz + 1) - Math.max(p.z - hw, bz);
+        if (oz <= 0 || !isSolidCell(bx, by, bz)) continue;
+        const d = Math.min(ox, oy, oz);
+        if (d > worst) worst = d;
+      }
+    }
+  }
+  return worst;
+}
 function hopArcClear(mob, hp) {
   const hw = Math.max(0.05, mob.hw - HOP_GRAZE);
-  // Sample at most ~3 cm of travel apart: fixed-count sampling can
-  // straddle the few-cm window where a diagonal arc cuts a corner.
+  // Sample at most ~1.5 cm of travel apart along the BODY's path
+  // (vertical travel included — a steep arc's points move mostly
+  // vertically, and horizontal-only spacing strides several cm in y
+  // per sample, straddling the few-cm window where a silhouette
+  // point crosses a tread corner diagonally: depth peaks between
+  // samples while every sampled depth reads inside the graze).
   const dist = Math.hypot(hp.toX - hp.fromX, hp.toZ - hp.fromZ);
-  const n = Math.min(60, Math.max(HOP_SAMPLES, Math.ceil(dist / 0.03)));
+  const rigidGate = rigidGateApplies(mob, hp);
+  const vPath = Math.hypot(dist, Math.abs(hp.vy0 ?? 0) * hp.dur * 0.5);
+  const n = Math.min(260, Math.max(HOP_SAMPLES, Math.ceil(vPath / 0.015)));
+  // Centre-box departure rule, judged at the exact poses the
+  // executor writes (one per 1/60 s tick): penetration may never
+  // exceed the takeoff pose's own overlap (the standing lip
+  // overhang, baseline) — a clean takeoff (baseline 0) keeps every
+  // written pose fully clear, a lip takeoff may only exit its
+  // standing overlap. (The dense path sampling below belongs to
+  // the rigid silhouette read, whose points move between ticks.)
+  const centreBase = boxPenDepth(mob, hopPose(hp, 0), hw);
+  const nT = Math.max(1, Math.ceil(hp.dur * 60));
+  for (let i = 1; i <= nT; i++) {
+    const t = Math.min(hp.dur, i / 60);
+    const p = hopPose(hp, t);
+    if (boxPenDepth(mob, p, hw) > centreBase) { return false; }
+  }
   for (let i = 1; i < n; i++) {
-    const p = hopPose(hp, (i / n) * hp.dur);
-    if (aabbIntersectsSolid(p.x, p.y, p.z, hw, mob.h)) return false;
+    const t = (i / n) * hp.dur;
+    const p = hopPose(hp, t);
+    // Climbs judge the rendered rigid body read when the gate
+    // applies (see rigidGateApplies): nose/tail extents and pitch
+    // the centre square misses — the nose cutting the target
+    // riser, the feet rising through a wall-mounted block from a
+    // pressed pose. Descents and ordinary dy1 lip exits keep the
+    // centre box alone.
+    if (rigidGate && !rigidClimbClear(mob, hp, t, p)) return false;
   }
   return true;
+}
+
+// Tread top under a point for a profile hop: the solid top nearest refY
+// inside the hop's own step window (the same nearest-surface read the
+// shore scan uses), refY itself when the column holds none.
+function hopProfileTop(hp, x, z, refY, centreOnly = false) {
+  const cx = Math.floor(x), cz = Math.floor(z);
+  const scan = (lo, hi) => {
+    let best = null, bestDy = Infinity;
+    for (let g = lo; g <= hi; g++) {
+      if (!isSolidCell(cx, g - 1, cz) || isSolidCell(cx, g, cz)) continue;
+      const ady = Math.abs(g - refY);
+      // Ties prefer the HIGHER surface (groundWindowAt's rule): mid-rise
+      // the nearest tread above and below sit equidistant, and reading
+      // the low one makes the centre-overhead check flag the high
+      // tread's own slab as overhead geometry — refusing the profile
+      // bridge at exactly the canonical window pose.
+      if (ady <= bestDy) { bestDy = ady; best = g; }
+    }
+    return best;
+  };
+  // The tread under the slice tracks the lerp reference within a block
+  // or so; a ±1.6 window keeps a ceiling slab two cells up (its top is
+  // the nearer surface once the reference passes mid-riser) from being
+  // read as the tread. Outside it (a +5 profile hop's long middle) the
+  // full step window still answers.
+  return scan(Math.ceil(refY - 1.6 - 1e-3), Math.floor(refY + 1.6 + 1e-3))
+    ?? (centreOnly ? refY : scan(Math.ceil(refY - (hp.profDn ?? 1) - 1e-3), Math.floor(refY + (hp.profUp ?? 0) + 1e-3)))
+    ?? refY;
+}
+
+// Visual pitch of a profile hop: the tread slope between the rear and
+// front extents (nose-up climbing, nose-down descending, flat on a level
+// run) — the pose the sliced validator below tests.
+function profilePitchAt(hp, p) {
+  const dist = Math.hypot(hp.toX - hp.fromX, hp.toZ - hp.fromZ) || 1;
+  const ux = (hp.toX - hp.fromX) / dist, uz = (hp.toZ - hp.fromZ) / dist;
+  const tc = (p.x - hp.fromX) * ux + (p.z - hp.fromZ) * uz;
+  const refAt = (off) => hp.fromY + (hp.toY - hp.fromY) * Math.min(1, Math.max(0, (tc + off) / dist));
+  const frontTop = hopProfileTop(hp, p.x + ux * hp.aFront, p.z + uz * hp.aFront, refAt(hp.aFront));
+  const rearTop = hopProfileTop(hp, p.x - ux * hp.aBack, p.z - uz * hp.aBack, refAt(-hp.aBack));
+  return Math.atan2(frontTop - rearTop, hp.aFront + hp.aBack);
+}
+
+// Profile-arc clearance: the body as N slices along travel, each slice
+// riding the tread under it plus the shared lift — front slices on the
+// high tread while rear slices are still on the low one, tops clear of
+// the ceiling that follows the treads. A slice collides when its rect
+// overlaps a solid cell with positive depth on both axes (touching the
+// tread top or the ceiling slab reads clear, like the flat validator).
+function profileArcClear(mob, hp) {
+  const dist = Math.hypot(hp.toX - hp.fromX, hp.toZ - hp.fromZ);
+  if (dist < 1e-6) return false;
+  const ux = (hp.toX - hp.fromX) / dist, uz = (hp.toZ - hp.fromZ) / dist;
+  const px = -uz, pz = ux;
+  const hwLat = Math.max(0.05, mob.hw - HOP_GRAZE);
+  const hgt = mob.h ?? 1;
+  const SLICES = 24;
+  const sliceLen = (hp.aFront + hp.aBack) / SLICES;
+  const halfAlong = sliceLen / 2;
+  const n = Math.min(80, Math.max(40, Math.ceil(dist / 0.03)));
+  // Centre continuity: the pose the executor writes must never step a
+  // riser in one sample (a hop whose centre crosses straight into the
+  // landing column at takeoff reads as a teleport, however clean the
+  // slices are). The bound is the gravity fall rate for the kind's drop
+  // window, scaled to the sample interval — a profile kernel transition
+  // over ~0.9 m of travel stays well inside it.
+  const maxStep = (Math.sqrt(2 * GRAVITY * (mob.maxDrop ?? 1)) + 0.5) * (hp.dur / n) + 0.02;
+  const pocketGate = isSolidCell(Math.floor(hp.toX), Math.floor(hp.toY) + 1, Math.floor(hp.toZ));
+  const rigidGate = rigidGateApplies(mob, hp);
+  let prevY = hp.fromY;
+  for (let i = 1; i < n; i++) {
+    const t = (i / n) * hp.dur;
+    const p = hopPose(hp, t);
+    if (Math.abs(p.y - prevY) > maxStep) { return false; }
+    prevY = p.y;
+    // The written rigid body must clear too on multi-block leaps:
+    // slices thread treads the smoothed centre pose lags (a profile
+    // leap's nose/bottom edge cuts the target riser while every
+    // slice reads clear), so the ladder falls back to the lift arc.
+    // Exemptions, the geometries no rigid body can cross by
+    // construction: ordinary dy1 hops (the sliced model is the
+    // clearance — a 1-high stepped pocket's straddle buries
+    // silhouette points by design), diagonal pocket landings
+    // (a lidded tunnel mouth),
+    // and pad-to-pad diagonals (both surfaces isolated — corner
+    // threading over void corners is the seam model used across
+    // the mover, and refusing the profile there strands the mob at
+    // the pad edge). A wall-mounted block landing is none of
+    // these: its takeoff stands on open ground and no lid follows
+    // onto it, so the rigid read owns it.
+    const dyHp = hp.toY - hp.fromY;
+    if (rigidGate && !rigidClimbClear(mob, hp, t, p)) return false;
+    // Multi-block profile leaps must also keep the CENTRE box clear of
+    // geometry ABOVE the profile it rides: the slices thread stacked
+    // geometry legitimately on a single riser (the centre box grazes the
+    // tread corner / ceiling slab mid-straddle by construction), but a
+    // long leap whose look-ahead centre races into an overhead plate is
+    // refused, not threaded. The landing tread's own block under the
+    // centre is the profile, not overhead geometry.
+    if (Math.abs(hp.toY - hp.fromY) > 1.5) {
+      const refYC = hp.fromY + (hp.toY - hp.fromY) * Math.min(1, Math.max(0, t / hp.dur));
+      for (let bx = Math.floor(p.x - hwLat); bx <= Math.floor(p.x + hwLat); bx++) {
+        for (let bz = Math.floor(p.z - hwLat); bz <= Math.floor(p.z + hwLat); bz++) {
+          // Per-column profile: a cell counts as overhead geometry only
+          // against the tread its own column rides (the landing tread's
+          // block under the front sliver is the profile, not overhead).
+          const profB = hopProfileTop(hp, bx + 0.5, bz + 0.5, refYC);
+          for (let by = Math.floor(p.y); by <= Math.floor(p.y + hgt); by++) {
+            if (by + 1 > profB + 0.5 && isSolidCell(bx, by, bz)) { return false; }
+          }
+        }
+      }
+    } else {
+      // Short profile hops keep the centre box clear of columns with
+      // NO tread in the profile window (a flanking wall the slices
+      // graze-thread by their corner allowance while the written
+      // centre pose buries into it — the spiral ring corner). Columns
+      // riding a tread are exempt: the centre grazes the tread corner
+      // and the tunnel ceiling following it by construction. A column
+      // with no tread in the ±1.6 centre window falls back to refY.
+      const refYC = hp.fromY + (hp.toY - hp.fromY) * Math.min(1, Math.max(0, t / hp.dur));
+      for (let bx = Math.floor(p.x - hwLat); bx <= Math.floor(p.x + hwLat); bx++) {
+        for (let bz = Math.floor(p.z - hwLat); bz <= Math.floor(p.z + hwLat); bz++) {
+          if (hopProfileTop(hp, bx + 0.5, bz + 0.5, refYC, true) !== refYC) continue;
+          for (let by = Math.floor(p.y); by <= Math.floor(p.y + hgt); by++) {
+            if (by < p.y + hgt && by + 1 > p.y && isSolidCell(bx, by, bz)) { return false; }
+          }
+        }
+      }
+    }
+    const sFrac = Math.min(1, Math.max(0, t / hp.dur));
+    const lift = (hp.liftMax ?? 0) * Math.sin(Math.PI * sFrac);
+    const tc = (p.x - hp.fromX) * ux + (p.z - hp.fromZ) * uz;
+    for (let k = 0; k < SLICES; k++) {
+      const si = -hp.aBack + (k + 0.5) * sliceLen;
+      const sx = p.x + si * ux, sz = p.z + si * uz;
+      // Each slice is checked as four quarter-slices riding the tread
+      // under their own centre: the pitched body's bottom edge slopes
+      // between treads, so a straddle slice's front quarters rest on
+      // the high tread while its rear quarters still ride the low one
+      // (a single rect at either tread buries the other corner — in
+      // the riser below, or in the low tread's ceiling above).
+      // Centre-only reads refused every off-centre mouth hop, leaving
+      // the rise-in-place fallback — refused in nav — as the only
+      // descriptor there.
+      for (let q = 0; q < 4; q++) {
+        const soff = -halfAlong + (q + 0.5) * (halfAlong * 0.5);
+        const scx = sx + soff * ux, scz = sz + soff * uz;
+        const refY = hp.fromY + (hp.toY - hp.fromY) * Math.min(1, Math.max(0, (tc + si + soff) / dist));
+        const bot = hopProfileTop(hp, scx, scz, refY) + lift;
+        const top = bot + hgt;
+        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        for (const so of [soff - halfAlong * 0.25, soff + halfAlong * 0.25]) for (const lo of [-hwLat, hwLat]) {
+          const wx = sx + so * ux + lo * px, wz = sz + so * uz + lo * pz;
+          if (wx < minX) minX = wx;
+          if (wx > maxX) maxX = wx;
+          if (wz < minZ) minZ = wz;
+          if (wz > maxZ) maxZ = wz;
+        }
+        for (let bx = Math.floor(minX); bx <= Math.floor(maxX); bx++) {
+          for (let bz = Math.floor(minZ); bz <= Math.floor(maxZ); bz++) {
+            const clat = (bx + 0.5 - scx) * px + (bz + 0.5 - scz) * pz;
+            const cellLatHalf = 0.5 * (Math.abs(px) + Math.abs(pz));
+            if (Math.abs(clat) >= hwLat + cellLatHalf) continue;
+            // Graze read in world axes: a quarter-slice corner poking
+            // across a riser plane reads clear up to the corner's own
+            // excursion past its centre (the pitched corner rides the
+            // tread there; the rect bottom at the quarter centre's
+            // tread understates exactly that corner). The travel-axis
+            // projection overreads the poke on diagonal approaches
+            // (the cell's nearest corner projects half a cell closer
+            // along the axis); the world overlap depth is the poke
+            // itself. Deeper overlaps still refuse.
+            const overlapX = Math.min(maxX, bx + 1) - Math.max(minX, bx);
+            const overlapZ = Math.min(maxZ, bz + 1) - Math.max(minZ, bz);
+            if (overlapX <= 0 || overlapZ <= 0) continue;
+            const graze = HOP_GRAZE + sliceLen / 8 + hwLat * Math.min(Math.abs(ux), Math.abs(uz));
+            if (Math.min(overlapX, overlapZ) <= graze) continue;
+            for (let by = Math.floor(bot); by <= Math.floor(top); by++) {
+              if (!(by < top && by + 1 > bot)) continue;
+              if (isSolidCell(bx, by, bz)) { return false; }
+            }
+          }
+        }
+      }
+    }
+  }
+  // Executor centre read (non-pocket landings): the written centre
+  // pose is the smoothed kernel, which lags the slices — the kernel
+  // centre can bury its box in a tread block while every slice rides
+  // clear. Judge the exact per-tick poses the executor writes, under
+  // the same departure rule as the flat centre read (penetration
+  // never past the takeoff baseline + graze): a lip straddle that
+  // only exits its standing overlap passes, a kernel that digs a
+  // fresh corner (diagonal tread corners, stacked plates) refuses
+  // and the lift fallback owns the hop. Lidded pocket landings keep
+  // the sliced contract (no centre box can cross a 1-high straddle).
+  if (!pocketGate) {
+    const centreBase = boxPenDepth(mob, hopPose(hp, 0), hwLat);
+    const nT = Math.max(1, Math.ceil(hp.dur * 60));
+    for (let i = 1; i <= nT; i++) {
+      const t = Math.min(hp.dur, i / 60);
+      const p = hopPose(hp, t);
+      if (boxPenDepth(mob, p, hwLat) > centreBase) { return false; }
+    }
+  }
+  return true;
+}
+
+// Visual pitch of a hop: the body follows its own trajectory —
+// profile hops pitch by the tread slope under front/rear extents
+// (the straddle pose a sliced pocket crossing is drawn with), flat
+// hops pitch by the ballistic tangent atan2(vy, vh). One cap for
+// every multi-block climb/descent (~30°): a normal jump reads as
+// nose-up on the way up and nose-down coming down, never a rear-up
+// leap pose. Single steps (|dy| <= 1) stay level on flat arcs; the
+// profile tread slope is geometry, not a leap, and keeps its dy1
+// read. Flat pitch ramps in over the first 12% and out over the
+// last 15% so takeoff/touchdown never snap.
+const HOP_PITCH_CAP = 0.52;
+function hopArcPitch(mob, hp, t, base) {
+  const dy = hp.toY - hp.fromY;
+  if (hp.profile) return Math.max(-0.87, Math.min(0.87, base));
+  const k = Math.min(1, Math.max(0, Math.abs(dy) - 1));
+  if (k <= 0) return 0;
+  const dur = Math.max(1e-3, hp.dur);
+  const s = Math.min(1, Math.max(0, t / dur));
+  const ss = (x) => { const c = Math.min(1, Math.max(0, x)); return c * c * (3 - 2 * c); };
+  const win = ss(s / 0.12) * (1 - ss((s - 0.7) / 0.3));
+  const vh = Math.max(0.35, Math.hypot(hp.vx ?? 0, hp.vz ?? 0));
+  const vy = (hp.vy0 ?? 0) - GRAVITY * t;
+  // Descent pitch is shallower than climb pitch: nose-down rotation
+  // swings the head-front point forward into whatever stands behind
+  // a 1-deep landing tread — the tangent there is already level by
+  // the exit window, so cap the deep-descent read at ~17°.
+  const cap = vy >= 0 ? HOP_PITCH_CAP : 0.3;
+  const pitch = Math.max(-cap, Math.min(cap, Math.atan2(vy, vh)));
+  return pitch * k * win;
+}
+
+// Entry ramp for the profile tread-slope pitch: a takeoff whose front
+// point is already past the riser plane (a diagonal arrival pressed
+// to the corner, aligned only at the face) reads pitch max from tick
+// 0 — the rear-up fires at the very end of the approach with no ramp.
+// Width grows as the front sits deeper past the plane, so the pressed
+// takeoff ramps in over the first stretch of the hop while a
+// from-the-window takeoff (front still before the plane, the tread
+// switch supplying the ramp) keeps the minimum width and is
+// unchanged. Middle ground: both geometries rear up over a similar
+// opening fraction of the hop.
+function profilePitchRamp(hp, t) {
+  const fd = Number.isFinite(hp.frontDist) ? hp.frontDist : CLIMB_FRONT_WINDOW;
+  const width = Math.min(0.5, Math.max(0.15, CLIMB_FRONT_WINDOW - fd));
+  const s = Math.min(1, Math.max(0, t / Math.max(1e-3, hp.dur)));
+  const x = Math.min(1, s / width);
+  const entry = x * x * (3 - 2 * x);
+  // Exit closure: the tread slope alone can still read max at s→1
+  // (rear point not yet over the high tread) and snap to level at
+  // touchdown; close the window over the last 15% so the landing is
+  // level by construction.
+  const y = Math.min(1, Math.max(0, (s - 0.85) / 0.15));
+  const exit = 1 - y * y * (3 - 2 * y);
+  return entry * exit;
 }
 
 // Advance a floating shore-hop: constant horizontal velocity plus gravity —
@@ -1061,9 +2052,29 @@ export function stepShoreHop(mob, dt) {
   const moving = t >= (hp.delay ?? 0);
   mob.vel.x = moving ? hp.vx : 0;
   mob.vel.z = moving ? hp.vz : 0;
-  mob.vel.y = hp.vy0 - GRAVITY * t;
+  if (hp.profile) {
+    const e = 0.002;
+    const tA = Math.max(0, t - e), tB = Math.min(hp.dur, t + e);
+    mob.vel.y = tB > tA ? (hopPose(hp, tB).y - hopPose(hp, tA).y) / (tB - tA) : 0;
+    mob.pitch = hopArcPitch(mob, hp, t, profilePitchAt(hp, p) * profilePitchRamp(hp, t));
+  } else {
+    mob.vel.y = hp.vy0 - GRAVITY * t;
+    mob.pitch = hopArcPitch(mob, hp, t, 0);
+  }
   if (hp.t >= hp.dur) {
     mob.hop = null;
+    mob.pitch = 0;
+    // Fresh touchdown: the servo reads this for a short window to hand
+    // the mob onto the 1-wide axis it landed in (mover.js servoTick) —
+    // a hop into a lateral mouth lands facing the hop direction, and
+    // the way on is the tunnel axis toward the target, not the yaw.
+    mob._hopLandT = 2;
+    // Travelling direction of the hop just landed: the servo's fresh-
+    // touchdown handover turns the mob onto the way on from here
+    // (a perpendicular landing in a tunnel must re-face along it).
+    mob._hopDirYaw = Math.atan2(hp.toX - hp.fromX, hp.toZ - hp.fromZ);
+    mob._hopDirT = 6;
+    mob._touchRunYaw = null;
     // A dock-installed climb hop chains tread to tread with no re-arm
     // cool, so a multi-riser flight hops at once instead of grinding a
     // second per tread — yellow, violet and nav alike (the marker is set
@@ -1124,17 +2135,23 @@ export function groundBelow(px, py, pz, depth = 8) {
   return result;
 }
 
-// Ground top inside a step window measured from `fromCell`: the tall
-// read starts at the window ceiling (`fromCell + 1 + up`) so a riser of
-// up to `up` blocks reads its true top (the historical read starting at
-// `fromCell + 1` would sit inside the riser face and misreport it);
-// anything taller than the window falls back to the historical read,
-// which decides the refusal exactly as before (a wall still reads too
-// tall, a lintel above the window still reads through to the ground).
+// Ground top inside a step window measured from `fromCell`: the
+// surface NEAREST the datum wins (+1 tread over the +3 slab top above
+// it, datum ground over a stacked plate overhead) — the highest-in-
+// window read aliasing an overhead plate for a wide-window climber
+// made the step scan hop at the plate through the tread below. Ties
+// prefer the higher surface (a riser over a drop at equal distance).
+// Callers still validate the returned dy against their own window.
 export function groundWindowAt(x, z, fromCell, up, depth = 8) {
-  const hi = groundBelow(x, fromCell + 1 + up + 1e-3, z, depth);
-  if (hi != null && hi - fromCell <= up + 1e-3) return hi;
-  return groundBelow(x, fromCell + 1 + 1e-3, z, depth);
+  const bx = Math.floor(x), bz = Math.floor(z);
+  const lo = dimInfinite() ? fromCell - depth : Math.max(0, fromCell - depth);
+  let best = null, bestAbs = Infinity;
+  for (let g = Math.max(lo, 1); g <= fromCell + up; g++) {
+    if (!isSolidCell(bx, g - 1, bz) || isSolidCell(bx, g, bz)) continue;
+    const ady = Math.abs(g - fromCell);
+    if (ady <= bestAbs) { best = g; bestAbs = ady; }
+  }
+  return best;
 }
 
 // Uniform void rule — the air-wall hitbox: the core + nose columns (the
@@ -1157,6 +2174,9 @@ export function groundWindowAt(x, z, fromCell, up, depth = 8) {
 // maxDrop from the takeoff, so a cliff, a pit and a ledge still refuse.
 export function footingOkAt(mob, x, z, refY, yaw, noseAlong = null, edge = false) {
   const nose = noseAlong ?? mob.nose.along;
+  const datum = Math.floor(refY + 1e-3);
+  const upWin = mob.stepUp ?? 0;
+  const depthWin = stepWindowDepth(upWin, mob.maxDrop ?? 1);
   const gCore = groundBelow(x, refY + 1, z);
   if (gCore == null) {
     // A corner crossing steps off the tread: the void under the body is
@@ -1204,10 +2224,16 @@ export function footingOk(mob, x, z, refY) {
 // descent like a wall.
 export function headroomOkAt(mob, x, z, refY, yaw, noseAlong = null, edge = false) {
   const nose = noseAlong ?? mob.nose.along;
+  const datum = Math.floor(refY + 1e-3);
+  const upWin = mob.stepUp ?? 0;
+  const depthWin = stepWindowDepth(upWin, mob.maxDrop ?? 1);
   for (let i = 0; i < 2; i++) {
     const along = i === 0 ? 0 : nose;
     const cx = x + Math.sin(yaw) * along, cz = z + Math.cos(yaw) * along;
-    const g = groundBelow(cx, refY + 1, cz);
+    // Hybrid like footingOkAt: a lintel in the headroom cell must not
+    // become "the ground" whose headroom then fails.
+    let g = groundBelow(cx, refY + 1, cz);
+    if (g != null && g > refY + 1 + 1e-3) g = groundWindowAt(cx, cz, datum, upWin, depthWin) ?? g;
     // A corner crossing hangs over the void: there is no floor to clear.
     if (g == null) { if (edge) continue; return false; }
     if (!centerHeadroom(cx, g, cz, mob.h)) return false;
@@ -1572,8 +2598,8 @@ export function makeStepOk(mob, supported, floating, noseAlong, yaw, footNose = 
       // front cap as the lip disc (noseDiscForAllow) — a long snout's
       // disc centre alone crosses the far bank before the body can
       // reach arrival radius of the slot, deadlocking the push.
-      const effAlong = Math.min(noseAlong, Math.max(0, 0.99 - nr));
-      if (aabbIntersectsSolid(nx + Math.sin(yaw) * effAlong, y, nz + Math.cos(yaw) * effAlong, nr, mob.h)) return false;
+      const effAlongN = Math.min(noseAlong, Math.max(0, 0.99 - nr));
+      if (aabbIntersectsSolid(nx + Math.sin(yaw) * effAlongN, y, nz + Math.cos(yaw) * effAlongN, nr, mob.h)) return false;
     } else if (aabbIntersectsSolid(gx, y, gz, nr, mob.h)) return false;
     if (floatDrive) {
       if (centerHeadroom(nx, y, nz, mob.h)) return true;

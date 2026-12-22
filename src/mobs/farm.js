@@ -1,4 +1,4 @@
-// Farm livestock: pigs, cows and wolves from the generic quadruped plan. Types
+// Farm livestock: pigs, cows and cats from the generic quadruped plan. Types
 // are dimension-agnostic (spawn policy is just a point supplier, the pen
 // by default); enterDimHerd restocks each dim fresh on boot/travel —
 // farm mobs deliberately do NOT persist across dimensions (TEMP herd).
@@ -8,7 +8,7 @@ import * as THREE from "three";
 import { registerMobType, registerMobSource, createMob } from "./registry.js";
 import {
   LIVESTOCK_SPECS, PIG_COUNT, COW_COUNT, setFarmSeed, pickPenSpawns,
-  specCircles, specColors, classifyColumn, pickScatterSpawns, scatterRand,
+  specCircles, specColors, pickRobe, classifyColumn, pickScatterSpawns, scatterRand,
   resolveCoatColor, paintRole,
 } from "./livestock.js";
 import {
@@ -21,7 +21,7 @@ import { releaseSoakToPending } from "./soak.js";
 import { buildMobGrid } from "./grid.js";
 import {
   aabbIntersectsSolid, strideTarget, datumSupportAt, resolveSupport, TURN_RATE, SPIN,
-  groundWindowAt, effStepUp, commitStanceCellY, stepWindowDepth,
+  groundWindowAt, effStepUp, wetDropOf, mobFloatDrive, commitStanceCellY, stepWindowDepth,
   centerHeadroom, liquidSurface,
 } from "./step.js";
 import { floatVelY, dampFloatEntryVelY } from "../core/floatability.js";
@@ -64,6 +64,10 @@ const mergedMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness
 
 // Merge a list of colored boxes into one geometry (vertex colors carry
 // the per-part coat colors). Quadruped parts only — boxes in, box out.
+// A part may carry `faces` (e.g. ["+y", "-x"]): only those faces are emitted
+// (BoxGeometry normals are axis-aligned, one per face) — a flush color shell
+// with no volume and no buried faces, so nothing slices through the ghost
+// pools when the mob renders translucent.
 function faceName(x, y, z) {
   return x > 0.5 ? "+x" : x < -0.5 ? "-x" : y > 0.5 ? "+y" : y < -0.5 ? "-y" : z > 0.5 ? "+z" : "-z";
 }
@@ -75,7 +79,8 @@ function mergedBoxes(parts) {
     const geo = new THREE.BoxGeometry(p.size[0], p.size[1], p.size[2]);
     c.setHex(p.color);
     const pos = geo.attributes.position, nor = geo.attributes.normal;
-    // Optional per-part rotX: rotate the local box about X, then translate.
+    // Optional per-part rotX (the cat's upright tail lean): rotate the
+    // local box about X by hand, then translate — no geometry methods.
     const cosX = p.rotX ? Math.cos(p.rotX) : 1, sinX = p.rotX ? Math.sin(p.rotX) : 0;
     for (let i = 0; i < pos.count; i++) {
       const vx = pos.getX(i);
@@ -89,8 +94,6 @@ function mergedBoxes(parts) {
       normals.push(nx, ny, nz);
       colors.push(c.r, c.g, c.b);
     }
-    // Optional `faces`: emit only the listed faces (flush color shells
-    // with no buried faces slicing through the translucent ghost pools).
     if (p.faces) {
       const idx = geo.index.array;
       for (let i = 0; i < idx.length; i += 3) {
@@ -114,10 +117,13 @@ function mergedBoxes(parts) {
 
 // Per-kind merged geometries, built once and shared by every mob: the
 // static body plan ("static") and the tail plan ("tail") — instanced
-// per kind below (syncLegInstances), never per-mob meshes.
+// per kind below (syncLegInstances), never per-mob meshes. A debug tint
+// (tintHex, from paint.js) bakes a SEPARATE geometry variant: coat-role
+// parts take the tint hex exactly, shade-role parts the tint scaled by
+// their relative luminance, fixed parts keep the natural color (the
+// roles live in livestock.js) — replacement, never multiplication, so a
+// black robe renders the mode hue as purely as a white one.
 const quadGeomCache = new Map();
-const quadAvgCache = new Map(); // kind:which -> surface-weighted average coat color
-const _avgCol = new THREE.Color();
 export function quadGeometryFor(kind, which, robe = 0, tintHex = null) {
   const key = `${kind}:${robe}:${tintHex ?? -1}:${which}`;
   let geo = quadGeomCache.get(key);
@@ -132,22 +138,22 @@ export function quadGeometryFor(kind, which, robe = 0, tintHex = null) {
       { ...spec.body, color: paint(col.body, "body") },
       ...(spec.spots ?? []).map((sp) => ({ ...sp, color: paint(col.spot, "marking") })),
       { ...spec.head, color: paint(col.body, "head") },
-      { ...spec.snout, color: paint(col.snout, "snout") },
+      { ...spec.snout, color: paint(col.snout, spec.snout.slot ?? "snout") },
       ...(spec.nostrils?.at ?? []).map((at) => ({ size: spec.nostrils.size, at, color: paint(INK_COLOR, "nose") })),
       ...(spec.horns?.at ?? []).map((at) => ({ size: spec.horns.size, at, color: paint(HORN_COLOR, "horns") })),
       ...(spec.ears?.at ?? []).map((at) => ({ size: spec.ears.size, at, color: paint(col[spec.ears.color] ?? col.body, "ears") })),
       ...spec.eyes.at.map((at) => ({ size: spec.eyes.size, at, color: paint(col.eye ?? INK_COLOR, "eyes") })),
-      // Generic extra parts (wolf belly/nose):
-      // color is a key into the kind's (robe) color map, at single or
-      // per-instance list; the slot is the entry's `slot` field when it
-      // carries one (a nose piece), else the marking slot.
+      // Generic extra parts (cat belly/nose, wolf belly/nose): color is
+      // a key into the kind's (robe) color map, at single or per-instance
+      // list; the slot is the entry's `slot` field when it carries one
+      // (a nose piece, the cat's coat-exact markings), else marking.
       ...(spec.extras ?? []).flatMap((e) => {
         const ats = Array.isArray(e.at[0]) ? e.at : [e.at];
         return ats.map((at) => ({ size: e.size, at, color: paint(col[e.color] ?? col.body, e.slot ?? "marking"), ...(e.faces ? { faces: e.faces } : {}) }));
       }),
     ];
-  } else if (spec.tail.parts) {
-    parts = spec.tail.parts.map((tp) => ({ ...tp, color: paint(col[tp.color] ?? col.body, "tail") }));
+  } else if (spec.tail.kind === "upright") {
+    parts = spec.tail.parts.map((tp) => ({ ...tp, color: paint(col[tp.color] ?? col.body, tp.slot ?? "tail") }));
   } else if (spec.tail.kind === "coil") {
     parts = [];
     for (let ti = 0; ti < spec.tail.segs; ti++) {
@@ -165,23 +171,7 @@ export function quadGeometryFor(kind, which, robe = 0, tintHex = null) {
   }
   geo = mergedBoxes(parts);
   quadGeomCache.set(key, geo);
-  // Surface-weighted average coat color: the debug tint normalization
-  // divisor (tintColorFor below), so a mode color renders at that hue on
-  // every species instead of shifting with the coat it multiplies.
-  let ar = 0, ag = 0, ab = 0, aw = 0;
-  for (const p of parts) {
-    const [sx, sy, sz] = p.size;
-    const area = 2 * (sx * sy + sy * sz + sz * sx);
-    _avgCol.setHex(p.color);
-    ar += _avgCol.r * area; ag += _avgCol.g * area; ab += _avgCol.b * area; aw += area;
-  }
-  if (robe === 0 && tintHex == null)
-    quadAvgCache.set(`${kind}:${which}`, aw > 0 ? { r: ar / aw, g: ag / aw, b: ab / aw } : { r: 1, g: 1, b: 1 });
   return geo;
-}
-export function quadAvgColor(kind, which = "static") {
-  quadGeometryFor(kind, which);
-  return quadAvgCache.get(`${kind}:${which}`);
 }
 
 // Generic quadruped builder: every body part is spec data, so future farm
@@ -189,9 +179,9 @@ export function quadAvgColor(kind, which = "static") {
 // The root carries NO meshes: static/tail geometries instance per kind in
 // syncLegInstances (from mob pos/yaw + tail sway); leg pivots and the tail
 // group stay as logic anchors the mover writes. The debug tint rides
-// per-instance color through setPaintTint (paint.js hook — the instance
-// color multiplies the vertex-color coat, normalized per kind so the
-// mode hue is species-independent; legs keep their coat).
+// setPaintTint (paint.js hook): the hex selects a tint-baked geometry
+// bucket (quadGeometryFor) whose coat parts carry the hex exactly —
+// legs included, via legColorFor below.
 function buildQuadruped(kind) {
   const spec = LIVESTOCK_SPECS[kind];
   const g = new THREE.Group();
@@ -221,8 +211,10 @@ function buildQuadruped(kind) {
 // Matrices are rebuilt per tick from mob pos/yaw + the pivot offsets/
 // rotations the mover already writes (applyLegPose) — the pivots carry no
 // meshes anymore. Capacities are fixed (1024 mobs'/kind, 4096 legs);
-// cheat-spawn overflow simply stops rendering the extras. The debug tint
-// rides instanceColor (multiplies the coat vertex colors; white = natural).
+// cheat-spawn overflow simply stops rendering the extras. Bodies/tails
+// instance per (kind, robe, tintHex) bucket — the tint is baked into the
+// bucket geometry, so bodies carry no instanceColor at all; legs keep
+// instanceColor but with the exact coat-shade color.
 // Translucent mobs (held / hull riders) instance into the ghost pools
 // below instead (writeMobInstances picks the target pool per mob).
 const LEG_CAPACITY = 4096;
@@ -236,9 +228,9 @@ function legColorFor(kind, robe = 0, tintHex = null) {
   if (!c) {
     const col = specColors(LIVESTOCK_SPECS[kind], robe);
     const legHex = col.leg ?? col.body ?? 0xffffff;
-    // Legs read their role from the legs slot (shade: tint scaled by
-    // the leg's relative luminance — wolf legs ARE the coat color so
-    // they render pure tint; pig/cow legs render a darker shade).
+    // Legs are a shade-role part: tinted legs take the tint scaled by
+    // the leg's relative luminance (cat legs ARE the coat color → pure
+    // tint; pig/cow legs render a darker shade of it).
     c = new THREE.Color(resolveCoatColor(tintHex, paintRole("legs"), legHex, col.body ?? 0xffffff));
     _legColorCache.set(key, c);
   }
@@ -250,60 +242,46 @@ export function legInstanceCount() {
 const QUAD_CAPACITY = 1024;
 const quadMeshes = new Map(); // kind -> { body, tail } InstancedMeshes
 let quadMeshScene = null;
-const _tintWhite = new THREE.Color(0xffffff);
-const _tintCache = new Map();
-// Per-kind normalized tint: instanceColor MULTIPLIES the coat vertex
-// colors, so the raw mode hex would read a different hue on the pink pig
-// than on the white cow. Dividing by the kind's average coat (per
-// channel, clamped) makes the AVERAGE rendered color equal the mode
-// color on every species — the HEAD^ flat-material hue — while the
-// coat's internal contrast (cow spots, ink eyes) still shows through.
-function tintColorFor(hex, kind, which) {
-  const key = `${kind}:${which}:${hex}`;
-  let c = _tintCache.get(key);
-  if (!c) {
-    const avg = quadAvgColor(kind, which);
-    const target = new THREE.Color(hex);
-    const ratio = (t, a) => a > 1e-4 ? Math.min(4, Math.max(0, t / a)) : (t > 0 ? 4 : 0);
-    c = new THREE.Color().setRGB(ratio(target.r, avg.r), ratio(target.g, avg.g), ratio(target.b, avg.b));
-    _tintCache.set(key, c);
-  }
-  return c;
-}
-export function normalizedTint(kind, which, hex) {
-  const c = tintColorFor(hex, kind, which);
-  return { r: c.r, g: c.g, b: c.b };
-}
-function ensureQuadMeshes(kind) {
+function ensureQuadMeshes(kind, robe = 0, tintHex = null) {
   if (quadMeshScene !== sceneRef) { quadMeshes.clear(); quadMeshScene = sceneRef; }
-  let qm = quadMeshes.get(kind);
+  const key = `${kind}:${robe}:${tintHex ?? -1}`;
+  let qm = quadMeshes.get(key);
   if (!qm) {
     const mk = (which) => {
-      const mesh = new THREE.InstancedMesh(quadGeometryFor(kind, which), mergedMat, QUAD_CAPACITY);
+      const mesh = new THREE.InstancedMesh(quadGeometryFor(kind, which, robe, tintHex), mergedMat, QUAD_CAPACITY);
       mesh.frustumCulled = false; // instances span the whole level
       mesh.count = 0;
       sceneRef.add(mesh);
       return mesh;
     };
-    qm = { body: mk("static"), tail: mk("tail") };
-    quadMeshes.set(kind, qm);
+    qm = { body: mk("static"), tail: mk("tail"), kind, robe, tintHex };
+    quadMeshes.set(key, qm);
   }
   return qm;
 }
 export function quadInstanceCount(kind = null) {
   let n = 0;
-  for (const [k, qm] of quadMeshes) {
-    if (kind && k !== kind) continue;
+  for (const qm of quadMeshes.values()) {
+    if (kind && qm.kind !== kind) continue;
     n += qm.body.count;
   }
   return n;
 }
-// Per-instance tint write tracking: a slot's color only changes when the
-// mob landing on it changes tint (legs: kind; body/tail: tintHex, -1 =
-// untinted white). Tracking keys live on the mesh (`_tintKeys`, sentinel
-// -2 = never written — the first sync writes every live slot, later
-// frames only real changes), so instanceColor uploads stop re-pushing
-// the whole herd buffer every frame.
+// Instances currently routed to one (kind, robe, tintHex) bucket
+// (tintHex null = natural coat) — the headless witness for tint routing.
+export function quadBucketCount(kind, robe = 0, tintHex = null) {
+  let n = 0;
+  for (const qm of quadMeshes.values()) {
+    if (qm.kind === kind && qm.robe === robe && qm.tintHex === tintHex) n += qm.body.count;
+  }
+  return n;
+}
+// Per-instance leg-color write tracking: a slot's color only changes when
+// the mob landing on it changes (kind+robe+tintHex). Tracking keys live
+// on the mesh (`_tintKeys`, sentinel -2 = never written — the first sync
+// writes every live slot, later frames only real changes), so the leg
+// instanceColor buffer stops re-uploading every frame. Bodies/tails
+// carry no instanceColor (the tint is baked per bucket).
 function tintKeysFor(mesh, capacity) {
   if (!mesh._tintKeys) mesh._tintKeys = new Array(capacity).fill(-2);
   return mesh._tintKeys;
@@ -335,23 +313,24 @@ const heldGhostMeshes = new Map(), riderGhostMeshes = new Map();
 let heldGhostScene = null, riderGhostScene = null;
 let heldGhostLegMesh = null, heldGhostLegScene = null;
 let riderGhostLegMesh = null, riderGhostLegScene = null;
-function ensureGhostQuadMeshes(kind, rider) {
+function ensureGhostQuadMeshes(kind, rider, robe = 0, tintHex = null) {
   const map = rider ? riderGhostMeshes : heldGhostMeshes;
   if (rider) { if (riderGhostScene !== sceneRef) { map.clear(); riderGhostScene = sceneRef; } }
   else if (heldGhostScene !== sceneRef) { map.clear(); heldGhostScene = sceneRef; }
-  let qm = map.get(kind);
+  const key = `${kind}:${robe}:${tintHex ?? -1}`;
+  let qm = map.get(key);
   if (!qm) {
     const mat = rider ? riderGhostMat : heldGhostMat;
     const mk = (which) => {
-      const mesh = new THREE.InstancedMesh(quadGeometryFor(kind, which), mat, GHOST_CAP);
+      const mesh = new THREE.InstancedMesh(quadGeometryFor(kind, which, robe, tintHex), mat, GHOST_CAP);
       mesh.frustumCulled = false;
       mesh.count = 0;
       if (rider) mesh.renderOrder = ORDERS.VEHICLE;
       sceneRef.add(mesh);
       return mesh;
     };
-    qm = { body: mk("static"), tail: mk("tail") };
-    map.set(kind, qm);
+    qm = { body: mk("static"), tail: mk("tail"), kind, robe, tintHex };
+    map.set(key, qm);
   }
   return qm;
 }
@@ -372,8 +351,8 @@ function ensureGhostLegMesh(rider) {
 }
 function ghostPoolCount(map, kind) {
   let n = 0;
-  for (const [k, qm] of map) {
-    if (kind && k !== kind) continue;
+  for (const qm of map.values()) {
+    if (kind && qm.kind !== kind) continue;
     n += qm.body.count;
   }
   return n;
@@ -392,64 +371,67 @@ function writeMobInstances(mob, target, qi, legIdx, tintedMeshes) {
   const ud = mob.root.userData;
   const bodyYaw = typeof mob.root?.rotation?.y === "number" ? mob.root.rotation.y : mob.yaw;
   const sY = Math.sin(bodyYaw), cY = Math.cos(bodyYaw);
+  const robe = mob.robe ?? 0;
+  // Hop pitch (step.js profile arcs: the body rears along a riser in a
+  // 1-high stepped tunnel). The whole mob — body, tail, legs — leans as
+  // one rigid plan about its grounded edge (hind feet nose-up, fore
+  // feet nose-down); pitch 0 is the flat pose bit-for-bit. Nose-up is
+  // rotation.x = -pitch (forward is +Z local).
+  const pitch = mob.pitch ?? 0;
+  const cpX = Math.cos(pitch), spX = Math.sin(pitch);
+  const pzP = (pitch >= 0 ? -1 : 1) * (mob.hw ?? 0.16); // pivot local z
+  const wx0 = mob.pos.x + pzP * (1 - cpX) * sY, wy0 = mob.pos.y - pzP * spX, wz0 = mob.pos.z + pzP * (1 - cpX) * cY;
+  // (Local lean Rx(-pitch) applied inline per part below: x unchanged,
+  // y' = y·cos + z·sin, z' = −y·sin + z·cos.)
   if (target.body) {
-    const tintBody = ud.tintHex != null ? tintColorFor(ud.tintHex, mob.type, "static") : _tintWhite;
-    const tintTail = ud.tintHex != null ? tintColorFor(ud.tintHex, mob.type, "tail") : _tintWhite;
-    _legDummy.position.set(mob.pos.x, mob.pos.y, mob.pos.z);
+    _legDummy.position.set(wx0, wy0, wz0);
     _legDummy.rotation.order = "YXZ";
-    _legDummy.rotation.set(0, bodyYaw, 0);
+    _legDummy.rotation.set(-pitch, bodyYaw, 0);
     _legDummy.scale.set(1, 1, 1);
     _legDummy.updateMatrix();
     target.body.setMatrixAt(qi, _legDummy.matrix);
-    const bodyKey = ud.tintHex != null ? ud.tintHex : -1;
-    const bodyKeys = tintKeysFor(target.body, target.bodyCap);
-    if (bodyKeys[qi] !== bodyKey && target.body.setColorAt) {
-      target.body.setColorAt(qi, tintBody);
-      bodyKeys[qi] = bodyKey;
-      tintedMeshes.add(target.body);
-    }
     const tg = ud.tailGroup;
     if (tg && target.tail) {
-      const [tx, ty, tz] = [tg.position.x, tg.position.y, tg.position.z];
+      const tx = tg.position.x;
+      const ty = tg.position.y * cpX + tg.position.z * spX;
+      const tz = -tg.position.y * spX + tg.position.z * cpX;
       _legDummy.position.set(
-        mob.pos.x + tx * cY + tz * sY,
-        mob.pos.y + ty,
-        mob.pos.z - tx * sY + tz * cY,
+        wx0 + tx * cY + tz * sY,
+        wy0 + ty,
+        wz0 - tx * sY + tz * cY,
       );
-      _legDummy.rotation.y = bodyYaw + (tg.rotation.y || 0);
+      _legDummy.rotation.order = "YXZ";
+      _legDummy.rotation.set(-pitch, bodyYaw + (tg.rotation.y || 0), 0);
       _legDummy.updateMatrix();
       target.tail.setMatrixAt(qi, _legDummy.matrix);
-      const tailKeys = tintKeysFor(target.tail, target.bodyCap);
-      if (tailKeys[qi] !== bodyKey && target.tail.setColorAt) {
-        target.tail.setColorAt(qi, tintTail);
-        tailKeys[qi] = bodyKey;
-        tintedMeshes.add(target.tail);
-      }
     }
   }
   const legs = ud.legs, size = ud.legSize;
   let written = 0;
   if (legs && size && target.legMesh) {
-    const col = legColorFor(mob.type);
+    const col = legColorFor(mob.type, robe, ud.tintHex);
+    const legKey = `${mob.type}:${robe}:${ud.tintHex ?? -1}`;
     const legKeys = tintKeysFor(target.legMesh, target.legCap);
     for (let i = 0; i < legs.length && legIdx + written < target.legCap; i++) {
       const piv = legs[i].pivot;
-      const lx = piv.position.x, ly = piv.position.y, lz = piv.position.z;
+      const lx = piv.position.x;
+      const ly = piv.position.y * cpX + piv.position.z * spX;
+      const lz = -piv.position.y * spX + piv.position.z * cpX;
       _legDummy.position.set(
-        mob.pos.x + lx * cY + lz * sY,
-        mob.pos.y + ly,
-        mob.pos.z - lx * sY + lz * cY,
+        wx0 + lx * cY + lz * sY,
+        wy0 + ly,
+        wz0 - lx * sY + lz * cY,
       );
       _legDummy.rotation.order = "YXZ";
       _legDummy.rotation.y = bodyYaw;
-      _legDummy.rotation.x = piv.rotation.x;
+      _legDummy.rotation.x = piv.rotation.x - pitch;
       _legDummy.rotation.z = 0;
       _legDummy.scale.set(size[0], size[1], size[2]);
       _legDummy.updateMatrix();
       target.legMesh.setMatrixAt(legIdx + written, _legDummy.matrix);
-      if (legKeys[legIdx + written] !== mob.type && target.legMesh.setColorAt) {
+      if (legKeys[legIdx + written] !== legKey && target.legMesh.setColorAt) {
         target.legMesh.setColorAt(legIdx + written, col);
-        legKeys[legIdx + written] = mob.type;
+        legKeys[legIdx + written] = legKey;
         tintedMeshes.add(target.legMesh);
       }
       written++;
@@ -479,6 +461,8 @@ export function syncLegInstances(dimName) {
   for (const mob of mobs) {
     if (!mob.alive || mob.dim !== dimName) continue;
     const ud = mob.root.userData;
+    const robe = mob.robe ?? 0;
+    const quadKey = `${mob.type}:${robe}:${ud.tintHex ?? -1}`;
     const nLegs = ud.legs?.length ?? 0;
     // Partition: translucent owners (held alpha, hull ride) instance into
     // their ghost pool; everyone else stays on the opaque herd.
@@ -488,23 +472,23 @@ export function syncLegInstances(dimName) {
     if (ghost) {
       const rider = ghost === "rider";
       const counts = rider ? riderCounts : heldCounts;
-      const n = counts.get(mob.type) ?? 0;
+      const n = counts.get(quadKey) ?? 0;
       const legAt = rider ? riderLegIdx : heldLegIdx;
       if (n < GHOST_CAP && legAt + nLegs <= GHOST_LEG_CAP) {
-        const qm = ensureGhostQuadMeshes(mob.type, rider);
+        const qm = ensureGhostQuadMeshes(mob.type, rider, robe, ud.tintHex);
         const op = rider ? (mob._rideFadeOp ?? 1) : heldAlpha;
         if (rider) { riderGhostMat.opacity = op; riderGhostLegMat.opacity = op; }
         else { heldGhostMat.opacity = op; heldGhostLegMat.opacity = op; }
         target = { body: qm.body, tail: qm.tail, legMesh: ensureGhostLegMesh(rider), bodyCap: GHOST_CAP, legCap: GHOST_LEG_CAP };
         qi = n; legIdx = legAt; ghostUsed = true;
-        counts.set(mob.type, n + 1);
+        counts.set(quadKey, n + 1);
       }
     }
     if (!target) {
-      const qm = ensureQuadMeshes(mob.type);
-      qi = quadCounts.get(mob.type) ?? 0;
+      const qm = ensureQuadMeshes(mob.type, robe, ud.tintHex);
+      qi = quadCounts.get(quadKey) ?? 0;
       const bodyOk = qi < QUAD_CAPACITY;
-      if (bodyOk) quadCounts.set(mob.type, qi + 1);
+      if (bodyOk) quadCounts.set(quadKey, qi + 1);
       target = { body: bodyOk ? qm.body : null, tail: bodyOk ? qm.tail : null, legMesh, bodyCap: QUAD_CAPACITY, legCap: LEG_CAPACITY };
       legIdx = idx;
     }
@@ -518,22 +502,22 @@ export function syncLegInstances(dimName) {
   }
   legMesh.count = idx;
   legMesh.instanceMatrix.needsUpdate = true;
-  for (const [kind, qm] of quadMeshes) {
-    const n = quadCounts.get(kind) ?? 0;
+  for (const [quadKey, qm] of quadMeshes) {
+    const n = quadCounts.get(quadKey) ?? 0;
     qm.body.count = n;
     qm.tail.count = n;
     qm.body.instanceMatrix.needsUpdate = true;
     qm.tail.instanceMatrix.needsUpdate = true;
   }
-  for (const [kind, qm] of heldGhostMeshes) {
-    const n = heldCounts.get(kind) ?? 0;
+  for (const [key, qm] of heldGhostMeshes) {
+    const n = heldCounts.get(key) ?? 0;
     qm.body.count = n;
     qm.tail.count = n;
     qm.body.instanceMatrix.needsUpdate = true;
     qm.tail.instanceMatrix.needsUpdate = true;
   }
-  for (const [kind, qm] of riderGhostMeshes) {
-    const n = riderCounts.get(kind) ?? 0;
+  for (const [key, qm] of riderGhostMeshes) {
+    const n = riderCounts.get(key) ?? 0;
     qm.body.count = n;
     qm.tail.count = n;
     qm.body.instanceMatrix.needsUpdate = true;
@@ -558,7 +542,8 @@ function makeFarmMob(kind, { x, z, y, dim, yaw, rand = Math.random }) {
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
     grabR: shape.grabR, grabH: shape.grabH,
     grabSide: shape.grabSide, grabFront: shape.grabFront, grabBack: shape.grabBack,
-    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root,
+    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0,
+    robe: pickRobe(spec, rand), alive: true, root,
     yaw, yawTarget: yaw, target: null, wanderT: 1 + rand() * 3,
     legPhase: rand() * Math.PI * 2, speed: FARM_WALK, rand,
     stuckT: 0, lastX: x, lastZ: z, fallFrom: y, lane: null, servoStall: 0,
@@ -603,10 +588,10 @@ function disposeFarmMob(mob) {
   mobs.delete(mob);
 }
 
-for (const kind of ["pig", "cow", "wolf"]) {
+for (const kind of ["pig", "cow", "cat", "wolf"]) {
   registerMobType({
     key: kind,
-    label: LIVESTOCK_SPECS[kind].label ?? kind[0].toUpperCase() + kind.slice(1),
+    label: LIVESTOCK_SPECS[kind].label,
     capabilities: { walk: true, float: true, grabbable: true },
     create: (ctx) => makeFarmMob(kind, ctx),
     tick: (mob, dt) => {
@@ -729,10 +714,10 @@ export function spawnQuadrupedAt(kind, scene, x, z, y, rand = Math.random, dimNa
 }
 
 // Random-kind wrapper (legacy debug path, browser hook rig): picks cow,
-// pig or wolf, then places it like the registry spawn hooks do.
-const FARM_KINDS = ["pig", "cow", "wolf"];
+// pig, or cat, then places it like the registry spawn hooks do.
 export function spawnFarmMobAt(scene, x, z, y, rand = Math.random) {
-  const kind = FARM_KINDS[Math.floor(rand() * FARM_KINDS.length) % FARM_KINDS.length];
+  const r = rand();
+  const kind = r < 1 / 4 ? "cow" : r < 1 / 2 ? "pig" : r < 3 / 4 ? "cat" : "wolf";
   return spawnQuadrupedAt(kind, scene, x, z, y, rand);
 }
 
@@ -770,10 +755,11 @@ function boundedScatterSpots(dimName, total, rand) {
 }
 
 // Enter a dimension's farm population, no persistence: wipe the dim's
-// farm mobs, restock the overworld pen, then scatter the wild herd
-// (the spec's `herd` count per herd kind where carried). Called on boot
-// and on every portal travel, so the herd never accumulates across trips.
-const HERD_KINDS = FARM_KINDS;
+// farm mobs, restock the overworld pen (pigs + cows only — cats are
+// herd-only), then scatter the wild herd (200 per kind where the spec
+// carries `herd`). Called on boot and on every portal travel, so the
+// herd never accumulates across trips.
+const HERD_KINDS = ["pig", "cow", "cat", "wolf"];
 export function enterDimHerd(scene, dimName = "over") {
   sceneRef = scene;
   activeDim = dimName;
@@ -786,7 +772,8 @@ export function enterDimHerd(scene, dimName = "over") {
       ? scatterTops(perKind * HERD_KINDS.length, rand)
       : boundedScatterSpots(dimName, perKind * HERD_KINDS.length, rand);
     spots.forEach((s, i) => {
-      spawnQuadrupedAt(HERD_KINDS[i % HERD_KINDS.length], scene, s.x, s.z, s.y, rand, dimName);
+      const kind = HERD_KINDS[i % HERD_KINDS.length];
+      spawnQuadrupedAt(kind, scene, s.x, s.z, s.y, rand, dimName);
     });
   }
   syncLegInstances(dimName); // legs visible behind the menu before tick 1
@@ -806,7 +793,7 @@ export function listFarmMobs() {
 
 registerMobSource("farm", listFarmMobs);
 
-// Distance LOD for the wild herd (per-dim TEMP count): the full mover cascade
+// Distance LOD for the wild herd (200/dim TEMP): the full mover cascade
 // costs ~0.25 ms/mob/tick — trivial at pen scale, fatal at herd scale.
 // Contract: a distant mob NEVER freezes while its neighbors move —
 // every lite tick ends in translation (walk/swim/hop/sidestep) unless
@@ -886,7 +873,7 @@ function abortEngagedState(mob) {
   mob._planHold = null;
   mob._prevForce = null;
   mob._detachFor = null;
-  mob.hop = null;
+  mob.hop = null; mob.pitch = 0;
   mob._starRide = null;
   mob.stepping = false;
   mob.inPassage = false;
@@ -962,7 +949,8 @@ function liteSpotAt(mob, x, z) {
   const go = groundWindowAt(x, z, fromCell, up, stepWindowDepth(up, mob.maxDrop ?? 1));
   if (go == null) return null;
   const dy = go - fromCell;
-  if (dy < -(mob.maxDrop ?? 1) - 1e-3 || dy > up + 1e-3) return null;
+  const down = mobFloatDrive(mob) ? wetDropOf(mob) : (mob.maxDrop ?? 1);
+  if (dy < -down - 1e-3 || dy > up + 1e-3) return null;
   if (isLiquid(getBlockIn(mob.dim, Math.floor(x), go, Math.floor(z)))) return null;
   if (liquidSurface(x, go + 0.01, z, mob.hw, mob.h) != null) return null;
   if (discHitsSolid(mob, x, z, go)) return null;
@@ -1111,16 +1099,19 @@ function driftTick(mob, dt, rand, peers = null, grid = null) {
     return;
   }
   // Level change ahead that the datum AABB rejected (1-deep tread lip:
-  // footprint overlaps the next riser/tread column): a legal ±1 ground
-  // exists at the front point — hop it in lite, no full-tick dependence.
+  // footprint overlaps the next riser/tread column): a legal ground exists
+  // at the front point inside the step window (dry ±2 for the cat, wet
+  // capped ±1 afloat) — hop it in lite, no full-tick dependence.
   const fromCell = commitStanceCellY(mob);
   const up = effStepUp(mob);
+  const down = mobFloatDrive(mob) ? wetDropOf(mob) : (mob.maxDrop ?? 1);
   // Probe the front point (footprint reach ahead): the rejection comes
   // from the riser the footprint already touches, whose column the
   // center has not entered yet (dy there reads 0 by construction).
   const fx = mainNx + (dx / dist) * (mob.hw + 0.05), fz = mainNz + (dz / dist) * (mob.hw + 0.05);
   const go = groundWindowAt(fx, fz, fromCell, up, stepWindowDepth(up, mob.maxDrop ?? 1));
-  if (go != null && Math.abs(go - fromCell) === 1 &&
+  const hopDy = go == null ? 0 : go - fromCell;
+  if (go != null && hopDy !== 0 && hopDy <= up + 1e-3 && hopDy >= -down - 1e-3 &&
       !isLiquid(getBlockIn(mob.dim, Math.floor(fx), go, Math.floor(fz)))) {
     const toX = Math.floor(fx) + 0.5, toZ = Math.floor(fz) + 0.5;
     const hopDist = Math.hypot(toX - mob.pos.x, toZ - mob.pos.z);

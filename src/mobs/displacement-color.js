@@ -18,8 +18,9 @@ import * as THREE from "three";
 import { setModePaint, paintEnabled } from "./paint.js";
 import { mobMode } from "./modes.js";
 
-// Single shared opaque mats, applied to the paintable body meshes and
-// restored after.
+// Single shared opaque mats: paint.js swaps them onto coat meshes, or
+// forwards their hex to a mob's setPaintTint hook (instanced/mesh
+// kinds bake or apply it as the exact coat color).
 const wallBlueMat = new THREE.MeshStandardMaterial({ color: 0x2255ff, roughness: 0.9 });
 const laneRedMat = new THREE.MeshStandardMaterial({ color: 0xff3333, roughness: 0.9 });
 const tunnelPurpleMat = new THREE.MeshStandardMaterial({ color: 0x9933ff, roughness: 0.9 });

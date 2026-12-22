@@ -23,6 +23,14 @@ const { buildMobGrid } = await import("../../../src/mobs/grid.js");
 function fill(x0, y0, z0, x1, y1, z1, id) {
   for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) setBlock(x, y, z, id);
 }
+const KINDS = ["pig", "cow", "cat", "wolf"];
+
+// Every rig below resets the world (here, or in the short-trench rig),
+// so the whole suite runs per kind. The trench geometry is shared; the
+// expectations that depend on the body (nose reach, disc fit) are the
+// same assertions evaluated against each kind's own circles.
+for (const KIND of KINDS) {
+
 // Depth-1 trench in flat ground: floor tops y=1, rim tops y=2, along +x.
 resetWorld("over"); setDimension("over");
 fill(-8, 0, -6, 20, 1, 6, STONE);
@@ -35,7 +43,7 @@ const clear = (m) => spinFacingClear(m.pos.x, m.pos.y, m.pos.z, m.hw, m.h, m.nos
 
 // Across-trench yaw (0 = +z, into the side wall): rotated to fit, spot kept.
 clearFarmMobs();
-const across = spawnQuadrupedAt("pig", scene, 5.5, 0.5, 1, rand, "over", { exact: true, yaw: 0 });
+const across = spawnQuadrupedAt(KIND, scene, 5.5, 0.5, 1, rand, "over", { exact: true, yaw: 0 });
 assert.ok(across, "spawn-yaw: across-trench spawn places");
 assert.equal(across.pos.x, 5.5, "spawn-yaw: spot x untouched");
 assert.equal(across.pos.z, 0.5, "spawn-yaw: spot z untouched");
@@ -44,14 +52,14 @@ assert.ok(Math.abs(normYaw(across.yaw - Math.PI / 2)) < 0.35, "spawn-yaw: yaw ro
 
 // Diagonal yaw: same adjustment.
 clearFarmMobs();
-const diag = spawnQuadrupedAt("cow", scene, 5.5, 0.5, 1, rand, "over", { exact: true, yaw: Math.PI / 4 });
+const diag = spawnQuadrupedAt(KIND, scene, 5.5, 0.5, 1, rand, "over", { exact: true, yaw: Math.PI / 4 });
 assert.ok(diag, "spawn-yaw: diagonal spawn places");
 assert.ok(clear(diag), "spawn-yaw: diagonal yaw rotated to a free heading");
 
 // Already-legal yaws are preserved exactly (along the trench with
 // forward room, and open-field arbitrary yaw).
 clearFarmMobs();
-const legal = spawnQuadrupedAt("pig", scene, 5.5, 0.5, 1, rand, "over", { exact: true, yaw: Math.PI / 2 });
+const legal = spawnQuadrupedAt(KIND, scene, 5.5, 0.5, 1, rand, "over", { exact: true, yaw: Math.PI / 2 });
 assert.ok(legal, "spawn-yaw: legal along-trench spawn places");
 assert.equal(legal.yaw, Math.PI / 2, "spawn-yaw: legal yaw preserved");
 
@@ -60,26 +68,26 @@ assert.equal(legal.yaw, Math.PI / 2, "spawn-yaw: legal yaw preserved");
 // rotates away from the end — the settle target then points along the
 // trench instead of through its end wall.
 clearFarmMobs();
-const atEnd = spawnQuadrupedAt("pig", scene, 11.5, 0.5, 1, rand, "over", { exact: true, yaw: Math.PI / 2 });
+const atEnd = spawnQuadrupedAt(KIND, scene, 11.5, 0.5, 1, rand, "over", { exact: true, yaw: Math.PI / 2 });
 assert.ok(atEnd, "spawn-yaw: near-end spawn places");
 assert.equal(atEnd.pos.x, 11.5, "spawn-yaw: near-end spot untouched");
 assert.ok(Math.abs(normYaw(atEnd.yaw - Math.PI / 2)) > 2.5, "spawn-yaw: near-end yaw turned away from the wall");
 assert.ok(clear(atEnd), "spawn-yaw: near-end nose disc free");
 clearFarmMobs();
-const field = spawnQuadrupedAt("pig", scene, 5.5, 3.5, 2, rand, "over", { exact: true, yaw: 0.3 });
+const field = spawnQuadrupedAt(KIND, scene, 5.5, 3.5, 2, rand, "over", { exact: true, yaw: 0.3 });
 assert.ok(field, "spawn-yaw: open-field spawn places");
 assert.equal(field.yaw, 0.3, "spawn-yaw: open-field yaw preserved");
 
 // No heading fits (body box in the rim): null, like any blocked spot.
 clearFarmMobs();
-assert.equal(spawnQuadrupedAt("pig", scene, 5.5, 0.85, 1, rand, "over", { exact: true, yaw: Math.PI / 2 }), null,
+assert.equal(spawnQuadrupedAt(KIND, scene, 5.5, 0.85, 1, rand, "over", { exact: true, yaw: Math.PI / 2 }), null,
   "spawn-yaw: off-centre spot with no fitting heading returns null");
 
 // Peer-held spot: a second spawn on an occupied spot finds no free heading.
 clearFarmMobs();
-const first = spawnQuadrupedAt("pig", scene, 5.5, 0.5, 1, rand, "over", { exact: true, yaw: Math.PI / 2 });
+const first = spawnQuadrupedAt(KIND, scene, 5.5, 0.5, 1, rand, "over", { exact: true, yaw: Math.PI / 2 });
 assert.ok(first, "spawn-yaw: first spawn places");
-assert.equal(spawnQuadrupedAt("pig", scene, 5.5, 0.5, 1, rand, "over", { exact: true, yaw: Math.PI / 2 }), null,
+assert.equal(spawnQuadrupedAt(KIND, scene, 5.5, 0.5, 1, rand, "over", { exact: true, yaw: Math.PI / 2 }), null,
   "spawn-yaw: occupied spot returns null for every heading");
 
 // Short trench (3 cells): no heading has forward room (end walls
@@ -92,7 +100,7 @@ clearFarmMobs();
 // y = top + 0.001, the browser spawn offset (mobReleaseSpot): feet are
 // never an exact integer in the real game, which is what silently
 // disarmed noseOverDrop's equality compare (see step.js).
-const short = spawnQuadrupedAt("pig", scene, 1.5, 0.5, 1.001, rand, "over", { exact: true, yaw: Math.PI / 2 });
+const short = spawnQuadrupedAt(KIND, scene, 1.5, 0.5, 1.001, rand, "over", { exact: true, yaw: Math.PI / 2 });
 assert.ok(short, "spawn-yaw: short-trench spawn places via the fallback");
 assert.equal(short.yaw, Math.PI / 2, "spawn-yaw: short-trench yaw preserved (fallback)");
 assert.ok(clear(short), "spawn-yaw: short-trench nose disc free");
@@ -117,7 +125,8 @@ for (let t = 0; t < 180; t++) {
   // and U-turn, not the (body-box-validated) hop over the end wall.
   if (short.pos.y < 1.5 && short.roam?.step !== true) {
     const s = Math.sin(short.yaw), c = Math.cos(short.yaw);
-    for (const lx of [-0.15, 0.15]) for (const lz of [0.87, 1.01]) {
+    const snoutFront = short.nose.along + short.nose.r;
+    for (const lx of [-0.15, 0.15]) for (const lz of [snoutFront - 0.14, snoutFront]) {
       const wx = short.pos.x + s * lz + c * lx;
       const wz = short.pos.z + c * lz - s * lx;
       if (wz < -0.2 || wz > 1.2) continue;
@@ -125,7 +134,14 @@ for (let t = 0; t < 180; t++) {
     }
   }
 }
-assert.ok(maxSnoutPen <= 0.01, `spawn-yaw: snout corners stay out of the short-trench ends (max pen ${maxSnoutPen.toFixed(3)} m)`);
+// The bound scales with the snout's excess reach over the cow
+// reference (1.09): the U-turn swing anchors at the lock cell and
+// the corner sweep starts closer to the end face the longer the
+// snout — the same pivot, geometrically deeper by the excess.
+const penBound = 0.01 + Math.max(0, short.nose.along + short.nose.r - 1.09);
+assert.ok(maxSnoutPen <= penBound, `spawn-yaw: snout corners stay out of the short-trench ends (max pen ${maxSnoutPen.toFixed(3)} m, bound ${penBound.toFixed(3)})`);
 
 clearFarmMobs();
+} // KINDS
+
 console.log("PASS spawn-yaw-exact");

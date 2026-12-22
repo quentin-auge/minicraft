@@ -14,6 +14,8 @@ import { spawnBurst } from "../fx/particles.js";
 import { END_PLATFORM_HALF, END_PLATFORM_TOP, END_RETURN_Z, setEndCleared } from "../world/end.js";
 import { MOON_MIN_Y } from "../world/moon.js";
 import { noteDragonKill } from "../world/tntunlock.js";
+import { applyDisplacementColor } from "./displacement-color.js";
+import { scaledHex, hexLum } from "./livestock.js";
 import { hash2 } from "../core/noise.js";
 
 // World seed for deterministic mob draws (spawn spots, phases, timers).
@@ -91,8 +93,22 @@ function dragonPalette(hit) {
   ];
 }
 
-function paintDragon(mob, palette) {
-  const colors = dragonPalette(palette);
+// Coat paint (?color=1, via paint.js setPaintTint): a tint replaces the
+// palette's hue — the base entry (the body coat) renders the tint
+// EXACTLY and every other entry renders it scaled by its luminance
+// relative to the base (lighter entries brighter, darker darker, so
+// the palette ordering survives the recolor), eyes stay fixed.
+// tintHex undefined keeps the current coat tint (hit repaints preserve
+// it); null restores the palette.
+function paintDragon(mob, palette, tintHex = undefined) {
+  mob._palette = palette;
+  const tint = tintHex === undefined ? (mob._coatTint ?? null) : tintHex;
+  mob._coatTint = tint;
+  let colors = dragonPalette(palette);
+  if (tint != null) {
+    const baseLum = hexLum(colors[0]) || 1;
+    colors = colors.map((c) => scaledHex(tint, Math.min(2.2, hexLum(c) / baseLum)));
+  }
   mob.materials.forEach((material, i) => {
     material.color.setHex(colors[i]);
     material.emissive.setHex(colors[i]);
@@ -218,18 +234,26 @@ function makeDragon() {
   };
   model.root.position.set(0, DRAGON_MIN_Y + 2, 0);
   paintDragon(mob, 1);
+  (model.root.userData ??= {}).setPaintTint = (hex) => paintDragon(mob, mob._palette ?? 1, hex);
   sceneRef.add(model.root);
   mob.homingUnregister = registerHomingTarget(mob);
   dragonRef = mob;
   return mob;
 }
 
+const ENDERMAN_BODY = 0x0c0a12;
 function makeEndermanModel() {
   const root = new THREE.Group();
   const eyesMat = new THREE.MeshBasicMaterial({ color: 0xb44cff });
+  // Per-mob coat material (cloned from the shared definition): the
+  // ?color=1 paint hook recolors THIS mob's coat only — eyes and the
+  // halo shell stay fixed. Null hex restores the natural black.
+  const bodyMat = endermanBodyMat ? endermanBodyMat.clone()
+    : makeMat(ENDERMAN_BODY, { emissive: 0x000000, roughness: 0.85, metalness: 0.05 });
+  (root.userData ??= {}).setPaintTint = (hex) => { bodyMat.color.setHex(hex ?? ENDERMAN_BODY); };
   const parts = [];
   const addPart = (parent, size, at, halo = true) => {
-    const body = box(parent, endermanBodyMat, size, at);
+    const body = box(parent, bodyMat, size, at);
     if (halo && endermanHaloMat) {
       const glow = box(parent, endermanHaloMat, size.map((v) => v * 1.14), at);
       glow.userData.halo = true;
@@ -250,7 +274,7 @@ function makeEndermanModel() {
   const armR = new THREE.Group(); armR.position.set(0.42, 1.95, 0); root.add(armR);
   addPart(armL, [0.16, 1.75, 0.16], [0, -0.9, 0]);
   addPart(armR, [0.16, 1.75, 0.16], [0, -0.9, 0]);
-  return { root, eyesMat, armL, armR, head, parts };
+  return { root, eyesMat, armL, armR, head, parts, bodyMat };
 }
 
 function makeEnderman(index) {
@@ -586,7 +610,7 @@ function aabbFreeIn(dimName, px, py, pz, hw, h) {
 }
 
 function ensureEndermanMats() {
-  if (!endermanBodyMat) endermanBodyMat = makeMat(0x0c0a12, { emissive: 0x000000, roughness: 0.85, metalness: 0.05 });
+  if (!endermanBodyMat) endermanBodyMat = makeMat(ENDERMAN_BODY, { emissive: 0x000000, roughness: 0.85, metalness: 0.05 });
   if (!endermanHaloMat) endermanHaloMat = new THREE.MeshBasicMaterial({ color: 0x8b32c7, transparent: true, opacity: 0.22, side: THREE.BackSide, fog: false, depthWrite: false, blending: THREE.AdditiveBlending });
 }
 
@@ -837,6 +861,11 @@ export function tickEndMobs(dt, camera, dimName = null, ctx = null) {
     // statues from the countdown start to the landing stamp).
     if (isCarried(mob) || mob._riding) continue;
     mobType(mob.type)?.tick?.(mob, dt, camera, ctx);
+    // Displacement coat paint (?color=1): end kinds never enter the
+    // farm modes today (mode resolves null/air), but the hook is wired
+    // like every kind so style precedence (green > mode) and any
+    // future mode reach them with no new code.
+    applyDisplacementColor(mob);
   }
 }
 

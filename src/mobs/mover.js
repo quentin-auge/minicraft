@@ -16,7 +16,7 @@ import {
 import { FARM_WALK_DIVISOR } from "./livestock.js";
 import {
   PROBE_DIST, normYaw, yawDiff, stepVec, cellCenter, oppositeWind, snapCardinal, snapWind8, snap8,
-  CARDINALS, WINDS8, classifyExits, updateLane, laneTunneled, isTwoWideMouth, mouthKey,
+  CARDINALS, WINDS8, classifyExits, updateLane, junctionOptions, laneTunneled, segmentTunneled, isTwoWideMouth, mouthKey,
   ENTRY_COOL_T, LEAVE_FRESH_T, mobHeadsToCooledMouth, insideCooledMouth,
 } from "./corridor.js";
 import { entryTick, passageTick, ENTRY_DOCK_R } from "./entry.js";
@@ -31,15 +31,15 @@ import { mobCanFloat } from "./registry.js";
 import { targetKind } from "./targets.js";
 import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
-import { navTick, navShadow, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, navUnstick, plannedFallLanding, navAheadCell, navEntryCell, navGoalPoint, navCurrentCell } from "./nav.js";
-import { offerLevelChange, isStepCommit, stepBeforeTakeoff, driveLockedStair, updateStepVia, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, cornerCycleBlocked, STEP_ENCOUNTER_TURN } from "./stairs.js";
+import { navTick, navShadow, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, NAV_PLAN_DOT, navUnstick, plannedFallLanding, navAheadCell, navEntryCell, navGoalPoint, navCurrentCell } from "./nav.js";
+import { offerLevelChange, isStepCommit, installStepCommit, stepBeforeTakeoff, driveLockedStair, updateStepVia, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, cornerCycleBlocked, scanStepAll, STEP_ENCOUNTER_TURN } from "./stairs.js";
 import { queryMobGrid, buildMobGrid } from "./grid.js";
 import {
   aabbIntersectsSolid, noseHitsSolid, noseOverDrop, hasSupport,
   liquidSurface, footingOk, footingOkAt, groundBelow, headroomOk,
   makeCellFree, makeCellSolid, makeStepOk, descendOk, turnTo,
   moveClamped, moveVector, driveToward, dropLane, stepVertical,
-  mobFloatDrive, shoreExitTarget, stepShoreHop, floatLevelAt, floatEntryOkAt, waterSurfaceTopAt, centerHeadroom, commitStanceCellY, datumCellAt, effStepUp, resolveSupport,
+  mobFloatDrive, shoreExitTarget, shoreHopFromCell, stepShoreHop, frontPointDist, frontReachOf, PRESSED_FRONT_EPS, rigidGateApplies, floatLevelAt, floatEntryOkAt, waterSurfaceTopAt, centerHeadroom, commitStanceCellY, datumCellAt, effStepUp, resolveSupport,
   SERVO_STEP, VIRTUAL_W, NO_EXPIRY, slideDeflect, segmentWalkable, groundStepOk, TURN_RATE, governStride,
   outerCornerPass, lipGraze,
 } from "./step.js";
@@ -1053,8 +1053,7 @@ function applyPassRamp(mob, dt, supported, floating) {
   if (windowHeld) want = PASS_OFF;
   else if (pre) {
     const d = mob._passPreD ?? ARM_HIT;
-    const armHit = mob._passArmHit ?? ARM_HIT;
-    want = PASS_OFF * Math.min(1, Math.max(0, (armHit - d) / (armHit - PRE_FULL)));
+    want = PASS_OFF * Math.min(1, Math.max(0, (ARM_HIT - d) / (ARM_HIT - PRE_FULL)));
     if (mob._passHug === true && d <= PRE_FULL + 0.5) want = Math.max(want, PASS_HUG);
   }
   const mag = validPassMag(mob, supported, floating, side, want);
@@ -1144,11 +1143,8 @@ function passAnticipate(mob, dt, peers) {
     // Files and formations never anticipate: same-direction courses own
     // their pacing, not a passing offset.
     if (!yawConv && !laneConv) continue;
-    // Arm range is the commit range: the offset ramps fully inside
-    // it — scaled by the pair's nose reach over the cow reference
-    // (2.18): two long snouts touch before the fixed range arms.
-    const armHit = ARM_HIT + Math.max(0, mob.nose.along + mob.nose.r + o.nose.along + o.nose.r - 2.18);
-    if (d2 > armHit * armHit) continue;
+    // Arm range is the commit range: the offset ramps fully inside it.
+    if (d2 > ARM_HIT * ARM_HIT) continue;
     const along = dx * ax + dz * az;
     if (along < -0.5) continue;
     // Wide lateral gate: corner meetings converge far off-axis (the
@@ -1177,7 +1173,6 @@ function passAnticipate(mob, dt, peers) {
   if (!anticipateConnected(mob, best.peer)) return;
   mob._passPreT = 0.5;
   mob._passPreD = best.d;
-  mob._passArmHit = ARM_HIT + Math.max(0, mob.nose.along + mob.nose.r + best.peer.nose.along + best.peer.nose.r - 2.18);
   mob._passPrePeer = best.peer;
   if (!mob._passSide) mob._passSide = 1;
   // Turn meeting: hug the wall early; open corridor: hover mid. Blends,
@@ -1194,7 +1189,7 @@ function passAnticipate(mob, dt, peers) {
 function dropPassing(mob, hard = false) {
   mob._passT = 0; mob._passAge = 0; mob._passPeer = null;
   mob._passNull = 0; mob._passStill = 0; mob._passOver = 0;
-  mob._passPreT = 0; mob._passPrePeer = null; mob._passHug = false; mob._passArmHit = null;
+  mob._passPreT = 0; mob._passPrePeer = null; mob._passHug = false;
   if (mob._lineOff) {
     if (hard) { mob._lineOff = 0; mob._passSide = 0; }
     mob._passSettle = PASS_SETTLE_T;
@@ -1432,6 +1427,9 @@ function wrapStepOk(mob, stepOk) {
 // cruise, junction blend, dead-end seek). Sense, engage, and the lane
 // drives run in order; each drive owns its motion.
 export function servoTick(mob, dt, supported, floating, rand = Math.random, pickTarget = null, peerGate = null, peers = null, turnGate = null) {
+  mob._hopLandT = Math.max(0, (mob._hopLandT ?? 0) - dt);
+  mob._hopDirT = Math.max(0, (mob._hopDirT ?? 0) - dt);
+  mob._hopConsumedT = Math.max(0, (mob._hopConsumedT ?? 0) - dt);
   if (!supported || (floating && !mobCanFloat(mob))) { mob.lane = null; return false; }
   // R2 upkeep first: the latched line below biases this very tick's pull.
   if (mob._onewide?.closed) mob.followLine = null;
@@ -1448,7 +1446,34 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // read as a 1-wide passage (the drop edges are walls), so a rail
   // would engage there — cardinally, around the void corner — and take
   // the drive over the locked segment.
-  if (!mob.lane && driveLockedStair(mob)) return false;
+  // Fresh touchdown on a true 1-wide cell under a locked stair commit
+  // whose next hop the shore validator refuses from this cell (a
+  // casquette over the takeoff strip blocks the arc the cell-level
+  // scan/planner believed in): the rail owns the landing, not the
+  // stale commit — skip the deferral below this once so the sense
+  // engages the corridor lane; the commit itself is left in place and
+  // resumes the moment the lane releases. Without the handover the
+  // deferral keeps the servo out entirely and the commit drive grinds
+  // the wall until its stall release / nav watchdog gives up. A
+  // validating hop (the ordinary chain) keeps the deferral untouched.
+  let stairDefer = !mob.lane && driveLockedStair(mob);
+  if (stairDefer && (mob._hopLandT ?? 0) > 0 && mob._onewide && !mob._onewide.seamOnly) {
+    const c = mob.roam;
+    const cYaw = c.stepYaw ?? c.heading ?? mob.yaw;
+    const ocx = mob._onewide.cell?.[0] ?? Math.floor(mob.pos.x);
+    const ocz = mob._onewide.cell?.[1] ?? Math.floor(mob.pos.z);
+    const corridor = [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => mob._onewide.cells.flatAt(ocx + dx, ocz + dz));
+    // A consumed landing target (the commit's own slot, within a
+    // metre) hands over unconditionally: the chain past this tread
+    // may or may not validate, but the corridor handover must win
+    // the first tick — after the arrival decides, the wander target
+    // erases the consumed tell and the lane follows the wander.
+    const tgtNear = false;
+    if (corridor && !shoreHopFromCell(mob, Math.sin(cYaw), Math.cos(cYaw), Math.floor(mob.pos.x), Math.floor(mob.pos.z))) {
+      stairDefer = false;
+    }
+  }
+  if (stairDefer) return false;
   // Pending guided slide: an entry commit riding its touch line erects the
   // hole-ward touch as soon as the nose meets the wall — no drop to a free
   // commit, no pivot toward the mouth.
@@ -1461,7 +1486,137 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // axis, not whichever wind its transient yaw happens to favour
   // (the diagonal zigzag failure: yaw mid-turn reads NE nearest and
   // re-engages against the plan, the veto cycles, the nav is lost).
-  const refYaw = mob.nav?.plan ? Math.atan2(mob.nav.plan.x, mob.nav.plan.z) : mob.yaw;
+  // Fresh hop touchdown inside a 1-wide member: pre-engage toward the
+  // target bearing, not the landing yaw — a hop into a lateral tunnel
+  // mouth lands facing the hop direction, and the way on is the tunnel
+  // axis toward the target (turn and go 1-wide), never back out along
+  // the facing. Scoped to the touchdown window (step.js stamps it).
+  let landBearing = null;
+  let landTargetNear = false;
+  if ((mob._hopLandT ?? 0) > 0 && mob._onewide && mob.target) {
+    const bdx = mob.target.x - mob.pos.x, bdz = mob.target.z - mob.pos.z;
+    const bd2 = bdx * bdx + bdz * bdz;
+    if (bd2 > 0.09) landBearing = Math.atan2(bdx, bdz);
+  }
+  // Target-near read for the junction preference below: scoped to
+  // the hop direction's own (longer) window so a slow pivot to the
+  // junction cell still counts, without extending landBearing's
+  // pre-engage window (rugged ridges hop too often for that).
+  if ((mob._hopDirT ?? 0) > 0 && mob._onewide) {
+    if (!mob.target) landTargetNear = true;
+    else {
+      const bdx2 = mob.target.x - mob.pos.x, bdz2 = mob.target.z - mob.pos.z;
+      landTargetNear = bdx2 * bdx2 + bdz2 * bdz2 < 1.0;
+    }
+  }
+  // Plan-perpendicular corridor: the plan wants a move this cell cannot
+  // execute (no open aligned with it, and the shore validator refuses
+  // the plan hop from the cell's canonical takeoff pose — a roof
+  // casquette over the takeoff strip blocks the arc the planner's cell
+  // graph believes in). Every lane the corridor offers is then
+  // perpendicular to the plan, so the plan veto below would drop each
+  // engage the tick it forms and reset the stall clocks — the mob
+  // grinds the wall until the nav watchdog gives up (~3 s). Instead
+  // the corridor owns the mob until the plan move validates again
+  // (the uncovered strip end): the reference heading and the junction
+  // preference follow the corridor run toward the end whose plan hop
+  // validates, and the veto stands down for this member lane. Scoped
+  // to true 1-wide members (never seam-latent traffic, never touches).
+  let planCorridor = false;
+  let planCorrYaw = null;
+  // Corridor run scoring, shared by the plan-perpendicular corridor
+  // below and the fresh-touchdown handover: among flat opens, the run
+  // whose end cell validates a hop toward `dir` (the uncovered strip
+  // end) outranks a longer blind run; fresh engages measure the full
+  // strip, cruising lanes only the junction horizon.
+  const corridorRunYaw = (candOpens, dir, fresh) => {
+    const pcx2 = Math.floor(mob.pos.x), pcz2 = Math.floor(mob.pos.z);
+    const cands = [];
+    for (const o of candOpens) {
+      const [odx, odz] = stepVec(o);
+      if (!sense.cellFree(pcx2 + odx, pcz2 + odz)) continue;
+      let run = 0;
+      const cap = fresh ? 40 : 8;
+      for (let s = 1; s <= cap; s++) { if (!sense.cellFree(pcx2 + odx * s, pcz2 + odz * s)) break; run++; }
+      cands.push({ o, run, ex: pcx2 + odx * run, ez: pcz2 + odz * run });
+    }
+    let pool = cands;
+    if (fresh && cands.length > 1) {
+      // dir null (touchdown scoring): the exit hop at a run end is
+      // PERPENDICULAR to the run (off the strip side), not along the
+      // landing hop's direction — a diagonal continuation clips the
+      // casquette corner the pure sideways hop clears. An end counts
+      // only if a perpendicular hop climbs from it.
+      const valid = cands.filter((c) => {
+        if (dir) return shoreHopFromCell(mob, dir.x, dir.z, c.ex, c.ez);
+        const here = commitStanceCellY(mob);
+        return [c.o + Math.PI / 2, c.o - Math.PI / 2].some((py) => {
+          const [px, pz] = stepVec(py);
+          const lvl = datumCellAt(mob, c.ex + px + 0.5, c.ez + pz + 0.5);
+          return lvl != null && here != null && lvl > here
+            && shoreHopFromCell(mob, px, pz, c.ex, c.ez);
+        });
+      });
+      if (valid.length) pool = valid;
+    }
+    let best = null, bestRun = -1;
+    for (const c of pool) {
+      if (c.run > bestRun) { bestRun = c.run; best = c.o; }
+    }
+    return best;
+  };
+  if (mob.nav?.plan && mob._onewide && !mob._onewide.seamOnly && sense.opens.length) {
+    const plan = mob.nav.plan;
+    const aligned = sense.opens.some((o) => {
+      const [ox, oz] = stepVec(o);
+      const l = Math.hypot(ox, oz) || 1;
+      return (ox * plan.x + oz * plan.z) / l >= NAV_PLAN_DOT;
+    });
+    const pcx = Math.floor(mob.pos.x), pcz = Math.floor(mob.pos.z);
+    if (!aligned && !shoreHopFromCell(mob, plan.x, plan.z, pcx, pcz)) {
+      planCorridor = true;
+      const candOpens = mob.lane ? junctionOptions(sense.opens, mob.lane.entry) : sense.opens;
+      planCorrYaw = corridorRunYaw(candOpens, plan, !mob.lane);
+    }
+  }
+  const landRefYaw = (mob._hopLandT ?? 0) > 0 && mob._hopDirYaw != null ? mob._hopDirYaw : null;
+  // Fresh touchdown with its target already consumed (the landing
+  // cell was the goal): the way on is the corridor run whose end
+  // validates the hop direction — scoring by proximity to the hop
+  // yaw picks whichever end the landing drift leaned toward (a
+  // covered dead end) over the open end one cell further. Iso the
+  // plan-perpendicular corridor above, without a plan.
+  let touchRunYaw = null;
+  // Scoped to walled corridors (a raised flank cell beside the
+  // landing cell): on open rugged ridges every hop touchdown is a
+  // member-cell landing and this scoring would re-aim the mob along
+  // the ridge for the whole hop window (the landBearing pacing trap).
+  const flankRaised = (() => {
+    const hereY = commitStanceCellY(mob);
+    if (hereY == null) return false;
+    const fcx = Math.floor(mob.pos.x), fcz = Math.floor(mob.pos.z);
+    return [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => {
+      const lvl = datumCellAt(mob, fcx + dx + 0.5, fcz + dz + 0.5);
+      return lvl != null && lvl > hereY;
+    });
+  })();
+  if (!mob.nav?.plan && !mob.lane && supported && flankRaised && (mob._hopDirT ?? 0) > 0 && mob._hopDirYaw != null
+    && mob._onewide && !mob._onewide.seamOnly && (landTargetNear || (mob._hopConsumedT ?? 0) > 0) && sense.opens.length) {
+    touchRunYaw = corridorRunYaw(sense.opens, null, true);
+    // Walled-corridor scope: the scored run must itself read tunneled
+    // (neither flank fully open) — rugged ridge touchdowns are member
+    // landings too, and scoring them re-aims the mob along the ridge
+    // for the whole hop window (the pacing trap).
+    if (touchRunYaw != null && !segmentTunneled(mob.pos.x, mob.pos.z, touchRunYaw, sense.cellFree)) touchRunYaw = null;
+    // Persist for junction re-picks while the touchdown window is
+    // fresh: once the lane engages, the fresh-only scoring above
+    // stops, and a random draw could still flip the axis at the
+    // landing cell's lock expiry.
+    if (touchRunYaw != null) { mob._touchRunYaw = touchRunYaw; mob._touchRunCell = [Math.floor(mob.pos.x), Math.floor(mob.pos.z)]; }
+  }
+  if ((mob._hopDirT ?? 0) <= 0) { mob._touchRunYaw = null; mob._touchRunCell = null; }
+  const touchStamp = mob._touchRunYaw != null && mob._touchRunCell && mob._touchRunCell[0] === Math.floor(mob.pos.x) && mob._touchRunCell[1] === Math.floor(mob.pos.z) ? mob._touchRunYaw : null;
+  const refYaw = mob.nav?.plan ? (planCorridor && planCorrYaw != null ? planCorrYaw : Math.atan2(mob.nav.plan.x, mob.nav.plan.z)) : (touchRunYaw ?? touchStamp ?? landBearing ?? landRefYaw ?? mob.yaw);
   const nearestOpenOf = (s, ref = refYaw) => s.opens.length
     ? s.opens.reduce((a, b) => yawDiff(a, ref) < yawDiff(b, ref) ? a : b) : null;
   // Seam membership is LATENT for cardinal traffic: a seam-only member
@@ -1562,6 +1717,40 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // and cardinal traffic across a surface corner never randomizes onto
   // the seam. Elsewhere (plain rail cells) the ordinary draw stands.
   let junctionPref = mob.nav?.plan ?? null;
+  if (planCorridor && planCorrYaw != null) {
+    const [cpx, cpz] = stepVec(planCorrYaw);
+    const cl = Math.hypot(cpx, cpz) || 1;
+    junctionPref = { x: cpx / cl, z: cpz / cl };
+  }
+  if (!junctionPref && (touchRunYaw ?? touchStamp) != null) {
+    const [tpx, tpz] = stepVec(touchRunYaw ?? touchStamp);
+    const tl = Math.hypot(tpx, tpz) || 1;
+    junctionPref = { x: tpx / tl, z: tpz / tl };
+  }
+  // Fresh touchdown with its target already consumed (the landing
+  // cell was the goal): the way on is the tunnel continuation, not
+  // the hop direction ground into by the lock — pick the junction
+  // open with the longest datum run (the through-tunnel over the
+  // dead-end stub back past the mouth) instead of the random draw
+  // that strands a perpendicular landing facing the tunnel wall.
+  if (!junctionPref && (mob._hopDirT ?? 0) > 0 && mob._hopDirYaw != null && mob.lane && (landTargetNear || (mob._hopConsumedT ?? 0) > 0)) {
+    const opts = junctionOptions(sense.opens, mob.lane.entry);
+    let best = null, bestRun = -1;
+    for (const o of opts) {
+      const [odx, odz] = stepVec(o);
+      let run = 0;
+      for (let s = 1; s <= 40; s++) { if (!sense.cellFree(cx + odx * s, cz + odz * s)) break; run++; }
+      if (run > bestRun) { bestRun = run; best = o; }
+    }
+    if (best != null && bestRun > 0) {
+      const [bx2, bz2] = stepVec(best);
+      const l2 = Math.hypot(bx2, bz2) || 1;
+      junctionPref = { x: bx2 / l2, z: bz2 / l2 };
+    }
+  }
+  if (!junctionPref && landBearing != null) {
+    junctionPref = { x: Math.sin(landBearing), z: Math.cos(landBearing) };
+  }
   if (!junctionPref && mob._onewide?.atSeam && mob.lane) {
     const [px2, pz2] = stepVec(mob.lane.axis);
     // A diagonal lane at a seam cell with a live target turns toward
@@ -1576,6 +1765,42 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
     if (!junctionPref) {
       const l = Math.hypot(px2, pz2) || 1;
       junctionPref = { x: px2 / l, z: pz2 / l };
+    }
+  }
+  // Corridor-end exit, iso the plan-hop yield above: at the last flat
+  // cell of the lane's run, a perpendicular climb that validates from
+  // here (shoreHopFromCell toward a higher datum cell) is the way on —
+  // the lane yields instead of dead-end U-turning back up the strip,
+  // and the scan/dock owns the hop next tick (yellow installs it,
+  // nav docks it). Mid-run the forward cell reads flat and nothing
+  // yields; true tunnel dead ends offer no validating perpendicular.
+  if (mob.lane && mob._onewide && !mob._onewide.seamOnly && mob.followLine?.touch !== true) {
+    const [lax2, laz2] = stepVec(mob.lane.axis);
+    // Scoped to drop-off ends (the forward read opens over the edge
+    // while no flat cell continues): a walled dead end keeps its
+    // ordinary U-turn — the perpendicular hop there is a shortcut
+    // that delays the pocket/gridlock exits the lane already owns.
+    if (!sense.cellFree(cx + lax2, cz + laz2) && sense.opens.some((o) => yawDiff(o, mob.lane.axis) < 1e-6)) {
+      const hereY = commitStanceCellY(mob);
+      let perp = null;
+      for (const py of [mob.lane.axis + Math.PI / 2, mob.lane.axis - Math.PI / 2]) {
+        const [px2, pz2] = stepVec(py);
+        const lvl = datumCellAt(mob, cx + px2 + 0.5, cz + pz2 + 0.5);
+        if (lvl != null && hereY != null && lvl > hereY
+          && shoreHopFromCell(mob, px2, pz2, cx, cz)) { perp = { py, px: px2, pz: pz2, lvl }; break; }
+      }
+      if (perp) {
+        // No plan: hand the hop to the yellow dock as a fabricated step
+        // commit on the landing cell — alignment, stance shuffle/probe
+        // and install are the ordinary step machinery, iso a scan take.
+        // With a plan the lane simply yields and the nav dock owns it.
+        if (!mob.nav?.plan) {
+          installStepCommit(mob, { x: cx + perp.px + 0.5, z: cz + perp.pz + 0.5, y: perp.lvl, cx: cx + perp.px, cz: cz + perp.pz, yaw: perp.py, sign: 1 }, perp.py);
+        } else {
+          dropLane(mob);
+        }
+        return false;
+      }
     }
   }
   const res = turning
@@ -1777,6 +2002,15 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
     // liquid-faced ride never turns: drop and re-decide instead.
     if (touchRide && mob.followLine?.liquidFace === true) return releaseLiquidRide(mob);
     const inner = touchRide ? innerTurn(mob, prevAxis, supported, floating) : null;
+    // The dead-end flip is a lane take like any other: the plan veto
+    // (and its corridor stand-down) judges it here, since seekDeadEnd
+    // returns before the last-word veto below — at a strip end whose
+    // plan hop now validates, the flip would otherwise bounce the mob
+    // back up the corridor forever instead of handing over to the plan.
+    if (inner == null && !planCorridor && planVetoesRail(mob, mob.lane?.axis)) {
+      dropRail(mob);
+      return false;
+    }
     if (inner == null) return seekDeadEnd(mob, dt, supported, floating, peers, rand);
     mob.lane = { axis: inner.axis, entry: oppositeWind(inner.axis), lockX: cx, lockZ: cz };
     if (inner.anchorPt) {
@@ -1964,8 +2198,10 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // Plan priority (last word): a rail that runs against the planned line
   // is dropped — the plan's steering owns the mob. A rail that agrees
   // with the plan stays: in a 1-wide corridor, riding the wall IS the
-  // path.
-  if (planVetoesRail(mob, mob.lane?.axis)) {
+  // path. The plan-perpendicular corridor above is the one stand-down:
+  // the plan move itself does not validate from this cell, so dropping
+  // the corridor lane only re-forms it next tick.
+  if (planVetoesRail(mob, mob.lane?.axis) && !(planCorridor && mob.followLine?.touch !== true)) {
     dropRail(mob);
     return false;
   }
@@ -2041,31 +2277,7 @@ function senseLane(mob, supported, floating) {
     ? (bx, bz) => (v.side * ((v.latIsX ? bx : bz) + 0.5 - v.V) > 0 ? false : cellFreeReal(bx, bz))
     : cellFreeReal;
   const closed = onewideSense(mob);
-  // Axis probes read the disc at the probe point (radius nose.r):
-  // shift the axis candidates out by the snout's excess along over
-  // the legacy 1.0 m probe (plus one tick's travel, the sense-to-
-  // drive latency) so a long snout's front — not its centre disc —
-  // trips the blocked reading. Short snouts keep the legacy probe
-  // bit-identical; lateral probes are unchanged. The shift never
-  // leaps a drop: when the legacy candidate stands over void or a
-  // lower tread (a pit mouth), the legacy reading stands — shifting
-  // past a 1-cell pit would read the far bank as walkable mirage.
-  // Nor does it apply with a turn ahead (corners/junctions keep the
-  // legacy cell-boundary flip, like the nose splice below).
-  const axisExtra = Math.max(0, mob.nose.along + mob.speed * SERVO_STEP - PROBE_DIST);
-  const axisShiftOk = axisExtra > 0 && !hasTurnAhead(mob, axisProbe);
-  const pointFreeAxis = axisShiftOk
-    ? (nx, nz, dirYaw) => {
-        if (yawDiff(dirYaw, axisProbe) < 1e-6 || yawDiff(dirYaw, oppositeWind(axisProbe)) < 1e-6) {
-          const g = groundBelow(nx, mob.pos.y + 1, nz);
-          if (g == null || Math.abs(g - mob.pos.y) > 0.05) return pointFree(nx, nz, dirYaw);
-          const [dx, dz] = stepVec(dirYaw);
-          return pointFree(nx + dx * axisExtra, nz + dz * axisExtra, dirYaw);
-        }
-        return pointFree(nx, nz, dirYaw);
-      }
-    : pointFree;
-  const opens = closed ? [...closed.opens] : classifyExits(mob.pos.x, mob.pos.z, axisProbe, pointFreeAxis, cellFree);
+  const opens = closed ? [...closed.opens] : classifyExits(mob.pos.x, mob.pos.z, axisProbe, pointFree, cellFree);
   // Diagonal rail edges (open rails; closed rails sense them in
   // onewideSense): a gated diagonal neighbour the body fits onto joins
   // the opens alongside the cardinal classification above.
@@ -2089,18 +2301,9 @@ function senseLane(mob, supported, floating) {
       if (pointFree(cx + 0.5 + dx, cz + 0.5 + dz, d)) opens.push(d);
     }
   }
-  if (mob.lane && yawDiff(mob.yaw, mob.lane.axis) < 0.1 && !hasTurnAhead(mob, axisProbe)) {
+  if (closed && mob.lane && yawDiff(mob.yaw, mob.lane.axis) < 0.1 && !hasTurnAhead(mob, axisProbe)) {
     const [fx, fz] = stepVec(axisProbe);
-    const px = mob.pos.x + fx * mob.speed * SERVO_STEP, pz = mob.pos.z + fz * mob.speed * SERVO_STEP;
-    // Solid wall ahead (noseBlockedAt, closed rails only — the
-    // historical gate) or the nose column finds void past the lip
-    // (any rail): both end the lane here — body-only cruise probes
-    // would carry a long snout over the void while still "settled"
-    // on the lane. A wall rise under the snout is NOT the void case:
-    // open rails keep the cell-boundary flip for those, so the last
-    // lane cell before a wall stays enterable (zigzag/stub ends).
-    const noseVoid = groundBelow(px + fx * mob.nose.along, mob.pos.y + 1, pz + fz * mob.nose.along) == null;
-    if ((closed && noseBlockedAt(mob, px, pz, axisProbe)) || noseVoid) {
+    if (noseBlockedAt(mob, mob.pos.x + fx * mob.speed * SERVO_STEP, mob.pos.z + fz * mob.speed * SERVO_STEP, axisProbe)) {
       const i = opens.findIndex(d => yawDiff(d, axisProbe) < 1e-6);
       if (i >= 0) opens.splice(i, 1);
     }
@@ -2176,9 +2379,17 @@ function tipSwimsFree(mob, supported, floating, dt, peers, grid) {
 // current phase target cell (approach or slot) — a neighbouring wall top
 // is refused, never hopped onto. Step flights and nav climbs keep their
 // own landings.
-function installShoreHop(mob, dx, dz, opts = {}) {
-  const hop = shoreExitTarget(mob, dx, dz, opts);
+function installShoreHop(mob, dx, dz, targetY = null, exactTarget = false, requireWayOn = true) {
+  const hop = shoreExitTarget(mob, dx, dz, { targetY, exactTarget, requireWayOn });
   if (!hop) return false;
+  // Nav takes a real travelling arc only (the yellow dock's jump):
+  // a descriptor with no horizontal travel reads as a wall to the
+  // planner — the edge is refused and the plan re-decides instead of
+  // riding a vertical column. The one exception is the through-door
+  // rise (throughRise: lidded door, floor beyond — gain tread level
+  // at the lip, walk in level); pocket entries ride the horizontal
+  // profile arc like every other climb.
+  if (mob.nav && hop.toX === hop.fromX && hop.toZ === hop.fromZ && !hop.throughRise) return false;
   const et = mob.roam?.entry === true && mob.nav == null && !isStepCommit(mob) ? mob.roam.target : null;
   if (et != null && (Math.floor(hop.toX) !== Math.floor(et.x) || Math.floor(hop.toZ) !== Math.floor(et.z))) return false;
   // A hop never lands on the mob's own target when the kind keeps bodies
@@ -2299,9 +2510,9 @@ function liquidExitHeading(mob, goalYaw, angleW) {
 }
 
 // Hop distance toward yaw when a validated shore stands there, else null.
-// Regime exit planning: the perch opt-out applies (a pillar top under a
-// lid is never a planned exit — see shoreExitTarget opts).
 function shoreHopDist(mob, yaw) {
+  // Regime exit planning: the perch opt-out applies (a pillar top under a
+  // lid is never a planned exit — see shoreExitTarget opts).
   const hop = shoreExitTarget(mob, Math.sin(yaw), Math.cos(yaw), { requireWayOn: true });
   return hop ? Math.hypot(hop.toX - mob.pos.x, hop.toZ - mob.pos.z) : null;
 }
@@ -2462,14 +2673,9 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
     // stop-turn-stop hesitation at the column face. A free entry keeps
     // the dry gate + gated turn: shaft metering orders the crowd.
     const planned = !!mob.nav;
-    // Soft nose on both enter drives: the disc checks the far bank
-    // of a 1-wide column before the footprint wets (a long snout
-    // reaches it first) and would stall the walk-in short of the
-    // commitment that lets buoyancy take over — over the column
-    // water the soft probe reads the drop, not a wall.
     driveToward(mob, dt, yawGoal,
-      planned ? () => makeLiquidStep(mob.yaw, true)
-        : () => makeStepOk(mob, supported, floating, mob.nose.along, mob.yaw, 0, 0, true),
+      planned ? () => makeLiquidStep()
+        : () => makeStepOk(mob, supported, floating, mob.nose.along, mob.yaw),
       moveVector, { turnOk: turnGate, curve: planned });
     if (floating && ride != null && mob.pos.y >= ride - 0.15) {
       liq.phase = "float";
@@ -2571,7 +2777,7 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // Regime exit: the perch opt-out applies (no hop onto a pillar top).
   if (noseBlocked && Math.abs(normYaw(mob.yawTarget - mob.yaw)) <= INTENT_ALIGN_TOL
     && !fallSuppressed
-    && installShoreHop(mob, hopDx, hopDz, { requireWayOn: true })) {
+    && installShoreHop(mob, hopDx, hopDz, null, false, true)) {
     mob._transPrev = null;
     mob._transDecision = null;
     return;
@@ -2745,7 +2951,12 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   const a = liq.still;
   const left = a != null && Math.hypot(mob.pos.x - a.x, mob.pos.z - a.z) > LIQUID_STILL_R;
   if (left) liq.fails = 0;
-  if (!liq.exitOpen || a == null || left) {
+  // A blocked exit bearing only disarms the ladder while a peer above
+  // actually caps the rise (queued behind traffic, not stuck): nose
+  // against a jamb with no cap overhead is a wall problem the stall
+  // re-plan exists to solve — letting it reset the anchor every tick
+  // deadlocks the pair (capped below, blocked ahead).
+  if ((!liq.exitOpen && mob._liquidCapY != null) || a == null || left) {
     liq.still = { x: mob.pos.x, z: mob.pos.z, t: liq.t };
   } else if (liq.t - a.t >= LIQUID_STILL_T) {
     liq.still = null;
@@ -2883,7 +3094,7 @@ function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
         const chx = Math.sin(mob.yaw), chz = Math.cos(mob.yaw);
         const blocked = !makeStepOk(mob, true, true, mob.nose.along, mob.yaw)(
           mob.pos.x + chx * (mob.hw + 0.15), mob.pos.z + chz * (mob.hw + 0.15));
-        if (blocked && installShoreHop(mob, chx, chz)) {
+        if (blocked && installShoreHop(mob, chx, chz, null, false, false)) {
           mob.lane = null;
           mob.stuckT = 0;
           return true;
@@ -3277,6 +3488,9 @@ function hasTurnAhead(mob, forward) {
   // standable (legacy free) but is no turn to walk into at datum level —
   // counting it disarmed the dead-end nose gate in trenches, so the seek
   // walked the mob body-first into the end wall (nose disc buried).
+  // No membership cache (a lane preset before any classifier tick):
+  // read the same flat topology directly — a step-up side wall is no
+  // turn to walk into, member or not.
   const cellFree = mob._onewide ? (x, z) => mob._onewide.cells.flatAt(x, z) : makeCellFree(mob);
   const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
   for (let i = 0; i < CARDINALS.length; i++) {
@@ -4357,6 +4571,23 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   mob.hopCd = Math.max(0, (mob.hopCd ?? 0) - dt);
   mob._liquidRearmT = Math.max(0, (mob._liquidRearmT ?? 0) - dt);
   if (supported && !floating) mob.fallFrom = mob.pos.y;
+  // Embedded body (spawn overlap, growth/blast crush): no stepper can
+  // walk out of rock with exact probes — every destination still
+  // overlaps the wall. Depenetrate facing-first before any drive arms,
+  // liquid regime or not (the liquid drive re-checks inside its tick);
+  // the gate reads the graze-shrunk body, so poses the drives legally
+  // graze through never trigger it. Still embedded after the attempt:
+  // hold this tick instead of grinding every drive into the wall.
+  if (!mob.liquid && aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z,
+    Math.max(0.05, mob.hw - WALL_ALLOW), liquidGrazeHeight(mob.h))) {
+    if (!unwedgeLiquidBody(mob)) {
+      if (_top) clearTick();
+      return;
+    }
+    ({ surface, floating, floatDrive, supported } = resolveSupport(mob));
+    mob._wasFloating = floating;
+    if (supported && !floating) mob.fallFrom = mob.pos.y;
+  }
   // Liquid-column regime (liquidcolumn.js): armed only when a float-capable
   // mob intersects liquid on its path — body overlap, or the nose probe
   // ahead facing it. Dry commits never arm it and never see it; while
@@ -4397,12 +4628,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     // plan's own oblique entry) carries no lane constraint.
     const eIdxPre = entryCell && mob.nav ? mob.nav.path.indexOf(entryCell) : -1;
     const entryPred = eIdxPre > 0 ? mob.nav.path[eIdxPre - 1] : null;
-    // Tolerance grows by the snout's excess reach over the cow
-    // reference (1.09) for the same reason as the wet-arm overlap
-    // below: the long nose slows the approach before the turn, so
-    // the centre crosses the column face further off-axis — the
-    // cone probe still touches the target column head-on.
-    const ENTRY_LANE_TOL = 0.35 + Math.max(0, mob.nose.along + mob.nose.r - 1.09);
+    const ENTRY_LANE_TOL = 0.35;
     let laneOk = true;
     if (entryCell && entryPred) {
       if (entryPred.x === entryCell.x && entryPred.z !== entryCell.z) {
@@ -4589,6 +4815,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   let dockFace = null;
   const navClimb = mob.nav != null && mob.roam?.entry !== true && !isStepCommit(mob);
   mob._climbDock = false;
+  mob._dockFace = null;
   updateStepVia(mob);
   if (dockCommit && mob.roam?.target && !mob.hop && (navClimb || stepUp || (mob.hopCd ?? 0) <= 0)
     && !frozen && !escaping && (mob.liquid == null || stepUp)) {
@@ -4630,8 +4857,29 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
       } else {
         // No imminent sequential rise (the next rise bends away past a
         // flat palier): the plan drive walks the mob to the edge first,
-        // the dock only engages on the sequential/off-path rise.
-        dockReady = false;
+        // the dock only engages on the sequential/off-path rise. One
+        // exception, the yellow scan as slot source: a step candidate
+        // the scan already sees from here whose cell sits on the next
+        // few planned cells (a diagonal rise past the palier bend the
+        // sequential read cannot name) docks now, on the scan's own
+        // axis — the same candidate the free commit would take, gated
+        // to planned cells so the plan still owns the route.
+        const upcoming = path.slice(mi + 1, mi + 5);
+        const cand = scanStepAll(mob, 3, Infinity, null, false, { ignoreTrail: true })
+          .find((c) => c.sign > 0 && upcoming.some((p) =>
+            (p.x === c.cx && p.z === c.cz && p.y === c.y)
+            // Adjacent rim cell at the rise level (the scan reads the
+            // edge cell beside the planned rise cell — e.g. (7,2)
+            // beside planned (7,3) — where the diagonal intermediate
+            // cell datum-shadows the rise cell itself): docking onto
+            // the rim chains onward at slot level.
+            || (p.y === c.y && Math.abs(p.x - c.cx) + Math.abs(p.z - c.cz) === 1 && p.y > path[mi].y)));
+        if (cand) {
+          sx = cand.x; sz = cand.z; tgtCell = cand.y; riseBase = path[mi].y;
+          if (mob.roam?.cross !== true) axisYaw = cand.yaw;
+        } else {
+          dockReady = false;
+        }
       }
     } else if (soakLeave) {
       // Leave commits aim at a point metres away, not a stance cell: the
@@ -4643,17 +4891,48 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
       const acx = Math.floor(mob.pos.x + ((sx - mob.pos.x) / dl) * reach);
       const acz = Math.floor(mob.pos.z + ((sz - mob.pos.z) / dl) * reach);
       const dc = datumCellAt(mob, acx + 0.5, acz + 0.5);
-      if (dc != null && dc > curCell && dc - curCell <= effStepUp(mob)) {
+      const fwd = Math.abs(normYaw(Math.atan2(acx + 0.5 - mob.pos.x, acz + 0.5 - mob.pos.z) - mob.yaw)) <= Math.PI / 2;
+      if (fwd && dc != null && dc > curCell && dc - curCell <= effStepUp(mob)) {
         sx = acx + 0.5; sz = acz + 0.5; tgtCell = dc;
       }
     } else {
-      tgtCell = datumCellAt(mob, sx, sz);
+      // A step commit carries its tread level (stepY): the datum read
+      // at the slot XZ can be the floor under a slab tread (roof edge
+      // over void), where the rise to hop is the commit's own level —
+      // the datum made such slots read level and the dock never fired.
+      tgtCell = stepUp && mob.roam?.stepY != null ? mob.roam.stepY : datumCellAt(mob, sx, sz);
     }
     if (dockReady && tgtCell != null && tgtCell > riseBase && tgtCell - riseBase <= effStepUp(mob)) {
       const dx = sx - mob.pos.x, dz = sz - mob.pos.z;
       const dist = Math.hypot(dx, dz);
       if (dist >= ENTRY_DOCK_R) mob._dockStallT = 0;
-      if (dist < ENTRY_DOCK_R && dist > 1e-6) {
+      // dy>=2 slots also engage on the front-to-plane distance (the
+      // install window's own measure): centre-to-slot range opens the
+      // dock at different front distances per approach angle (the
+      // slot centre sits 0.5 m past its entry plane cardinally, 0.707
+      // diagonally), so a perpendicular arrival only engaged already
+      // pressed while a diagonal one engaged in-window. Engagement
+      // (alignment/shuffle) now starts at the same front distance in
+      // both geometries; the install itself still waits for the
+      // canonical window in shoreExitTarget.
+      let frontEngaged = false;
+      if ((tgtCell - riseBase >= 2 || (stepUp && tgtCell - riseBase >= 1)) && dist > 1e-6) {
+        const ux = dx / dist, uz = dz / dist;
+        // Against the RIM cell (one cell back from the slot along the
+        // approach axis — the edge cell the scan/dock actually hops
+        // onto first), not the slot cell: measured to the slot, a
+        // perpendicular arrival only engages already pressed while a
+        // diagonal one engages in-window.
+        const rimX = Math.floor(sx - ux), rimZ = Math.floor(sz - uz);
+        const fd = frontPointDist(mob, mob.pos.x, mob.pos.z, ux, uz, rimX, rimZ);
+        // dy>=2 keeps the 0.55 window; dy1 slots engage on the same
+        // rim read with a wider margin — centre range alone never
+        // opens a diagonal dy1 dock (the slot centre sits √2 farther
+        // at the same front distance, and the drive is nose-refused
+        // at the corner before centre range ever shrinks to 2 m).
+        frontEngaged = fd <= (tgtCell - riseBase >= 2 ? 0.55 : 0.85);
+      }
+      if ((dist < ENTRY_DOCK_R || frontEngaged) && dist > 1e-6) {
         mob._climbDock = true;
         const want = Math.atan2(dx / dist, dz / dist);
         // A nav climb faces its edge AXIS once on the axis line or
@@ -4664,7 +4943,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
         // the bearing still converges the approach (a side pass must
         // not walk parallel past the slot). The hop aims at the centre.
         const latAxis0 = axisYaw == null ? 0 : stairLat(mob, axisYaw, { x: sx, z: sz });
-        const face = navClimb && axisYaw != null &&
+        const face = (navClimb || stepUp) && axisYaw != null &&
           (Math.abs(latAxis0) <= STAIR_AXIS_TOL || Math.abs(normYaw(axisYaw - mob.yaw)) <= ALIGN_T)
           ? axisYaw : want;
         mob.yawTarget = face;
@@ -4674,13 +4953,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
         }
         // Cardinal axes only: on a diagonal the riser face slide moves
         // the mob away from the axis line, so gating there stalls the
-        // climb (the arc validator owns diagonal clearance). The lat
-        // gate below is a positioning preference, not safety: the hop
-        // attempt runs whenever aligned (slot-cell + arc validators
-        // own clearance), and the shuffle only helps when the arc
-        // cannot validate yet — gating on lat deadlocks when the
-        // shuffle space itself is the riser face (a diagonal band
-        // tread pressed against the next band).
+        // climb (the arc validator owns diagonal clearance).
         const cardinalAxis = axisYaw != null
           && (Math.abs(Math.sin(axisYaw)) < 1e-6 || Math.abs(Math.cos(axisYaw)) < 1e-6);
         const lat = axisYaw == null ? 0
@@ -4701,6 +4974,77 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
             mob.pos.x = nx; mob.pos.z = nz;
           }
         };
+        const instYaw = stepUp && axisYaw != null ? axisYaw : want;
+        // Stance probe (throttled, step climbs): some risers admit a
+        // hop only from a pose no directed shuffle reaches (the
+        // validating stance sits off the pressed corner, sideways or
+        // even slightly back). Every 0.15 s of failed installs, test
+        // a bounded ring of graze-checked neighbouring poses with the
+        // hop validator itself and move to the first pose whose hop
+        // the slot acceptance would take — the dock positioning the
+        // mob, like landUnwedged's facing-first search. Returns true
+        // when placed (the install re-offers next tick from there).
+        const tryStanceProbe = () => {
+          mob._stanceProbeT = (mob._stanceProbeT ?? 0) + dt;
+          if (mob._stanceProbeT <= 0.15) return false;
+          mob._stanceProbeT = 0;
+          const ox0 = mob.pos.x, oz0 = mob.pos.z;
+          // Back-off first: candidates are tried from the straight
+          // backward offset (against the hop axis) outward. A
+          // sideways validating pose is useless here — the drive
+          // walks the mob back to the riser face (and off the axis
+          // line, failing the install gate) before the hop can fire,
+          // so the probe would place-and-lose every cycle.
+          const backWi = Math.round((((instYaw + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2) / (Math.PI * 2) * 16) % 16;
+          for (const rad of [0.08, 0.14, 0.2, 0.3, 0.42]) {
+            for (let k = 0; k < 16; k++) {
+              const wi = (backWi + (k % 2 ? (k + 1) / 2 : -(k / 2)) + 16) % 16;
+              const wa = (wi / 16) * Math.PI * 2;
+              const cxp = ox0 + Math.sin(wa) * rad, czp = oz0 + Math.cos(wa) * rad;
+              if (aabbIntersectsSolid(cxp, mob.pos.y, czp, mob.hw, mob.h)) continue;
+              mob.pos.x = cxp; mob.pos.z = czp;
+              const cand = shoreExitTarget(mob, Math.sin(instYaw), Math.cos(instYaw), { targetY: tgtCell, exactTarget: true });
+              const dNow = Math.hypot(sx - cxp, sz - czp);
+              const hopD = cand ? Math.hypot(cand.toX - cxp, cand.toZ - czp) : 0;
+              let okHop = cand && ((Math.floor(cand.toX) === Math.floor(sx) && Math.floor(cand.toZ) === Math.floor(sz))
+                || (Math.floor(cand.toY) === tgtCell && hopD > 0.3 && hopD < dNow));
+              if (okHop) {
+                // A candidate whose front point is already past the
+                // slot entry plane validates only by the baseline
+                // exemption (snout already inside the target block)
+                // — placing there would install the very traversal
+                // the rigid gate refuses at the pressed pose. Keep
+                // searching for a pose with the front clear.
+                const ux2 = Math.sin(instYaw), uz2 = Math.cos(instYaw);
+                const fdCand = frontPointDist(mob, cxp, czp, ux2, uz2, Math.floor(sx), Math.floor(sz));
+                if (fdCand < -PRESSED_FRONT_EPS && rigidGateApplies(mob, { fromX: cxp, fromY: mob.pos.y, fromZ: czp, toX: sx, toY: tgtCell + 0.01, toZ: sz })) okHop = false;
+              }
+              if (okHop) {
+                // Install right here, at the placed pose: deferring
+                // to next tick's re-offer loses the stance — the
+                // same tick's drive walks the mob back to the riser
+                // face (or off-axis) and the validating pose is gone.
+                // On-axis candidates only: a sideways stance (the
+                // mouth-corner poses) keeps the legacy place-only
+                // return — the shuffle converges it onto the axis
+                // and the dock installs from there, while firing
+                // from off-axis would land the hop beside the slot.
+                const latCand = cardinalAxis
+                  ? (cxp - sx) * Math.cos(axisYaw) - (czp - sz) * Math.sin(axisYaw) : 0;
+                if (!cardinalAxis || Math.abs(latCand) <= 0.15) {
+                  if (installShoreHop(mob, Math.sin(instYaw), Math.cos(instYaw), tgtCell, true)) {
+                    mob.hop.stepClimb = true;
+                    mob._dockStallT = 0;
+                    mob._transPrev = null; mob._transDecision = null;
+                    return true;
+                  }
+                } else return true;
+              }
+              mob.pos.x = ox0; mob.pos.z = oz0;
+            }
+          }
+          return false;
+        };
         if (viaPending) {
           const vx = mob.roam.via.x - mob.pos.x, vz = mob.roam.via.z - mob.pos.z;
           const vl = Math.hypot(vx, vz);
@@ -4714,6 +5058,58 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
           const st = Math.min(Math.abs(lat), (mob.speed ?? 1) * dt * 0.6) * Math.sign(lat);
           shuffleXZ(mob.pos.x - perpX * st, mob.pos.z - perpZ * st);
         }
+        // Pressed back-off (outside the alignment gate below): a
+        // rigid-gated climb whose front point is already past the
+        // slot entry plane validates nothing until the mob backs
+        // off — and the alignment gate would never let the stance
+        // shuffle inside the install block reach it while the mob
+        // pivots through the axis. Shuffle toward the canonical
+        // pose (front just outside the entry plane, on the slot
+        // axis line) by at most 0.1 m a tick: a per-tick stride
+        // loses against the drive re-advancing the same tick, and
+        // a back-off along the bearing alone walks the mob off
+        // the axis line past the install gate. With no room
+        // behind, the gate stays open and the install block reads
+        // the pose as before.
+        let pressedGate = false;
+        if ((stepUp || navClimb) && !viaPending) {
+          const backYaw = axisYaw ?? instYaw;
+          const ux = Math.sin(backYaw), uz = Math.cos(backYaw);
+          const aFr = frontReachOf(mob);
+          const fd = frontPointDist(mob, mob.pos.x, mob.pos.z, ux, uz, Math.floor(sx), Math.floor(sz));
+          if (fd < -PRESSED_FRONT_EPS && rigidGateApplies(mob, { fromX: mob.pos.x, fromY: mob.pos.y, fromZ: mob.pos.z, toX: sx, toY: tgtCell + 0.01, toZ: sz })) {
+            const dEntry = 0.5 / Math.max(Math.abs(ux), Math.abs(uz), 1e-9);
+            const nx = sx - ux * (dEntry + aFr + 0.06), nz = sz - uz * (dEntry + aFr + 0.06);
+            if (!aabbIntersectsSolid(nx, mob.pos.y, nz, Math.max(0.05, mob.hw - WALL_ALLOW), mob.h)) {
+              // Gate stays closed for the whole approach (not just
+              // on arrival): a partial step still leaves the front
+              // past the plane, and installing from there is the
+              // pressed traversal this back-off exists to avoid.
+              pressedGate = true;
+              const stepX = Math.max(-0.1, Math.min(0.1, nx - mob.pos.x));
+              const stepZ = Math.max(-0.1, Math.min(0.1, nz - mob.pos.z));
+              shuffleXZ(mob.pos.x + stepX, mob.pos.z);
+              shuffleXZ(mob.pos.x, mob.pos.z + stepZ);
+              if (mob.pos.x === nx && mob.pos.z === nz) {
+                // Fire from the canonical pose right now if aligned:
+                // deferring to next tick's install gate loses the
+                // pose — the same tick's lane cruise re-advances
+                // and re-aims the mob before the gate re-opens.
+                if (Math.abs(normYaw(face - mob.yaw)) <= INTENT_ALIGN_TOL) {
+                  const cand = shoreExitTarget(mob, Math.sin(instYaw), Math.cos(instYaw), { targetY: tgtCell, exactTarget: stepUp });
+                  const hopD = cand ? Math.hypot(cand.toX - nx, cand.toZ - nz) : 0;
+                  const okHop = cand && ((Math.floor(cand.toX) === Math.floor(sx) && Math.floor(cand.toZ) === Math.floor(sz))
+                    || (Math.floor(cand.toY) === tgtCell && (cand.throughRise === true || (hopD > 0.3 && hopD < dist))));
+                  if (okHop && installShoreHop(mob, Math.sin(instYaw), Math.cos(instYaw), tgtCell, stepUp)) {
+                    mob.hop.stepClimb = true;
+                    mob._dockStallT = 0;
+                    mob._transPrev = null; mob._transDecision = null;
+                  }
+                }
+              }
+            }
+          }
+        }
         const aligned = Math.abs(normYaw(face - mob.yaw)) <= INTENT_ALIGN_TOL;
         // A nav climb not yet hop-aligned steers the drive to this
         // bearing instead of the plan heading so both agree — no grind
@@ -4722,7 +5118,13 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
         // Crossings and holds keep their own facing.
         if (mob.nav != null && mob.roam?.entry !== true && !isStepCommit(mob)
           && mob.roam?.cross !== true && mob.roam?.hold !== true
-          && !(aligned && latOk)) dockFace = face;
+          && !(aligned && latOk)) { dockFace = face; mob._dockFace = face; }
+        // A yellow climb waiting on alignment steers by the dock face
+        // too (stamped for roamStep): the flight-line aim and the axis
+        // face otherwise fight over the yaw a few degrees apart and
+        // the hop never sees an aligned tick.
+        if (stepUp && mob.roam?.cross !== true && mob.roam?.hold !== true
+          && !(aligned && latOk)) mob._dockFace = face;
         // The hop attempts when aligned on-axis (the classic dock),
         // or — for a long snout only, the same trigger as the lip
         // pullback — once the alignment error has stagnated in the
@@ -4737,21 +5139,45 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
         else mob._dockStallT = (mob._dockStallT ?? 0) + dt;
         mob._dockFaceErr = faceErr;
         const longSnout = mob.nose.along + Math.max(0.05, mob.nose.r - lipGraze(mob)) > 0.99;
-        if (((aligned && latOk) || (longSnout && faceErr <= 1.35 && (mob._dockStallT ?? 0) > 0.4)) && !viaPending) {
-          if (installShoreHop(mob, dx / dist, dz / dist)) {
-            if (Math.floor(mob.hop.toX) !== Math.floor(sx) || Math.floor(mob.hop.toZ) !== Math.floor(sz)) mob.hop = null;
+        if (((aligned && latOk) || (longSnout && faceErr <= 1.35 && (mob._dockStallT ?? 0) > 0.4)) && !viaPending && !pressedGate) {
+          // A yellow climb installs along its step axis, not the live
+          // bearing to the slot centre: pressed at a diagonal riser
+          // the bearing ray crosses the flanking wall top/corner
+          // first and returns hops the slot acceptance rejects every
+          // tick (the grind-then-abandon); the axis ray walks the
+          // flight line the scan validated.
+          if (installShoreHop(mob, Math.sin(instYaw), Math.cos(instYaw), tgtCell, stepUp)) {
+            mob._dockStallT = 0;
+            // Slot acceptance: the slot cell itself, or an intermediate
+            // cell at the slot level strictly between the mob and the
+            // slot — a roof edge / wall-top rim cell the scan reaches
+            // first, where the plan's rise cell sits one deeper and
+            // every descriptor to it is vacuum from under the rim.
+            // Chaining onto the rim at slot level is the same
+            // tread-to-tread climb the yellow commit walks — nav and
+            // yellow alike (a yellow rim hop rejected here re-grinds
+            // the riser until the stall release abandons it).
+            const hopDist = Math.hypot(mob.hop.toX - mob.pos.x, mob.hop.toZ - mob.pos.z);
+            const chained = (navClimb || stepUp) && Math.floor(mob.hop.toY) === tgtCell
+              && (mob.hop.throughRise === true || (hopDist > 0.3 && hopDist < dist));
+            if (!chained && (Math.floor(mob.hop.toX) !== Math.floor(sx) || Math.floor(mob.hop.toZ) !== Math.floor(sz))) {
+              mob.hop = null; mob.pitch = 0;
+              // Rejected hop (the ray corner-sampled a neighbouring
+              // tread): re-stance by probe instead of re-offering the
+              // same install every tick until the stall release.
+              if (stepUp) tryStanceProbe();
+            }
             else {
               mob._transPrev = null; mob._transDecision = null;
               // Climb hop (this dock only fires step-up slots): the
               // landing skips the re-arm cool so flights chain tread to
               // tread — one hop rule for every stepped commit.
               mob.hop.stepClimb = true;
-              mob._dockStallT = 0;
             }
           } else if (aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h)) {
             // Pressed into the riser face (a peer shove parked the body
             // inside the step cell): no arc validates from an
-            // intersecting pose, lift-then-go included — and a gradual
+            // intersecting pose — and a gradual
             // retreat loses to the drive every tick (the datum gate
             // disarms itself off-datum), so step straight back to the
             // first legal pose (bounded, graze-checked by the shuffle)
@@ -4762,6 +5188,55 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
               bz -= (dz / dist) * 0.05;
             }
             if (bx !== mob.pos.x || bz !== mob.pos.z) shuffleXZ(bx, bz);
+          } else if (stepUp || navClimb) {
+            // Stance shuffle: no descriptor validates from this pose
+            // (profile range, the ray corner-sampling the rim cell
+            // past, the front window unmet) and the ordinary drive is
+            // nose-refused at the riser, so the dock walks the mob
+            // itself a graze-checked stride along the step axis —
+            // each tick re-offers the install from the new stance
+            // instead of grinding until the stall release abandons
+            // the commit. Blocked by the riser itself it simply stays.
+            const st = Math.min(0.25, (mob.speed ?? 1) * dt * 0.6);
+            // Axis-separated toward the slot centre: a diagonal step
+            // into the riser corner is refused whole, while one axis
+            // still slides along the face to the stance the profile
+            // range admits (the mouth-corner stance east of the
+            // pressed corner, never reachable on the diagonal).
+            // Full-body fit only (not the graze band): this shuffle
+            // runs every tick against the riser, and pushing the body
+            // into the graze band leaves it overlapping cells the
+            // ordinary gates would never enter (a growing trunk
+            // segment then embeds it past the shove exit).
+            const shuffleFit = (nx, nz) => {
+              if (!aabbIntersectsSolid(nx, mob.pos.y, nz, mob.hw, mob.h)) shuffleXZ(nx, nz);
+            };
+            const bx0 = mob.pos.x, bz0 = mob.pos.z;
+            // Pressed past the slot entry plane (front point inside
+            // the landing footprint beyond the graze): no descriptor
+            // validates from here (the rigid read owns the landing
+            // column), and shuffling further in only presses harder
+            // — back off along the hop axis instead, re-offering the
+            // install each tick until the front clears the plane.
+            // The stance probe below is the last resort for geometry
+            // with no back-off room (a wall in the back), where the
+            // shuffle cannot move at all.
+            const ux = Math.sin(instYaw), uz = Math.cos(instYaw);
+            const fd = frontPointDist(mob, mob.pos.x, mob.pos.z, ux, uz, Math.floor(sx), Math.floor(sz));
+            if (fd < -PRESSED_FRONT_EPS) {
+              // Full stride back: the ordinary drive re-advances the
+              // same tick's remainder toward the slot, so a partial
+              // shuffle stride merely oscillates against it at the
+              // face — the back-off must out-stride the drive for
+              // the front to ever clear the entry plane.
+              const stBack = Math.min(0.25, (mob.speed ?? 1) * dt);
+              shuffleFit(mob.pos.x - ux * stBack, mob.pos.z);
+              shuffleFit(mob.pos.x, mob.pos.z - uz * stBack);
+            } else {
+              shuffleFit(mob.pos.x + Math.sign(dx) * Math.min(Math.abs(dx), st), mob.pos.z);
+              shuffleFit(mob.pos.x, mob.pos.z + Math.sign(dz) * Math.min(Math.abs(dz), st));
+            }
+            if (stepUp && mob.pos.x === bx0 && mob.pos.z === bz0) tryStanceProbe();
           }
         }
       }
@@ -5197,7 +5672,9 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     if (blocked && mob.lane == null && tipSwimsFree(mob, supported, floating, dt, peersEff, grid)) {
       // Tip diagonal swims free — the drive below threads it.
     } else if (blocked) {
-      installShoreHop(mob, hx, hz);
+      // Open-water exit (not the column regime): admit perch landings
+      // explicitly — solo-block parity with the planner graph.
+      installShoreHop(mob, hx, hz, null, false, false);
     }
   }
   // Soak freeze (dwell + pivot): every drive above ran on live state on

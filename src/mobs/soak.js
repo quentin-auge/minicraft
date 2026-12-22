@@ -616,7 +616,7 @@ function pinFace(mob, c) {
   mob.yawTarget = Math.atan2(tx - mob.pos.x, tz - mob.pos.z);
   dropLane(mob);
   mob.followLine = null;
-  mob.hop = null;
+  mob.hop = null; mob.pitch = 0;
   mob.target = null;
   mob.roam = null;
   mob.wanderT = 0;
@@ -769,7 +769,7 @@ function startPivot(mob, c) {
   mob.followLine = null;
   mob._soakPivot = true;
   mob._soakPivotT = 0;
-  mob.hop = null;
+  mob.hop = null; mob.pitch = 0;
   mob.target = null;
   mob.roam = null;
   mob.wanderT = 0;
@@ -792,7 +792,7 @@ function startLeave(mob) {
   mob._soakLeave = { x: target.x, z: target.z, t: 0 };
   mob.target = target;
   mob.wanderT = NO_EXPIRY;
-  mob.hop = null;
+  mob.hop = null; mob.pitch = 0;
   // target and tgt share the reference (like publishNavCommit/latchCommit):
   // separate objects read as a broken commit and decide would re-roll it.
   mob.roam = {

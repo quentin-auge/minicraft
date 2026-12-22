@@ -47,18 +47,22 @@ function flat(x0, x1, z0, z1) {
   for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) setBlock(x, 0, z, STONE);
 }
 
+const KINDS = ["pig", "cow", "cat", "wolf"];
+let KIND = "pig";
+// Rig walls stay unclimbable for the loop kind: top beyond feet + dry
+// stepUp (pig/cow top 3, the original y1..2 walls; the cat steps 5).
 function wall(x, z) {
-  setBlock(x, 1, z, STONE);
-  setBlock(x, 2, z, STONE);
+  const top = Math.max(3, FEET + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1);
+  for (let y = 1; y < top; y++) setBlock(x, y, z, STONE);
 }
 
-function makeMob(x, z, yaw, rand) {
-  const spec = LIVESTOCK_SPECS["pig"];
+function makeMob(x, z, yaw, rand, kind = KIND) {
+  const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
-    type: "pig", dim: "over", pos: { x, y: FEET, z }, vel: { y: 0 },
+    type: kind, dim: "over", pos: { x, y: FEET, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
-    maxDrop: spec.drop ?? 1, alive: true, root: null,
+    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     floatCapable: true,
     yaw, yawTarget: yaw, target: null, wanderT: NO_EXPIRY,
     legPhase: 0, speed: FARM_WALK, rand,
@@ -83,7 +87,7 @@ function run(mob, target, ticks) {
       blue: mob.wallFollow === true,
       entry: mob.roam?.entry === true,
     });
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `body in wall @tick${t} (${mob.pos.x.toFixed(2)},${mob.pos.z.toFixed(2)})`);
   }
   return trace;
@@ -135,6 +139,9 @@ function steadyBlue(trace) {
     return settled && i - lastChange >= 30;
   });
 }
+
+for (KIND of KINDS) {
+  clearEntryClaims();
 
 // --- touch latches every time when pinned (legacy 100%: no gate draw,
 // no budget — geometry asserts below run unpinned in the entry rigs).
@@ -250,7 +257,7 @@ console.log("PASS no-grab-lone-wall");
       blue: mob.wallFollow === true,
       ph: 1,
     });
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `glued: body in wall @tick${t}`);
   }
   assert.ok(mob.pos.x >= 5.5, `glued: traversed the wall (x=${mob.pos.x.toFixed(1)})`);
@@ -270,7 +277,7 @@ console.log("PASS no-grab-lone-wall");
       blue: mob.wallFollow === true,
       ph: 2,
     });
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `glued tip: body in wall @tick${t}`);
   }
   // Rounded the tip instead of marching past: swung around the end (past
@@ -705,7 +712,7 @@ console.log("PASS corner-pocket");
       entry: mob.roam?.entry === true,
       red: mob.oneWide === true,
     });
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `setback: body in wall @tick${t}`);
   }
   assert.ok(trace.some((p) => p.blue), `setback: follow engaged`);
@@ -760,7 +767,7 @@ console.log("PASS no-switch-decoy");
       blue: mob.wallFollow === true,
       entry: mob.roam?.entry === true,
     });
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `doorride: body in wall @tick${t}`);
   }
   assert.ok(trace.some((p) => p.blue), `doorride: follow engaged`);
@@ -779,7 +786,7 @@ console.log("PASS doorway-ride");
   const target = { x: -3.5, z: 30 };
   for (let t = 0; t < 300 && mob.pos.x < 0; t++) {
     tickFarmMob(mob, DT, () => target, mob.rand);
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `mined: clean before mining @${t}`);
   }
   assert.ok(mob.wallFollow, `mined: glued before mining`);
@@ -787,7 +794,7 @@ console.log("PASS doorway-ride");
   let blueAfter = 0, path = 0, px = mob.pos.x, pz = mob.pos.z;
   for (let t = 0; t < 400; t++) {
     tickFarmMob(mob, DT, () => target, mob.rand);
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `mined: clean after mining @${t}`);
     if (mob.wallFollow) blueAfter++;
     path += Math.hypot(mob.pos.x - px, mob.pos.z - pz);
@@ -893,7 +900,7 @@ console.log("PASS flank-gate");
   let rounded = false, northLeg = 0;
   for (let t = 0; t < 1200; t++) {
     tickFarmMob(mob, DT, () => target, mob.rand);
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `corner-unpinned: body in wall @tick${t}`);
     if (latchTick < 0 && mob.followLine) { latchTick = t; span = mob.followLine.wallSpan; }
     if (latchTick >= 0 && mob.wallFollow && mob.followLine &&
@@ -927,7 +934,7 @@ console.log("PASS corner-rounding-unpinned");
   let latchTick = -1, quitTick = -1, rounded = false, northLeg = 0;
   for (let t = 0; t < 1200; t++) {
     tickFarmMob(mob, DT, () => target, mob.rand);
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `noround-lottery: body in wall @tick${t}`);
     if (latchTick < 0 && mob.followLine) latchTick = t;
     if (latchTick >= 0 && mob.wallFollow && mob.followLine &&
@@ -969,7 +976,7 @@ console.log("PASS outer-turn-no-lottery");
   let flipped = false, maxX = -1e9, blueUntilQuit = true;
   for (let t = 0; t < 900; t++) {
     tickFarmMob(mob, DT, () => target, mob.rand);
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `tip-pace: body in wall @tick${t}`);
     if (latchTick < 0 && mob.followLine) { latchTick = t; span = mob.followLine.wallSpan; }
     if (latchTick >= 0 && quitTick < 0) {
@@ -1007,7 +1014,7 @@ console.log("PASS tip-pace-unpinned");
   let latchTick = -1, quitTick = -1, quitYaw = 0, axis = 0;
   for (let t = 0; t < 400 && quitTick < 0; t++) {
     tickFarmMob(mob, DT, () => target, mob.rand);
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `budget: body in wall @tick${t}`);
     if (latchTick < 0 && mob.followLine) {
       latchTick = t; axis = mob.lane.axis;
@@ -1037,7 +1044,7 @@ console.log("PASS ride-budget-quit");
   let latchTick = -1, quitTick = -1;
   for (let t = 0; t < 2500; t++) {
     tickFarmMob(mob, DT, () => ({ x: 0.5, z: 30 }), mob.rand);
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `pocket-visit: body in wall @tick${t}`);
     if (latchTick < 0 && mob.followLine) latchTick = t;
     if (latchTick >= 0 && quitTick < 0 && !mob.lane) quitTick = t;
@@ -1045,7 +1052,11 @@ console.log("PASS ride-budget-quit");
   }
   assert.ok(latchTick >= 0, `pocket-visit: ride latched on the back wall`);
   assert.ok(quitTick > latchTick, `pocket-visit: ride left (latch ${latchTick}, quit ${quitTick})`);
-  assert.ok(Math.abs(mob.pos.x) > 4 || mob.pos.z < 0 || mob.pos.z > 7,
+  // Outside the pocket: past the side walls (|x|>4 with margin), out
+  // the north mouth (z<0), or south of the back wall's far face (the
+  // z=4 wall cell spans 4..5, so exterior ground starts at z=5 — a
+  // long nose quits the ride and rounds that face sooner than z>7).
+  assert.ok(Math.abs(mob.pos.x) > 4 || mob.pos.z < 0 || mob.pos.z > 5,
     `pocket-visit: outside roaming ((${mob.pos.x.toFixed(1)},${mob.pos.z.toFixed(1)}))`);
   assert.ok(mob.roam?.mode === "commit", `pocket-visit: roam owns the mob after`);
 }
@@ -1087,7 +1098,7 @@ console.log("PASS pocket-visit");
   assert.ok(!mob.wallFollow, `boxed: touch line dropped in the tunnel`);
   for (let t = 0; t < 120; t++) {
     tickFarmMob(mob, DT, () => ({ x: 30, z: 1.5 }), mob.rand);
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `boxed: clean @${t}`);
     assert.ok(!(mob.pos.x >= 0 && mob.pos.x < 1 && mob.pos.z >= 0 && mob.pos.z < 1),
       `boxed: never into the stub cell @${t} (${mob.pos.x.toFixed(2)},${mob.pos.z.toFixed(2)})`);
@@ -1251,7 +1262,7 @@ for (const below of ["ring", "void"]) {
   let maxHold = 0;
   for (let t = 0; t < 620; t++) {
     tickFarmMob(mob, DT, () => mob.target, mob.rand);
-    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
+    assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `roof-tip [${below}]: body in solid @tick${t} (${mob.pos.x.toFixed(2)},${mob.pos.y.toFixed(2)},${mob.pos.z.toFixed(2)})`);
     const lane = mob.lane ? mob.lane.axis.toFixed(3) : "null";
     if (mob.turnHold > maxHold) maxHold = mob.turnHold;
@@ -1285,3 +1296,5 @@ for (const below of ["ring", "void"]) {
 console.log("PASS roof-tip-early-take");
 
 console.log("wall.test.mjs: ALL PASS");
+
+} // KINDS

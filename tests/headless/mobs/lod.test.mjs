@@ -12,7 +12,7 @@ register(new URL("../three-resolve-hook.mjs", import.meta.url));
 
 const { STONE, WATER, AIR } = await import("../../../src/core/blocks.js");
 const { setDimension, resetWorld, setBlock } = await import("../../../src/core/store.js");
-const { spawnQuadrupedAt, clearFarmMobs, tickFarmMobs, syncLegInstances, liteBlockedState, legInstanceCount, promotedMobCount, quadInstanceCount, quadAvgColor, normalizedTint, quadGeometryFor, heldGhostCount, heldGhostLegCount, heldGhostOpacity, riderGhostCount, riderGhostLegCount, riderGhostOpacity } = await import("../../../src/mobs/farm.js");
+const { spawnQuadrupedAt, clearFarmMobs, tickFarmMobs, syncLegInstances, liteBlockedState, legInstanceCount, promotedMobCount, quadInstanceCount, quadBucketCount, quadGeometryFor, heldGhostCount, heldGhostLegCount, heldGhostOpacity, riderGhostCount, riderGhostLegCount, riderGhostOpacity } = await import("../../../src/mobs/farm.js");
 const { readFileSync } = await import("node:fs");
 const { Color: StubColor } = await import("three");
 const { mobMode } = await import("../../../src/mobs/modes.js");
@@ -80,85 +80,79 @@ for (const [label, mob] of LITE_OK) {
 // InstancedMesh per kind for the whole herd, legs one shared
 // InstancedMesh (4/mob); the debug tint rides setPaintTint (instance
 // color), not paintable meshes.
+const KINDS = ["pig", "cow", "cat", "wolf"];
+for (const KIND of KINDS) {
+  clearFarmMobs();
+  const mob = spawnQuadrupedAt(KIND, scene, 0.5, 0.5, 2, rand, "over");
+  assert.ok(mob, `lod: ${KIND} spawns`);
+  assert.equal(typeof mob.root.userData.setPaintTint, "function", `lod: ${KIND} exposes the instance tint hook`);
+  mob.root.userData.setPaintTint(0xff3333);
+  assert.equal(mob.root.userData.tintHex, 0xff3333, "lod: tint hook stores the hex for the sync");
+  mob.root.userData.setPaintTint(null);
+  tickFarmMobs(DT, "over", { x: 0, y: 2, z: 0 });
+  syncLegInstances("over"); // main.js drives the sync late; tests call it directly
+  assert.equal(legInstanceCount(), 4, "lod: one mob instances 4 legs");
+  assert.equal(quadInstanceCount(KIND), 1, `lod: one ${KIND} instances one body (+tail)`);
+}
 clearFarmMobs();
-const pig = spawnQuadrupedAt("pig", scene, 0.5, 0.5, 2, rand, "over");
-assert.ok(pig, "lod: pig spawns");
-assert.equal(typeof pig.root.userData.setPaintTint, "function", "lod: pig exposes the instance tint hook");
-pig.root.userData.setPaintTint(0xff3333);
-assert.equal(pig.root.userData.tintHex, 0xff3333, "lod: tint hook stores the hex for the sync");
-pig.root.userData.setPaintTint(null);
-tickFarmMobs(DT, "over", { x: 0, y: 2, z: 0 });
-syncLegInstances("over"); // main.js drives the sync late; tests call it directly
-assert.equal(legInstanceCount(), 4, "lod: one mob instances 4 legs");
-assert.equal(quadInstanceCount("pig"), 1, "lod: one pig instances one body (+tail)");
-clearFarmMobs();
-const cow = spawnQuadrupedAt("cow", scene, 0.5, 0.5, 2, rand, "over");
-tickFarmMobs(DT, "over", { x: 0, y: 2, z: 0 });
 syncLegInstances("over");
-assert.equal(quadInstanceCount("cow"), 1, "lod: one cow instances one body (+tail)");
-assert.equal(quadInstanceCount("pig"), 0, "lod: cleared kind instances nothing");
+for (const KIND of KINDS) assert.equal(quadInstanceCount(KIND), 0, `lod: cleared ${KIND} instances nothing`);
 
 // --- ghost pools (held alpha + rocket riders): a translucent mob must
 // leave the shared opaque herd meshes — the herd materials are shared by
 // every mob, so one mob's alpha can never live there (the regression:
 // held farm mobs rendered fully opaque after instancing, because the
 // alpha owner's root traverse found no meshes).
-{
+for (const KIND of KINDS) {
   clearFarmMobs();
-  const held = spawnQuadrupedAt("pig", scene, 0.5, 0.5, 2, rand, "over");
+  const held = spawnQuadrupedAt(KIND, scene, 0.5, 0.5, 2, rand, "over");
   syncLegInstances("over");
-  assert.equal(quadInstanceCount("pig"), 1, "ghost: pig starts in the herd");
-  assert.equal(heldGhostCount("pig"), 0, "ghost: no held ghost yet");
+  assert.equal(quadInstanceCount(KIND), 1, "`ghost: ${KIND} starts in the herd`");
+  assert.equal(heldGhostCount(KIND), 0, "ghost: no held ghost yet");
   held.root.userData.setHeldAlpha(0.35);
   syncLegInstances("over");
-  assert.equal(quadInstanceCount("pig"), 0, "ghost: held pig leaves the herd");
+  assert.equal(quadInstanceCount(KIND), 0, "`ghost: held ${KIND} leaves the herd`");
   assert.equal(legInstanceCount(), 0, "ghost: held pig's legs leave the herd legs");
-  assert.equal(heldGhostCount("pig"), 1, "ghost: held pig instances on the held pool");
+  assert.equal(heldGhostCount(KIND), 1, "`ghost: held ${KIND} instances on the held pool`");
   assert.equal(heldGhostLegCount(), 4, "ghost: held pig instances 4 ghost legs");
   assert.ok(Math.abs(heldGhostOpacity() - 0.35) < 1e-9, "ghost: held pool opacity is the held alpha");
   held.root.userData.setHeldAlpha(1);
   syncLegInstances("over");
-  assert.equal(quadInstanceCount("pig"), 1, "ghost: released pig returns to the herd");
-  assert.equal(heldGhostCount("pig"), 0, "ghost: held pool empties on release");
+  assert.equal(quadInstanceCount(KIND), 1, "`ghost: released ${KIND} returns to the herd`");
+  assert.equal(heldGhostCount(KIND), 0, "ghost: held pool empties on release");
   assert.equal(heldGhostLegCount(), 0, "ghost: held legs empty on release");
   // Rider ghost: hull riders share the one fade curve (mob._rideFadeOp).
   held._riding = true;
   held._rideFadeOp = 0.6;
   syncLegInstances("over");
-  assert.equal(quadInstanceCount("pig"), 0, "ghost: rider pig leaves the herd");
-  assert.equal(riderGhostCount("pig"), 1, "ghost: rider pig instances on the rider pool");
+  assert.equal(quadInstanceCount(KIND), 0, "`ghost: rider ${KIND} leaves the herd`");
+  assert.equal(riderGhostCount(KIND), 1, "`ghost: rider ${KIND} instances on the rider pool`");
   assert.equal(riderGhostLegCount(), 4, "ghost: rider pig instances 4 ghost legs");
   assert.ok(Math.abs(riderGhostOpacity() - 0.6) < 1e-9, "ghost: rider pool opacity is the hull curve");
   delete held._riding;
   delete held._rideFadeOp;
   syncLegInstances("over");
-  assert.equal(quadInstanceCount("pig"), 1, "ghost: unridden pig returns to the herd");
-  assert.equal(riderGhostCount("pig"), 0, "ghost: rider pool empties on unride");
+  assert.equal(quadInstanceCount(KIND), 1, "`ghost: unridden ${KIND} returns to the herd`");
+  assert.equal(riderGhostCount(KIND), 0, "ghost: rider pool empties on unride");
 }
 
-// --- debug tint normalization: instanceColor multiplies the coat, so the
-// raw mode hex reads a different hue on the pink pig than on the white
-// cow. normalizedTint divides by the kind's average coat: avg × ratio =
-// the mode color on BOTH species (the HEAD^ flat hue), while internal
-// contrast (dark cow spots) survives the multiply.
+// --- coat replacement: the tint hex is BAKED into coat-role parts of
+// a per-(kind, robe, tint) geometry bucket — pink pig and white cow
+// alike render the pure mode hue on the coat (no average normalization,
+// no multiply), while shade parts (cow spots) darken and fixed
+// parts (ink eyes) stay natural.
 for (const hex of [0x2255ff, 0xffdd22]) {
   const target = new StubColor(hex);
-  for (const kind of ["pig", "cow", "wolf"]) {
-    const avg = quadAvgColor(kind, "static");
-    const ratio = normalizedTint(kind, "static", hex);
-    for (const ch of ["r", "g", "b"]) {
-      assert.ok(Math.abs(avg[ch] * ratio[ch] - target[ch]) < 0.02,
-        `lod: ${kind} average renders the mode hex (ch ${ch}, hex ${hex.toString(16)})`);
+  for (const kind of KINDS) {
+    const cols = quadGeometryFor(kind, "static", 0, hex).attributes.color.array;
+    // First part = body box: vertex 0 carries the exact tint.
+    for (const [ch, got] of ["r", "g", "b"].map((name, i) => [name, cols[i]])) {
+      assert.ok(Math.abs(got - target[ch]) < 1e-6,
+        `lod: ${kind} coat vertex renders the mode hex (ch ${ch}, hex ${hex.toString(16)})`);
     }
   }
 }
 {
-  const ratio = normalizedTint("cow", "static", 0x2255ff);
-  const sum = (hex) => { const c = new StubColor(hex); return (c.r + c.g + c.b) * 1; };
-  const spotR = new StubColor(0x3b342f), bodyR = new StubColor(0xf5f0eb);
-  const lum = (c) => (c.r * ratio.r + c.g * ratio.g + c.b * ratio.b);
-  assert.ok(lum(spotR) < lum(bodyR), "lod: cow spots stay darker than the body under the tint (contrast preserved)");
-  assert.ok(sum(0x3b342f) < sum(0xf5f0eb), "lod: sanity — spot coat is the darker part");
   // Cow static parts order: body (24 verts), then the two spot boxes —
   // spots are marking-slot shade parts, so under a blue tint they carry
   // the spot's darkened shade of it (contrast preserved by shading).
@@ -168,11 +162,23 @@ for (const hex of [0x2255ff, 0xffdd22]) {
   for (const [ch, got] of ["r", "g", "b"].map((name, i) => [name, cols[at + i]])) {
     assert.ok(Math.abs(got - spot[ch]) < 1e-6, `lod: cow spot carries its shade under the tint (ch ${ch})`);
   }
+  // Bucket routing on a live cow (the one above was cleared by the
+  // ghost section).
+  clearFarmMobs();
+  const tintCow = spawnQuadrupedAt("cow", scene, 0.5, 0.5, 2, rand, "over");
+  tintCow.root.userData.setPaintTint(0x2255ff);
+  syncLegInstances("over");
+  assert.equal(quadBucketCount("cow", 0, 0x2255ff), 1, "lod: tinted cow instances in the blue bucket");
+  assert.equal(quadInstanceCount("cow"), 1, "lod: tint routing keeps the cow instanced");
+  tintCow.root.userData.setPaintTint(null);
+  syncLegInstances("over");
+  assert.equal(quadBucketCount("cow", 0, null), 1, "lod: tint off returns the cow to its natural bucket");
 }
 
+for (const KIND of KINDS) {
 // --- lite tier: walks + animates, stays grounded, no pauses
 clearFarmMobs();
-const drifter = spawnQuadrupedAt("pig", scene, 80.5, 0.5, 2, rand, "over");
+const drifter = spawnQuadrupedAt(KIND, scene, 80.5, 0.5, 2, rand, "over");
 drifter.yaw = Math.PI / 2;
 drifter.target = { x: 85.5, z: 0.5 };
 const dx0 = drifter.pos.x, phase0 = drifter.legPhase;
@@ -186,7 +192,7 @@ assert.ok(Math.abs(drifter.pos.y - 2) < 0.05, "lod: lite mob stays on the ground
 // translation nor rotation over a long lite wander (turn-in-place
 // ticks rotate; every other tick must translate).
 clearFarmMobs();
-const walker = spawnQuadrupedAt("pig", scene, -80.5, 0.5, 2, rand, "over");
+const walker = spawnQuadrupedAt(KIND, scene, -80.5, 0.5, 2, rand, "over");
 walker.yaw = Math.PI / 2;
 walker.target = { x: -60.5, z: 0.5 };
 let prev = { x: walker.pos.x, y: walker.pos.y, z: walker.pos.z, yaw: walker.yaw };
@@ -203,7 +209,7 @@ assert.ok(maxFreezeRun <= 2, `lod: never-freeze invariant (max still run ${maxFr
 
 // --- lite staircase UP via hop (never enters step mode, never promotes)
 clearFarmMobs();
-const climber = spawnQuadrupedAt("pig", scene, 38.5, -12.5, 2, rand, "over");
+const climber = spawnQuadrupedAt(KIND, scene, 38.5, -12.5, 2, rand, "over");
 climber.yaw = Math.PI / 2;
 climber.target = { x: 45.5, z: -12.5 };
 let reachedTop = false, sawStep = false;
@@ -217,7 +223,7 @@ assert.equal(sawStep, false, "lod: lite climb never enters step mode (hop stays 
 
 // --- lite staircase DOWN via hop
 clearFarmMobs();
-const descender = spawnQuadrupedAt("pig", scene, 45.5, -12.5, 7, rand, "over");
+const descender = spawnQuadrupedAt(KIND, scene, 45.5, -12.5, 7, rand, "over");
 descender.yaw = -Math.PI / 2;
 descender.target = { x: 38.5, z: -12.5 };
 let reachedBottom = false;
@@ -229,7 +235,7 @@ assert.ok(reachedBottom, `lod: lite mob descends the staircase (x=${descender.po
 
 // --- lite pool crossing: floats at the shared level, exits far shore
 clearFarmMobs();
-const swimmer = spawnQuadrupedAt("cow", scene, 68.5, 0.5, 2, rand, "over");
+const swimmer = spawnQuadrupedAt(KIND, scene, 68.5, 0.5, 2, rand, "over");
 swimmer.yaw = Math.PI / 2;
 swimmer.target = { x: 95.5, z: 0.5 };
 const trenchYs = [];
@@ -244,11 +250,15 @@ assert.ok(crossed, `lod: lite mob crosses the pool (x=${swimmer.pos.x})`);
 assert.ok(trenchYs.length > 10, "lod: lite mob sampled mid-pool");
 assert.ok(Math.min(...trenchYs) > 1.9,
   `lod: lite mob floats, never sunk to the bed (min y=${Math.min(...trenchYs)})`);
-assert.ok(Math.abs(swimmer.pos.y - 2) < 0.6, "lod: lite mob back on dry ground after exit");
+// The exit tick still rides at float level (surface 3 − h/3, up to
+// 2.67 for the tallest kind); the dry settle onto the far bank (top 2)
+// lands within a few ticks after.
+for (let i = 0; i < 300 && Math.abs(swimmer.pos.y - 2) >= 0.6; i++) tickFarmMobs(DT, "over", FAR);
+assert.ok(Math.abs(swimmer.pos.y - 2) < 0.6, `lod: lite mob back on dry ground after exit (y=${swimmer.pos.y})`);
 
 // --- lite wall detour via sidestep ladder (no park, no freeze at the face)
 clearFarmMobs();
-const detour = spawnQuadrupedAt("pig", scene, 42.5, 0.5, 2, rand, "over");
+const detour = spawnQuadrupedAt(KIND, scene, 42.5, 0.5, 2, rand, "over");
 detour.yaw = Math.PI / 2;
 detour.target = { x: 48.5, z: 0.5 };
 let passedWall = false;
@@ -260,8 +270,8 @@ assert.ok(passedWall, `lod: lite mob sidesteps around the wall (x=${detour.pos.x
 
 // --- lite head-on pair: peer veto + ladder, both keep progressing
 clearFarmMobs();
-const p1 = spawnQuadrupedAt("pig", scene, 60.5, 0.5, 2, rand, "over");
-const p2 = spawnQuadrupedAt("pig", scene, 69.5, 0.5, 2, rand, "over");
+const p1 = spawnQuadrupedAt(KIND, scene, 60.5, 0.5, 2, rand, "over");
+const p2 = spawnQuadrupedAt(KIND, scene, 69.5, 0.5, 2, rand, "over");
 p1.yaw = Math.PI / 2;
 p2.yaw = -Math.PI / 2;
 p1.target = { x: 70.5, z: 0.5 };
@@ -272,7 +282,7 @@ assert.ok(p2.pos.x < 66.5, `lod: head-on east mob progresses west (x=${p2.pos.x}
 
 // --- far mob still walks (no frozen tier anywhere)
 clearFarmMobs();
-const far = spawnQuadrupedAt("pig", scene, -50.5, 0.5, 2, rand, "over");
+const far = spawnQuadrupedAt(KIND, scene, -50.5, 0.5, 2, rand, "over");
 far.yaw = Math.PI / 2;
 far.target = { x: -45.5, z: 0.5 };
 const sx0 = far.pos.x;
@@ -282,7 +292,7 @@ assert.ok(far.pos.x > sx0 + 1, "lod: far mob keeps walking");
 
 // --- ground gone under a lite mob: falls and lands, never through
 clearFarmMobs();
-const faller = spawnQuadrupedAt("pig", scene, 80.5, 0.5, 2, rand, "over");
+const faller = spawnQuadrupedAt(KIND, scene, 80.5, 0.5, 2, rand, "over");
 for (let x = 79; x <= 82; x++) for (let z = -2; z <= 2; z++) setBlock(x, 1, z, AIR);
 let minY = Infinity;
 for (let i = 0; i < 120; i++) {
@@ -297,7 +307,7 @@ for (let x = 79; x <= 82; x++) for (let z = -2; z <= 2; z++) setBlock(x, 1, z, S
 // abandons the state (roam cleared) and walks on in lite — no freeze,
 // no permanent full-tick population accumulating while roaming.
 clearFarmMobs();
-const stale = spawnQuadrupedAt("pig", scene, 60.5, 0.5, 2, rand, "over");
+const stale = spawnQuadrupedAt(KIND, scene, 60.5, 0.5, 2, rand, "over");
 stale.yaw = Math.PI / 2;
 stale.target = { x: 70.5, z: 0.5 };
 stale.roam = { mode: "commit" };
@@ -313,7 +323,7 @@ assert.ok(stale.pos.x > 61.5, `lod: demoted mob keeps walking in lite (x=${stale
 clearFarmMobs();
 const batch = [];
 for (let i = 0; i < 20; i++) {
-  const m = spawnQuadrupedAt("pig", scene, 60.5 + i, -8.5, 2, rand, "over");
+  const m = spawnQuadrupedAt(KIND, scene, 60.5 + i, -8.5, 2, rand, "over");
   if (!m) continue;
   m.yaw = Math.PI / 2;
   m.target = { x: 90.5, z: -8.5 };
@@ -328,10 +338,12 @@ assert.equal(promotedMobCount("over"), 0, "lod: promotion budget restored");
 
 // --- no playerPos: legacy all-near behavior (headless rigs)
 clearFarmMobs();
-const legacy = spawnQuadrupedAt("pig", scene, 30.5, 0.5, 2, rand, "over");
+const legacy = spawnQuadrupedAt(KIND, scene, 30.5, 0.5, 2, rand, "over");
 for (let i = 0; i < 30; i++) tickFarmMobs(DT, "over");
 assert.ok(Number.isFinite(legacy.pos.x + legacy.pos.y + legacy.pos.z), "lod: no-playerPos tick runs");
 assert.equal(legacy._lod ?? 0, 0, "lod: no playerPos keeps everyone near");
+
+} // KINDS
 
 // --- late-sync wiring: instance matrices snapshot after every late
 // mover (hold pose, hull pin), or a held mob renders one frame stale.

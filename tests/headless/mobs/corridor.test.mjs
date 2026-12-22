@@ -8,6 +8,13 @@ import {
   ENTRY_R_1W, ENTRY_R_2W, ENTRY_P, MIN_FLANK,
   junctionOptions, pickExit, updateLane,
 } from "../../../src/mobs/corridor.js";
+import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
+
+// This suite is pure cell-graph policy (no voxels, no fabricated mob):
+// every section but the point-probe one under it is body-dims-free by
+// construction. That probe reads the flank points at ±hw, so it runs
+// per kind with hw from the spec.
+const KINDS = ["pig", "cow", "cat", "wolf"];
 
 const N = 0, E = Math.PI / 2, S = Math.PI, W = -Math.PI / 2;
 
@@ -63,12 +70,13 @@ console.log("PASS rayDist");
 // --- 2-wide straight: neighbouring lane is not a branch (no pinball) ---
 // Mob hugging the west wall (x=0.6): the east point probe is free, but the
 // mouth cell continues alongside with a wall beyond — own corridor.
-{
+for (const KIND of KINDS) {
+  const hw = specCircles(LIVESTOCK_SPECS[KIND]).hw;
   const wall = (x) => x < 0 || x > 1;
-  const pointFree = (x) => !wall(Math.floor(x - 0.32)) && !wall(Math.floor(x + 0.32));
+  const pointFree = (x) => !wall(Math.floor(x - hw)) && !wall(Math.floor(x + hw));
   const cellFree = (bx) => !wall(bx);
   const opens = classifyExits(0.6, 2.5, N, pointFree, (bx) => cellFree(bx));
-  assert.deepEqual(new Set(opens), new Set([N, S]));
+  assert.deepEqual(new Set(opens), new Set([N, S]), `${KIND}: own 2-wide lane is not a branch`);
 }
 console.log("PASS no-pinball-2wide");
 

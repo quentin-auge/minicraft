@@ -14,13 +14,14 @@ import { clearEntryClaims } from '../../../src/mobs/entry.js';
 
 const DT = 1 / 60;
 
-function makeCow(x, y, z, yaw = 0) {
-  const spec = LIVESTOCK_SPECS['cow'];
+const KINDS = ["pig", "cow", "cat", "wolf"];
+function makeMob(x, y, z, yaw = 0, kind = "pig") {
+  const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
-    type: 'cow', dim: 'over', pos: { x, y, z }, vel: { y: 0 },
+    type: kind, dim: 'over', pos: { x, y, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
-    maxDrop: spec.drop ?? 1, alive: true, root: null,
+    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     floatCapable: true,
     yaw, yawTarget: yaw, target: { x, z }, wanderT: 1e9,
     legPhase: 0, speed: FARM_WALK, rand: () => 0.37,
@@ -38,14 +39,17 @@ registerInfiniteDim('tnt');
 assert.equal(dimInfinite('tnt'), true, 'TNT sky is infinite');
 assert.equal(SUPPORT_SCAN, 8, 'support scan stays bounded-cost');
 
+for (const KIND of KINDS) {
+  const HW = specCircles(LIVESTOCK_SPECS[KIND]).hw;
+
 // Bounded control: platform at y = 0, feet at y = 1 — legacy reads unchanged.
 {
   resetWorld('over'); setDimension('over'); clearEntryClaims();
   for (let x = -4; x <= 4; x++) for (let z = -4; z <= 4; z++) setBlock(x, 0, z, STONE);
   assert.equal(groundBelow(0.5, 3, 0.5), 1, 'bounded: ground found down to the floor');
-  assert.equal(hasSupport(0.5, 1, 0.5, 0.3), true, 'bounded: standing reads supported');
-  assert.equal(hasSupport(0.5, 3, 0.5, 0.3), false, 'bounded: hovering reads unsupported');
-  const m = makeCow(0.5, 1, 0.5);
+  assert.equal(hasSupport(0.5, 1, 0.5, HW), true, 'bounded: standing reads supported');
+  assert.equal(hasSupport(0.5, 3, 0.5, HW), false, 'bounded: hovering reads unsupported');
+  const m = makeMob(0.5, 1, 0.5, 0, KIND);
   for (let t = 0; t < 120; t++) tickFarmMob(m, DT, (m, rand) => strideTarget(m, null, rand), m.rand);
   assert.equal(m.pos.y, 1, 'bounded: feet stay on the floor');
 }
@@ -56,9 +60,9 @@ assert.equal(SUPPORT_SCAN, 8, 'support scan stays bounded-cost');
   resetWorld('tnt'); setDimension('tnt'); clearEntryClaims();
   for (let x = -16; x <= 16; x++) for (let z = -16; z <= 16; z++) setBlock(x, -11, z, STONE);
   assert.equal(groundBelow(0.5, -8, 0.5), -10, 'infinite: ground found below y = 0');
-  assert.equal(hasSupport(0.5, -10, 0.5, 0.3), true, 'infinite: sub-zero standing reads supported');
-  assert.equal(hasSupport(0.5, -5, 0.5, 0.3), false, 'infinite: hovering still reads unsupported');
-  const m = makeCow(0.5, -10, 0.5);
+  assert.equal(hasSupport(0.5, -10, 0.5, HW), true, 'infinite: sub-zero standing reads supported');
+  assert.equal(hasSupport(0.5, -5, 0.5, HW), false, 'infinite: hovering still reads unsupported');
+  const m = makeMob(0.5, -10, 0.5, 0, KIND);
   m.dim = 'tnt';
   let farthest = 0;
   for (let t = 0; t < 1200; t++) {
@@ -76,12 +80,14 @@ assert.equal(SUPPORT_SCAN, 8, 'support scan stays bounded-cost');
 // picks no target, and never crashes.
 {
   resetWorld('tnt'); setDimension('tnt'); clearEntryClaims();
-  const m = makeCow(0.5, -5, 0.5);
+  const m = makeMob(0.5, -5, 0.5, 0, KIND);
   m.dim = 'tnt';
   for (let t = 0; t < 120; t++) tickFarmMob(m, DT, (m, rand) => strideTarget(m, null, rand), m.rand);
   assert.ok(m.pos.y < -5, `infinite void: the mob falls (y ${m.pos.y.toFixed(2)})`);
   assert.equal(m.target, null, 'infinite void: no walkable target down there');
   assert.equal(hasSupport(m.pos.x, m.pos.y, m.pos.z, m.hw), false, 'infinite void: never supported');
 }
+
+} // KINDS
 
 console.log('subzero.test.mjs: ALL PASS');

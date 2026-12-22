@@ -29,6 +29,10 @@ import { createTarget } from "../../../src/mobs/targets.js";
 import { aabbIntersectsSolid, makeStepOk } from "../../../src/mobs/step.js";
 import { ARRIVE_D } from "../../../src/mobs/roam.js";
 import { makeFarmMob, farmTick, pickTarget } from "./audit/harness.mjs";
+import { LIVESTOCK_SPECS, specCircles, floatTargetY } from "../../../src/mobs/livestock.js";
+import { registerMobType, mobType } from "../../../src/mobs/registry.js";
+// The audit harness registers pig/cow only; cat joins it here (guarded).
+if (!mobType("cat")) registerMobType({ key: "cat", capabilities: { walk: true, float: true, grabbable: true } });
 import { SCENES } from "./audit/scenes.mjs";
 
 const DT = 1 / 60;
@@ -42,6 +46,9 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) setBlock(x, y, z, id);
 }
 
+const KINDS = ["pig", "cow", "cat", "wolf"];
+for (const KIND of KINDS) {
+
 // --- corner-no-stride ---------------------------------------------------
 // L corner: corridor west (x 2..4, z 5) meets corridor north (x 5, z 2..5);
 // both arms 2-3 cells long, so no straight 4 m stride exists anywhere.
@@ -51,7 +58,7 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   fill(0, 1, 0, 8, 2, 8, STONE);
   fill(3, 1, 5, 5, 2, 5, AIR);
   fill(5, 1, 3, 5, 2, 5, AIR);
-  const mob = makeFarmMob("pig", 5.66, 1, 5.45, -1.35, 7);
+  const mob = makeFarmMob(KIND, 5.66, 1, 5.45, -1.35, 7);
   mob.target = null;
   mob.lane = null;
   let left = false;
@@ -129,7 +136,8 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   for (let x = -2; x <= 12; x++) { fill(x, 1, -1, x, 2, -1, STONE); fill(x, 1, 1, x, 2, 1, STONE); }
   // 1-wide corridor along +x at z = 0; the body sits 0.09 into the south
   // wall (graze band) facing west.
-  const mob = makeFarmMob("pig", 5.5, 1, 0.23, -Math.PI / 2, 3);
+  const mob = makeFarmMob(KIND, 5.5, 1, 0.23, -Math.PI / 2, 3);
+  mob.pos.z = mob.hw - 0.09; // 0.09 into the south wall (graze band) at any body width
   assert.ok(aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h), "graze rig: body in the graze band");
   const esc = escapeHeading(mob, true, false);
   assert.ok(esc != null, "escape-graze: an escape exists from the graze band");
@@ -145,7 +153,7 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   world();
   fill(0, 0, 0, 12, 0, 12, STONE);
   for (let x = 0; x <= 12; x++) for (let z = 0; z <= 12; z++) setBlock(x, 1, z, x >= 4 && x <= 8 && z >= 4 && z <= 8 ? WATER : STONE);
-  const mob = makeFarmMob("pig", 4.1, 2, 6.5, -Math.PI / 2, 12);
+  const mob = makeFarmMob(KIND, 4.1, 2, 6.5, -Math.PI / 2, 12);
   const back = makeStepOk(mob, true, false, mob.nose.along, -Math.PI / 2);
   assert.ok(back(4.07, 6.5), "bank-step: stepping back off the water column walks");
   const deeper = makeStepOk(mob, true, false, mob.nose.along, Math.PI / 2);
@@ -159,7 +167,8 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   fill(-6, 0, -6, 6, 0, 6, STONE);
   fill(0, 0, 0, 1, 0, 1, WATER);
   // Pen-like posts around the trough leave the shore as the only way out.
-  const mob = makeFarmMob("pig", 0.6, 0.66, 0.6, 0, 11);
+  const mob = makeFarmMob(KIND, 0.6, 0.66, 0.6, 0, 11);
+  mob.pos.y = floatTargetY(1, mob.h); // the float level for this body (surface top 1)
   mob.target = null;
   let out = false;
   for (let t = 0; t < 600 && !out; t++) {
@@ -179,9 +188,9 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   fill(-7, 1, -5, -1, 2, 5, AIR);
   fill(0, 1, 0, 6, 2, 0, AIR);
   const mobs = [
-    makeFarmMob("pig", 5.4, 1, 0.5, Math.PI / 2, 21),
-    makeFarmMob("cow", 3.3, 1, 0.5, Math.PI / 2, 22),
-    makeFarmMob("pig", 1.2, 1, 0.5, Math.PI / 2, 23),
+    makeFarmMob(KIND, 5.4, 1, 0.5, Math.PI / 2, 21),
+    makeFarmMob(KIND, 3.3, 1, 0.5, Math.PI / 2, 22),
+    makeFarmMob(KIND, 1.2, 1, 0.5, Math.PI / 2, 23),
   ];
   const out = new Set();
   let ghosts = 0;
@@ -201,7 +210,7 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
 // goal cell beside it walled west — the mob walks it to an end.
 {
   SCENES.find((sc) => sc.name === "rugged").build(1);
-  const mob = makeFarmMob("pig", -16.4, 3, -1.5, -Math.PI / 2, 31);
+  const mob = makeFarmMob(KIND, -16.4, 3, -1.5, -Math.PI / 2, 31);
   assert.ok(assignNav(mob, createTarget("block", { x: -18, y: 3, z: -3 })), "nav-end: plan assigned");
   let cleared = -1;
   for (let t = 0; t < 600 && cleared < 0; t++) {
@@ -218,9 +227,10 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   // cell never reaches the cell centre, and never touches the target).
   world();
   fill(-6, 0, -3, 6, 0, 3, STONE);
-  const mob = makeFarmMob("pig", 3.5, 1, 0.5, -Math.PI / 2, 32);
+  const mob = makeFarmMob(KIND, 3.5, 1, 0.5, -Math.PI / 2, 32);
   assert.ok(assignNav(mob, createTarget("block", { x: -1, y: 0, z: 0 })), "wedged-end: plan assigned");
-  mob.pos.x = 0.45;
+  const goalCell = mob.nav.path[mob.nav.path.length - 1];
+  mob.pos.x = goalCell.x + 0.5 + mob.hw + 0.6; // inside reachedEnd reach (hw + 0.75) at any width
   mob.nav.index = mob.nav.path.length - 2;
   assert.equal(navUnstick(mob, null), true, "wedged-end: handled by the plan");
   assert.equal(mob.nav, null, "wedged-end: arrived (plan cleared)");
@@ -231,7 +241,7 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   // the third gives the plan up.
   world();
   fill(-10, 0, -3, 10, 0, 3, STONE);
-  const mob = makeFarmMob("pig", -8.5, 1, 0.5, Math.PI / 2, 41);
+  const mob = makeFarmMob(KIND, -8.5, 1, 0.5, Math.PI / 2, 41);
   assert.ok(assignNav(mob, createTarget("block", { x: 8, y: 0, z: 0 })), "nav-unstick: plan assigned");
   for (let k = 1; k <= NAV_UNSTICK_MAX; k++) {
     assert.ok(navUnstick(mob, null), `nav-unstick: trip ${k} reroutes`);
@@ -245,7 +255,7 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   // unstick() on a planned mob defers to the plan first.
   world();
   fill(-10, 0, -3, 10, 0, 3, STONE);
-  const mob = makeFarmMob("pig", -8.5, 1, 0.5, Math.PI / 2, 42);
+  const mob = makeFarmMob(KIND, -8.5, 1, 0.5, Math.PI / 2, 42);
   assignNav(mob, createTarget("block", { x: 8, y: 0, z: 0 }));
   const act = unstick(mob, "stuck", { supported: true, floating: false, navUnstick: (m) => navUnstick(m, null) });
   assert.equal(act, "nav", "unstick: a plan resolves its own wedge first");
@@ -257,7 +267,7 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   world();
   fill(-10, 0, -3, 10, 1, 3, STONE); // ground tops y=2
   fill(0, 1, 0, 0, 1, 0, AIR); // pit bottom y=1
-  const mob = makeFarmMob("pig", 0.5, 1, 0.5, Math.PI / 2, 43);
+  const mob = makeFarmMob(KIND, 0.5, 1, 0.5, Math.PI / 2, 43);
   mob.target = null;
   assert.equal(escapeHeading(mob, true, false, null, null), null, "step-escape: no datum heading out of the pit");
   const act = unstick(mob, "stuck", { supported: true, floating: false, stepEscape: (m) => tryEscapeStep(m) });
@@ -265,4 +275,6 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   assert.equal(mob.roam?.step, true, "step-escape: a step commit owns the mob");
   console.log("PASS unstick-step-escape");
 }
+} // KINDS
+
 console.log("unstick.test.mjs: ALL PASS");

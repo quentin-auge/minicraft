@@ -138,7 +138,7 @@ export function resetMobMotion(mob) {
   mob.roam = null;
   mob.stepping = false;
   // Maneuvers, hops and regimes own their slice while live; none survives.
-  mob.hop = null;
+  mob.hop = null; mob.pitch = 0;
   mob.hopCd = 0;
   mob.liquid = null;
   mob._detour = false;

@@ -43,13 +43,16 @@ function buildFloor(x0, x1, z0, z1) {
   for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) setBlock(x, 0, z, STONE);
 }
 
-function makeCow(x, z, yaw = 0) {
-  const spec = LIVESTOCK_SPECS['cow'];
+const KINDS = ["pig", "cow", "cat", "wolf"];
+let KIND = "pig";
+
+function makeMob(x, z, yaw = 0, kind = KIND) {
+  const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
-    type: 'cow', dim: 'over', pos: { x, y: FLOOR, z }, vel: { y: 0 },
+    type: kind, dim: 'over', pos: { x, y: FLOOR, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
-    maxDrop: spec.drop ?? 1, alive: true, root: null,
+    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     floatCapable: true,
     yaw, yawTarget: yaw, target: { x, z }, wanderT: 1e9,
     legPhase: 0, speed: FARM_WALK, rand: () => 0.37,
@@ -249,10 +252,12 @@ function flyUntilLanded(m, maxTicks = 480) {
   console.log(`launcher: vy ${v.vy.toFixed(2)}, vh ${vh.toFixed(2)}, range ${travel.toFixed(2)}`);
 }
 
+for (KIND of KINDS) {
+
 // Crater exit: a mob inside R=15 lands outside R, supported, unharmed.
 {
   buildFloor(-110, 110, -110, 110);
-  const m = makeCow(5.5, 0.5);
+  const m = makeMob(5.5, 0.5);
   const v = computeMegaLaunch(m.pos.x, m.pos.y + m.h / 2, m.pos.z, 0, 0, 0, 15);
   assert.ok(v, 'inside body launches');
   launchMobBlast(m, v.vx, v.vy, v.vz);
@@ -270,7 +275,7 @@ function flyUntilLanded(m, maxTicks = 480) {
 // ground-band wall and lands inside the level — never outside, never stuck.
 {
   buildFloor(-110, 110, -110, 110);
-  const m = makeCow(90.5, 0.5);
+  const m = makeMob(90.5, 0.5);
   const v = computeMegaLaunch(m.pos.x, m.pos.y + m.h / 2, m.pos.z, 80, 0, 0, 15);
   assert.ok(v && v.vx > 0, 'wall-bound body launches outward');
   launchMobBlast(m, v.vx, v.vy, v.vz);
@@ -288,7 +293,7 @@ function flyUntilLanded(m, maxTicks = 480) {
 {
   registerInfiniteDim('tnt');
   resetWorld('tnt'); setDimension('tnt'); clearEntryClaims();
-  const m = makeCow(0.5, 0.5);
+  const m = makeMob(0.5, 0.5);
   m.dim = 'tnt';
   m.pos.y = 100;
   const v = computeMegaLaunch(m.pos.x, m.pos.y + m.h / 2, m.pos.z, 0, 100, 0, 15);
@@ -340,7 +345,7 @@ function flyUntilLanded(m, maxTicks = 480) {
   for (let t = 0; t * DT < 30; t++) stepAir(v, DT);
   assert.equal(v.y, TERMINAL_VELOCITY, 'shared rule clamps the fall');
   resetWorld('tnt'); setDimension('tnt'); clearEntryClaims();
-  const m = makeCow(0.5, 0.5);
+  const m = makeMob(0.5, 0.5);
   m.dim = 'tnt';
   m.pos.y = 200;
   for (let t = 0; t < 600; t++) tickFarmMob(m, DT, () => m.target, m.rand);
@@ -351,7 +356,7 @@ function flyUntilLanded(m, maxTicks = 480) {
 // Outside R: no launch, the mob keeps its feet.
 {
   buildFloor(-40, 40, -40, 40);
-  const m = makeCow(30.5, 0.5);
+  const m = makeMob(30.5, 0.5);
   assert.equal(computeMegaLaunch(m.pos.x, m.pos.y + m.h / 2, m.pos.z, 0, 0, 0, 15), null,
     'outside R: no launch');
   for (let t = 0; t < 60; t++) tickFarmMob(m, DT, () => m.target, m.rand);
@@ -398,7 +403,7 @@ function flyUntilLanded(m, maxTicks = 480) {
     setBlock(x, 1, z, WATER);
     setBlock(x, 2, z, WATER);
   }
-  const m = makeCow(-4.5, 0.5);
+  const m = makeMob(-4.5, 0.5);
   m.pos.y = 5;
   launchMobBlast(m, 10, -1, 0);
   let t = 0;
@@ -441,11 +446,11 @@ function flyUntilLanded(m, maxTicks = 480) {
   registerMoonDim('over');
   setBlock(10, MOON_MIN_Y + 10, 10, MOON); markMoonDirty();
   assert.equal(isMoonGone(), false, 'seeded moon block: moon lives');
-  const hi = makeCow(0.5, 0.5);
+  const hi = makeMob(0.5, 0.5);
   hi.pos.y = MOON_MIN_Y + 50;
   for (let t = 0; t < 60; t++) stepVertical(hi, DT, null, false, false);
   assert.ok(Math.abs(hi.vel.y - (-GRAVITY / 2)) < 0.05, `half-g plain fall (got ${hi.vel.y})`);
-  const lo = makeCow(2.5, 0.5);
+  const lo = makeMob(2.5, 0.5);
   lo.pos.y = 100;
   for (let t = 0; t < 60; t++) stepVertical(lo, DT, null, false, false);
   assert.ok(Math.abs(lo.vel.y - (-GRAVITY)) < 0.05, `full-g below the moon (got ${lo.vel.y})`);
@@ -459,21 +464,21 @@ function flyUntilLanded(m, maxTicks = 480) {
 {
   resetWorld('over'); setDimension('over'); clearEntryClaims();
   buildFloor(92, 100, -4, 4);
-  const edge = makeCow(95.5, 0.5);
+  const edge = makeMob(95.5, 0.5);
   edge.target = { x: 99.5, z: 0.5 };
   for (let t = 0; t < 180; t++) tickFarmMob(edge, DT, () => edge.target, edge.rand);
   assert.ok(edge.pos.x <= 97 - edge.hw + 1e-6, `ground mob stopped at invisible wall (x=${edge.pos.x})`);
   assert.ok(edge.pos.x > 96 - edge.hw, `rim columns walkable past the old line (x=${edge.pos.x})`);
   // High platform inside the level, still below the band mid-plane: walled.
   for (let x = 60; x <= 110; x++) for (let z = -4; z <= 4; z++) setBlock(x, 900, z, STONE);
-  const low = makeCow(80.5, 0.5);
+  const low = makeMob(80.5, 0.5);
   low.pos.y = 901; low.fallFrom = 901;
   low.target = { x: 105.5, z: 0.5 };
   for (let t = 0; t < 180; t++) tickFarmMob(low, DT, () => low.target, low.rand);
   assert.ok(low.pos.x <= 97 - low.hw + 1e-6, `sub-mid-plane sky mob walled (x=${low.pos.x})`);
   // Deep-space platform above the band mid-plane: no walls at all.
   for (let x = 192; x <= 204; x++) for (let z = -4; z <= 4; z++) setBlock(x, PLANET_MIN_Y + 40, z, STONE);
-  const sky = makeCow(195.5, 0.5);
+  const sky = makeMob(195.5, 0.5);
   sky.pos.y = PLANET_MIN_Y + 41; sky.fallFrom = sky.pos.y;
   sky.target = { x: 202.5, z: 0.5 };
   for (let t = 0; t < 180; t++) tickFarmMob(sky, DT, () => sky.target, sky.rand);
@@ -486,7 +491,7 @@ function flyUntilLanded(m, maxTicks = 480) {
 {
   resetWorld('nether'); setDimension('nether'); clearEntryClaims();
   for (let x = -110; x <= 110; x++) for (let z = -110; z <= 110; z++) setBlock(x, 0, z, STONE);
-  const m = makeCow(90.5, 0.5);
+  const m = makeMob(90.5, 0.5);
   m.dim = 'nether';
   const v = computeMegaLaunch(m.pos.x, m.pos.y + m.h / 2, m.pos.z, 80, 0, 0, 15);
   assert.ok(v && v.vx > 0, 'nether wall-bound body launches outward');
@@ -503,7 +508,7 @@ function flyUntilLanded(m, maxTicks = 480) {
 {
   resetWorld('end'); setDimension('end'); clearEntryClaims();
   for (let x = -36; x <= 36; x++) for (let z = -36; z <= 36; z++) setBlock(x, 0, z, STONE);
-  const m = makeCow(33.5, 0.5);
+  const m = makeMob(33.5, 0.5);
   m.dim = 'end';
   const v = computeMegaLaunch(m.pos.x, m.pos.y + m.h / 2, m.pos.z, 30, 0, 0, 15);
   assert.ok(v && v.vx > 0, 'end wall-bound body launches outward');
@@ -520,7 +525,7 @@ function flyUntilLanded(m, maxTicks = 480) {
 // episode memories stamped at the launch spot never ride the arc.
 {
   buildFloor(-6, 6, -6, 6);
-  const m = makeCow(0.5, 0.5);
+  const m = makeMob(0.5, 0.5);
   m.stepTrail = [{ x: 0.5, z: 0.5, t: 0 }];
   m._ledgeSeen = new Map([['k', { fails: 3 }]]);
   m._ledgeDraws = new Map([['k', { t: 0 }]]);
@@ -547,3 +552,5 @@ function flyUntilLanded(m, maxTicks = 480) {
 }
 
 console.log('blast.test.mjs: ALL PASS');
+
+} // KINDS

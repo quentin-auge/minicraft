@@ -1048,7 +1048,7 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
       // special: mid-air stance never equals the landing cell, so falls and
       // pops keep flying their locked line until touchdown.
       if (chainStepCommit(mob)) chained = true;
-      else { mob.roam = null; mob.target = null; }
+      else { mob.roam = null; mob.target = null; mob._hopConsumedT = 6; }
     }
     if (!chained && (!r || !r.mode || broken || arrived || expired || timedOut || !mob.target)) {
       decide(mob, dt, supported, floating, rand, pickTarget, blocked);
@@ -1141,6 +1141,11 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   if (c.detour) {
     const [fax, faz] = dirVec(c.axis);
     yawGoal = Math.atan2(c.target.x - fax - mob.pos.x, c.target.z - faz - mob.pos.z);
+  } else if (mob._dockFace != null && ((isStepCommit(mob) && c.stepSign === 1) || mob.nav != null)) {
+    // Dock alignment wait (mover): face the hop's axis while the
+    // install gate waits on alignment — the flight-line aim below
+    // would hold the yaw a few degrees off the axis forever.
+    yawGoal = mob._dockFace;
   } else if (forceHeading != null && !c.smooth && !c.entry && !c.escape && !driveLockedStair(mob) && !(mob._turnAway > 0)) {
     // Group-plan override (forecast.js): the latched evasion heading wins
     // over the point re-aim for the tick. Entries never steer (slow-only):
@@ -1153,13 +1158,17 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     // tick, or the planner would yank the mob straight back into the peer
     // the maneuver is leaving.
     yawGoal = forceHeading;
-  } else if (c.diag === true && c.heading != null) {
-    // A planned stair segment drives pure pursuit on its edge axis
-    // (stairAimYaw): the locked heading alone walks parallel forever
-    // from an off-axis landing and drifts into the flank wall, the
-    // bearing to the centre swings left/right as it is approached —
-    // the aim point on the shared flight line does neither.
-    yawGoal = stairAimYaw(mob, c.heading, c.target);
+  } else if ((c.diag === true && c.heading != null)
+    || (isStepCommit(mob) && c.stepSign === 1 && c.stepYaw != null)) {
+    // A planned stair segment — and a yellow step climb — drives pure
+    // pursuit on its edge axis (stairAimYaw): the locked heading alone
+    // walks parallel forever from an off-axis landing and drifts into
+    // the flank wall, the bearing to the centre swings left/right as
+    // it is approached — the aim point on the shared flight line does
+    // neither. The yellow climb used the live bearing: pressed at a
+    // diagonal riser it pivots with the bearing, grinds the corner
+    // cell, and the stall release abandons a hop the dock could fly.
+    yawGoal = stairAimYaw(mob, c.diag === true ? c.heading : c.stepYaw, c.target);
   } else {
     yawGoal = Math.atan2(c.target.x - mob.pos.x, c.target.z - mob.pos.z);
   }

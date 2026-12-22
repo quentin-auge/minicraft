@@ -1,7 +1,7 @@
 // Farm-livestock specs and pen-spawn policy, three-free (headless-testable).
 // Visuals (farm.js) build meshes from LIVESTOCK_SPECS; movement dispatches
-// on the registry capability flags (walk + float for pig, cow and wolf).
-// Anticipated kinds reuse the same shape: chicken/cat add jump,
+// on the registry capability flags (walk + float for pig, cow and cat).
+// Anticipated kinds reuse the same shape: chicken/wolf add jump,
 // fish swaps walk+float for swim, birds add fly.
 import { AIR, BLOCK_INFO, CLOUD, LEAVES, LOG, MOON, isLiquid } from "../core/blocks.js";
 import { hash2 } from "../core/noise.js";
@@ -16,13 +16,13 @@ export const FARM_WALK_DIVISOR = 2.2;
 // Quadruped body plan, in body-length units straight from master's pig/cow
 // builders: a new farm animal is data here, never a builder fork.
 // drop is the deepest legal step down, stepUp the highest legal step UP
-// — DRY windows only, per kind (pig/cow/wolf 1: stairs climb like they
-// descend, through the generalized step hop). Wet entry/exit steps
-// read through step.js `effStepUp` (the float drive's virtual +1), so
-// liquid steps stay at one block for every kind.
+// — DRY windows only, per kind (pig/cow 1: stairs climb like they
+// descend, through the generalized step hop; the cat steps 5 dry — see
+// its spec). Wet entry/exit windows are NOT per-kind: the global
+// WET_STEP = 1 rule below caps every mob's liquid step at one block.
 export const LIVESTOCK_SPECS = {
   pig: {
-    hw: 0.32, h: 0.92, drop: 1, stepUp: 1,
+    hw: 0.32, h: 0.92, drop: 1, stepUp: 1, label: "Pig",
     body: { size: [0.86, 0.62, 1.16], at: [0, 0.6, 0] },
     head: { size: [0.52, 0.52, 0.46], at: [0, 0.76, 0.68] },
     snout: { size: [0.3, 0.2, 0.14], at: [0, 0.68, 0.94] },
@@ -32,7 +32,7 @@ export const LIVESTOCK_SPECS = {
     colors: { body: 0xf2aeb2, leg: 0x8f5a5e, snout: 0xd98286 },
   },
   cow: {
-    hw: 0.32, h: 1.3, drop: 1, stepUp: 1,
+    hw: 0.32, h: 1.3, drop: 1, stepUp: 1, label: "Cow",
     body: { size: [0.9, 0.72, 1.26], at: [0, 0.78, 0] },
     spots: [
       { size: [0.28, 0.02, 0.32], at: [0.12, 1.15, -0.18] },
@@ -46,6 +46,53 @@ export const LIVESTOCK_SPECS = {
     legs: { size: [0.24, 0.46, 0.24], at: [[-0.32, 0.23, -0.42], [0.32, 0.23, -0.42], [-0.32, 0.23, 0.42], [0.32, 0.23, 0.42]] },
     tail: { kind: "strand", at: [0, 1.02, -0.63] },
     colors: { body: 0xf5f0eb, spot: 0x3b342f, leg: 0x6b5a48, snout: 0xde9aa0 },
+  },
+  // Master's cat, body plan as data: hw/h are his baby-villager AABB
+  // (0.16/0.98), parts straight from makeCatMesh. Same farm capabilities
+  // as pig/cow (walk + float + grabbable) but steps 5 up/down ON DRY
+  // ground (drop/stepUp 5 through the generalized step hop); wet
+  // entry/exit stays capped at the global WET_STEP 1 like every mob.
+  // Three robes,
+  // equiprobable (master weighted ginger ×2; here uniform): each robe is
+  // a full color map — body coat, light belly/muzzle/tail-tip (coat-role
+  // parts: they take the debug tint exactly), pink nose, eyes (ink —
+  // except the black robe's green eyes, so they read on dark fur); legs
+  // take the robe body color. No back stripes.
+  cat: {
+    hw: 0.16, h: 0.98, drop: 5, stepUp: 5, label: "Cat",
+    body: { size: [0.3, 0.28, 0.55], at: [0, 0.42, 0] },
+    head: { size: [0.3, 0.28, 0.28], at: [0, 0.68, 0.36] },
+    snout: { size: [0.16, 0.1, 0.1], at: [0, 0.63, 0.52], slot: "coatmark" },
+    ears: { size: [0.1, 0.12, 0.05], at: [[-0.1, 0.86, 0.32], [0.1, 0.86, 0.32]] },
+    // Eyes are touching plates on the head front (cow-eye style), never sunk in.
+    eyes: { size: [0.0408, 0.048, 0.01], at: [[-0.09, 0.72, 0.505], [0.09, 0.72, 0.505]] },
+    extras: [
+      // Color markings are flush faces-only shells (3mm proud of the host
+      // surface, anti-z-fight only) or touching plates — never through-boxes,
+      // whose buried faces slice through the translucent ghost pools. Belly:
+      // the shell spans only the part below the body (bottom 0.247, top face
+      // omitted against the body's underside). The back carries no stripes.
+      // Structural parts (body/head/snout/ears/legs/tail) stay boxes, so a
+      // translucent cat reads as assembled blocks like cow/pig.
+      { size: [0.226, 0.033, 0.406], at: [0, 0.2635, 0.02], color: "light", slot: "coatmark", faces: ["-y", "+x", "-x", "+z", "-z"] },
+      { size: [0.06, 0.05, 0.02], at: [0, 0.67, 0.58], color: "nose", slot: "nose" },
+    ],
+    legs: { size: [0.11, 0.3, 0.11], at: [[-0.1, 0.15, -0.18], [0.1, 0.15, -0.18], [-0.1, 0.15, 0.18], [0.1, 0.15, 0.18]] },
+    tail: {
+      kind: "upright", at: [0, 0.74, -0.3],
+      parts: [
+        // Tail constants scaled about the base end (planted in the rump),
+        // so the shorter tail stays attached.
+        { size: [0.08, 0.315, 0.08], at: [0, -0.0667, 0.0101], color: "body", rotX: -0.15 },
+        // Tail tip: open-bottom shell sleeve 3mm proud of the tail surface.
+        { size: [0.086, 0.0742, 0.086], at: [0, 0.0733, -0.0144], color: "light", slot: "coatmark", rotX: -0.15, faces: ["+y", "+x", "-x", "+z", "-z"] },
+      ],
+    },
+    robes: [
+      { body: 0xdd8a3c, light: 0xf5f0e6, nose: 0xd98a94, snout: 0xf5f0e6, eye: 0x111111 },
+      { body: 0x1a1a1a, light: 0xf5f0e6, nose: 0xd98a94, snout: 0xf5f0e6, eye: 0x3d9e63 },
+      { body: 0xf5f0e6, light: 0xc9c5bd, nose: 0xd98a94, snout: 0xc9c5bd, eye: 0x111111 },
+    ],
   },
   // Master's wolf, body plan as data: hw/h are his AABB (0.30/0.90), parts
   // straight from makeWolfMesh. Same farm capabilities and dry windows as
@@ -80,7 +127,10 @@ export const LIVESTOCK_SPECS = {
 
 // Wet step window (normative, global): liquid entry/exit steps cap at
 // 1 for EVERY mob — banks only, never a wet multi-hop. The per-kind
-// custom `stepUp`/`drop` in the specs above is DRY-only.
+// custom `stepUp`/`drop` in the specs below is DRY-only; wet reads go
+// through this one constant (step.js wetStepUpOf/wetDropOf re-export
+// it, liquidcolumn reads it directly) — no per-kind or per-mob wet
+// override exists anywhere.
 export const WET_STEP = 1;
 
 // Per-mob color map: robe index into spec.robes when the kind carries
@@ -99,11 +149,11 @@ export function pickRobe(spec, rand = Math.random) {
 // `body` is the coat; every part carries a role — "coat" (renders the
 // tint hex EXACTLY, whatever the natural robe: a black cat turns pure
 // blue, not a blue-tinted black), "shade" (the tint scaled by the part's
-// relative luminance against the coat, clamped 0..1), "fixed" (the
-// natural color, untouched). Roles are NOT per-spec data: the builder
-// derives each part's role from its anatomical slot via the single
-// PAINT_ROLES table below (normative, ARCHITECTURE.md). Pure hex math
-// above; the table is the only role authority.
+// relative luminance against the coat, clamped 0..1 — legs:
+// coat-derived shading), "fixed" (the natural color, untouched —
+// eyes, spots, contrast markings). A part's role is its spec `coat` field
+// when present, else the builder default in farm.js (body-colored parts
+// coat, leg-colored shade, everything else fixed). Pure hex math.
 export function hexLum(hex) {
   const r = ((hex >> 16) & 255) / 255, g = ((hex >> 8) & 255) / 255, b = (hex & 255) / 255;
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -116,6 +166,12 @@ export function coatShadeFactor(partHex, bodyHex) {
   const body = hexLum(bodyHex ?? 0xffffff);
   return body > 1e-6 ? Math.min(1, Math.max(0, hexLum(partHex) / body)) : 1;
 }
+export function resolveCoatColor(tintHex, role, partHex, bodyHex) {
+  if (tintHex == null) return partHex;
+  if (role === "coat") return tintHex;
+  if (role === "shade") return scaledHex(tintHex, coatShadeFactor(partHex, bodyHex));
+  return partHex;
+}
 
 // Normative paint roles (ARCHITECTURE.md, "Paint roles"): every farm
 // quadruped part carries an anatomical SLOT, and the slot alone decides
@@ -123,22 +179,18 @@ export function coatShadeFactor(partHex, bodyHex) {
 // so a future mob inherits this table by construction (adding a slot
 // means adding a row here in the same commit). Markings: spots,
 // stripes and bellies share the `marking` slot; the nose piece
-// (nostrils or a nose extra) is `nose`.
-export const PAINT_SLOTS = ["body", "head", "snout", "nose", "eyes", "ears", "horns", "marking", "legs", "tail"];
+// (nostrils or a nose extra) is `nose`. The cat's coat-exact markings
+// (belly, muzzle, tail tip) carry the `coatmark` slot instead.
+export const PAINT_SLOTS = ["body", "head", "snout", "nose", "eyes", "ears", "horns", "marking", "coatmark", "legs", "tail"];
 export const PAINT_ROLES = {
-  body: "coat", head: "coat", ears: "shade", tail: "shade", snout: "shade",
-  legs: "shade", marking: "shade", nose: "fixed", eyes: "fixed", horns: "fixed",
+  body: "coat", head: "coat", coatmark: "coat",
+  ears: "shade", tail: "shade", snout: "shade", legs: "shade", marking: "shade",
+  nose: "fixed", eyes: "fixed", horns: "fixed",
 };
 export function paintRole(slot) {
   const role = PAINT_ROLES[slot];
   if (!role) throw new Error(`Unknown paint slot: ${slot}`);
   return role;
-}
-export function resolveCoatColor(tintHex, role, partHex, bodyHex) {
-  if (tintHex == null) return partHex;
-  if (role === "coat") return tintHex;
-  if (role === "shade") return scaledHex(tintHex, coatShadeFactor(partHex, bodyHex));
-  return partHex;
 }
 
 // Body circles derived from the visual spec: core half-width plus nose
@@ -150,7 +202,7 @@ export function resolveCoatColor(tintHex, role, partHex, bodyHex) {
 // radius, so the slightest ray intersection latches — no margin, exact
 // extents. Physics keeps the tight hw/h; only picking reads grabR/grabH.
 // Pure and headless-testable.
-const CIRCLE_PARTS = ["body", "head", "snout", "ears", "eyes", "nostrils", "horns", "legs", "spots"];
+const CIRCLE_PARTS = ["body", "head", "snout", "eyes", "nostrils", "horns", "legs", "spots", "ears", "extras"];
 // Rearward slack for the tail group origin: exact for backward tails
 // (pig coil), a conservative overestimate for hanging ones (cow strand)
 // — stopping earlier near walls behind is always the safe direction.
@@ -159,15 +211,19 @@ export function specCircles(spec) {
   const hw = spec.hw ?? 0.3;
   let top = spec.h ?? 1, front = hw, back = -hw, side = hw, noseW = 0;
   for (const k of CIRCLE_PARTS) {
-    const p = spec[k];
-    if (!p || !p.size || !p.at) continue;
-    const ats = Array.isArray(p.at[0]) ? p.at : [p.at];
-    for (const a of ats) {
-      front = Math.max(front, a[2] + p.size[2] / 2);
-      back = Math.min(back, a[2] - p.size[2] / 2);
-      side = Math.max(side, Math.abs(a[0]) + p.size[0] / 2);
-      top = Math.max(top, a[1] + p.size[1] / 2);
-      if (k === "head" || k === "snout") noseW = Math.max(noseW, p.size[0] / 2);
+    const raw = spec[k];
+    if (!raw) continue;
+    // `extras` is a part list; every other key is a single part.
+    for (const p of Array.isArray(raw) ? raw : [raw]) {
+      if (!p?.size || !p?.at) continue;
+      const ats = Array.isArray(p.at[0]) ? p.at : [p.at];
+      for (const a of ats) {
+        front = Math.max(front, a[2] + p.size[2] / 2);
+        back = Math.min(back, a[2] - p.size[2] / 2);
+        side = Math.max(side, Math.abs(a[0]) + p.size[0] / 2);
+        top = Math.max(top, a[1] + p.size[1] / 2);
+        if (k === "head" || k === "snout") noseW = Math.max(noseW, p.size[0] / 2);
+      }
     }
   }
   if (spec.tail?.at) back = Math.min(back, spec.tail.at[2] - TAIL_BACK_EXTRA);

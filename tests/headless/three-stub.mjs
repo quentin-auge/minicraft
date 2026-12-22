@@ -74,10 +74,27 @@ class DummyGeometry extends dummy {
   getAttribute(name) { return this.attributes[name]; }
   setDrawRange() {}
 }
-class DummyMaterial extends dummy {}
+class DummyMaterial extends dummy {
+  constructor(...args) {
+    super(...args);
+    // Like three: numeric color/emissive options become Color objects.
+    if (typeof this.color === "number") this.color = new Color(this.color);
+    if (typeof this.emissive === "number") this.emissive = new Color(this.emissive);
+  }
+  // Like three: clone deep-copies color/emissive so per-mob material
+  // clones (enderman coat paint) stay independent in the stub too.
+  clone() {
+    const c = Object.create(Object.getPrototypeOf(this));
+    Object.assign(c, this);
+    if (this.color?.clone) c.color = this.color.clone();
+    if (this.emissive?.clone) c.emissive = this.emissive.clone();
+    return c;
+  }
+}
 class DummyObject extends dummy {
   constructor() {
     super();
+    this.userData = {};
     this.position = new Vector3();
     this.rotation = new Euler();
     this.scale = new Vector3(1, 1, 1);
@@ -87,6 +104,7 @@ class DummyLight extends dummy {}
 class DummyMesh extends dummy {
   constructor(...args) {
     super(...args);
+    this.userData = {};
     this.position = new Vector3();
     this.rotation = new Euler();
     this.scale = new Vector3(1, 1, 1);
@@ -149,6 +167,12 @@ class StubBoxGeometry extends DummyGeometry {
 }
 export const BoxGeometry = StubBoxGeometry;
 export const PlaneGeometry = DummyGeometry;
+export class Shape {
+  moveTo() {}
+  lineTo() {}
+  closePath() {}
+}
+export const ShapeGeometry = DummyGeometry;
 export const SphereGeometry = DummyGeometry;
 export const BufferGeometry = DummyGeometry;
 export const InstancedMesh = class extends DummyMesh {
@@ -168,6 +192,13 @@ class DummyBufferAttribute extends dummy {
 export const BufferAttribute = DummyBufferAttribute;
 export const Float32BufferAttribute = DummyBufferAttribute;
 export const Matrix4 = dummy;
+export class Raycaster {
+  constructor() { this.camera = null; }
+  set() {}
+  setFromCamera() {}
+  intersectObject() { return []; }
+  intersectObjects() { return []; }
+}
 export const CanvasTexture = dummy;
 export const Sphere = dummy;
 

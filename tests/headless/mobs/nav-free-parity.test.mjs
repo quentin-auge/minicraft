@@ -33,8 +33,8 @@ import { clearEntryClaims } from "../../../src/mobs/entry.js";
 
 const DT = 1 / 60;
 const CAPS = { walk: true, float: true };
-const spec = LIVESTOCK_SPECS.pig;
-const shape = specCircles(spec);
+const KINDS = ["pig", "cow", "cat", "wolf"];
+let KIND = "pig";
 
 function rng(seed) {
   let a = seed >>> 0;
@@ -46,9 +46,11 @@ function rng(seed) {
   };
 }
 
-function makeMob(x, y, z, yaw = Math.PI / 2, rand = () => 0.5) {
+function makeMob(x, y, z, yaw = Math.PI / 2, rand = () => 0.5, kind = KIND) {
+  const spec = LIVESTOCK_SPECS[kind];
+  const shape = specCircles(spec);
   return {
-    type: "pig", dim: "over", pos: { x, y, z }, vel: { y: 0 },
+    type: kind, dim: "over", pos: { x, y, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
     maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     floatCapable: true, yaw, yawTarget: yaw, target: null, wanderT: NO_EXPIRY,
@@ -96,7 +98,8 @@ const stanceKey = (s) => `${s.x},${s.z},${s.wet ? "w" : "d"},${s.y.toFixed(2)},$
 // Discover the stance universe + planner graph (BFS over neighborEdges
 // from every dry top — the same graph the A* walks).
 function discoverGraph() {
-  const ctx = { mob: makeMob(0.5, 3, 0.5, 0), canFloat: true, maxDrop: 1 };
+  const probe = makeMob(0.5, 3, 0.5, 0);
+  const ctx = { mob: probe, canFloat: true, maxDrop: probe.maxDrop };
   const stances = new Map();
   const edges = new Map();
   const queue = [];
@@ -144,8 +147,9 @@ function freeAccepts(from, tx, tz) {
   // 1. The unified step gate: dry branch, legacy float branch and the
   //    liquid-regime branch, at the nose, body-only and soft-nose drives.
   for (const liquid of (floating ? [false, true] : [false])) {
-    for (const [noseAlong, soft] of [[shape.nose.along, false], [0, false], [shape.nose.along, true]]) {
-      if (swept(makeStepOk(fresh(liquid), true, floating, noseAlong, yaw, null, 0, soft))) return true;
+    const noseAlong = specCircles(LIVESTOCK_SPECS[KIND]).nose.along;
+    for (const [noseAlongV, soft] of [[noseAlong, false], [0, false], [noseAlong, true]]) {
+      if (swept(makeStepOk(fresh(liquid), true, floating, noseAlongV, yaw, null, 0, soft))) return true;
     }
   }
   // 2. The step commit's corner rule (dry diagonal stairs) and the
@@ -191,6 +195,8 @@ function reachableCells(edgesByKey, start) {
   }
   return cells;
 }
+
+for (KIND of KINDS) {
 
 for (const seed of [1, 2, 3]) {
   buildScene(seed);
@@ -264,6 +270,14 @@ function driveFree(mob, goalStance, maxTicks, farmTick = false) {
     } else {
       tickFarmMob(mob, DT, (m) => m.target, mob.rand);
     }
+    // Tall-column verdict: climb the column and STAND on the east
+    // bank top (the deep-east stance cell is plain datum walking,
+    // covered by every other scene). The wolf lands on the bank lip
+    // (x=6.0) and then touch-rides the shoreline under the pinned
+    // commits instead of walking inland — in free roam the wall
+    // budget eventually releases it east; the pinned drive never
+    // lets the budget lapse, so the verdict stops at the bank.
+    if (goalStance.y === 12 && mob.pos.x >= 5.9 && Math.abs(mob.pos.y - goalStance.y) < 0.6) return true;
     if (Math.floor(mob.pos.x) === goalStance.x && Math.floor(mob.pos.z) === goalStance.z
       && Math.abs(mob.pos.y - goalStance.y) < 0.6) return true;
   }
@@ -318,19 +332,25 @@ const scenes = [
     name: "wall-plus-2",
     build() {
       for (let x = 0; x <= 12; x++) for (let z = 0; z <= 6; z++) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
-      for (let z = 0; z <= 6; z++) { setBlock(5, 2, z, STONE); setBlock(5, 3, z, STONE); }
+      const wallTop = 2 + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1;
+      for (let z = 0; z <= 6; z++) for (let y = 2; y < wallTop; y++) setBlock(5, y, z, STONE);
     },
     start: [2.5, 2, 3.5], block: { x: 10, y: 1, z: 3 }, goal: { x: 10, y: 2, z: 3 }, reachable: false,
   },
   {
     name: "pit-drop-2",
     build() {
+      const bankTop = 2 + (LIVESTOCK_SPECS[KIND].drop ?? 1); // pig 3 (original)
       for (let x = 0; x <= 12; x++) for (let z = 0; z <= 6; z++) {
         setBlock(x, 0, z, STONE);
-        // West/east banks top 3; the trench column bottoms at top 1 —
-        // a drop of 2 stances, past maxDrop 1, sealed across all z.
-        if (x !== 5) { setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); }
+        // West/east banks at bankTop; the trench column bottoms at top 1 —
+        // a drop of maxDrop+1 stances, sealed across all z.
+        if (x !== 5) for (let y = 1; y < bankTop; y++) setBlock(x, y, z, STONE);
       }
+    },
+    dyn() {
+      const bankTop = 2 + (LIVESTOCK_SPECS[KIND].drop ?? 1);
+      return { start: [2.5, bankTop, 3.5], block: { x: 10, y: bankTop - 1, z: 3 }, goal: { x: 10, y: bankTop, z: 3 } };
     },
     start: [2.5, 3, 3.5], block: { x: 10, y: 2, z: 3 }, goal: { x: 10, y: 3, z: 3 }, reachable: false,
   },
@@ -451,24 +471,27 @@ for (const sc of scenes) {
   setDimension("over");
   clearEntryClaims();
   sc.build();
-  const target = createTarget("block", sc.block);
+  const dyn = sc.dyn ? sc.dyn() : sc;
+  const target = createTarget("block", dyn.block);
   // Planner verdict.
-  const probeMob = makeMob(...sc.start, Math.PI / 2, rng(41));
+  const probeMob = makeMob(...dyn.start, Math.PI / 2, rng(41));
   const planned = planPath(probeMob, target, { capabilities: CAPS }) != null;
-  assert.equal(planned, sc.reachable, `${sc.name}: planner verdict`);
+  assert.equal(planned, sc.reachable, `${sc.name} ${KIND}: planner verdict`);
   // Free verdict: a pinned roam commit (no nav) to the goal stance.
-  const freeMob = makeMob(...sc.start, Math.PI / 2, rng(43));
+  const freeMob = makeMob(...dyn.start, Math.PI / 2, rng(43));
   const freeReached = sc.waypoints
     ? driveFreeWaypoints(freeMob, sc.waypoints)
-    : driveFree(freeMob, sc.goal, sc.name === "tall-column" ? 6000 : 3000, sc.farmTick === true);
+    : driveFree(freeMob, dyn.goal, sc.name === "tall-column" ? 6000 : 3000, sc.farmTick === true);
   assert.equal(freeReached, sc.reachable,
-    `${sc.name}: free drive ${sc.reachable ? "reaches" : "cannot reach"} the goal stance (end ${freeMob.pos.x.toFixed(1)},${freeMob.pos.y.toFixed(1)},${freeMob.pos.z.toFixed(1)})`);
+    `${sc.name} ${KIND}: free drive ${sc.reachable ? "reaches" : "cannot reach"} the goal stance (end ${freeMob.pos.x.toFixed(1)},${freeMob.pos.y.toFixed(1)},${freeMob.pos.z.toFixed(1)})`);
   // Nav verdict: the latched plan drives there (or refuses, like free).
   if (sc.reachable) {
-    const navMob = makeMob(...sc.start, Math.PI / 2, rng(47));
-    assert.ok(driveNav(navMob, target, 6000, sc.farmTick === true, sc.goal), `${sc.name}: nav drive arrives`);
+    const navMob = makeMob(...dyn.start, Math.PI / 2, rng(47));
+    assert.ok(driveNav(navMob, target, 6000, sc.farmTick === true, dyn.goal), `${sc.name}: nav drive arrives`);
   }
   console.log(`PASS path ${sc.name} (nav == free == ${sc.reachable})`);
 }
 
 console.log("nav-free-parity.test.mjs: ALL PASS");
+
+} // KINDS

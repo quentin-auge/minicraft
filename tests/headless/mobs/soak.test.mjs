@@ -8,7 +8,8 @@ import { AIR, DIRT, STONE, WATER, LOG, LEAVES } from "../../../src/core/blocks.j
 import { setDimension, resetWorld, setBlock, getBlock, worldRevision } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob, aabbIntersectsSolid } from "../../../src/mobs/mover.js";
-import { NO_EXPIRY } from "../../../src/mobs/step.js";
+import { NO_EXPIRY, centerHeadroom } from "../../../src/mobs/step.js";
+import { rayDist } from "../../../src/mobs/corridor.js";
 import {
   armReaction, tickReactions, variantAt, clearReactionAt, resetReactionMemory,
   onReaction,
@@ -41,11 +42,13 @@ function fresh() {
   resetPines();
 }
 
-function makeMob(x, y, z, seed = 1) {
-  const spec = LIVESTOCK_SPECS.pig;
+const KINDS = ["pig", "cow", "cat", "wolf"];
+let KIND = "pig";
+function makeMob(x, y, z, seed = 1, kind = KIND) {
+  const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   const mob = {
-    type: "pig", dim: "over", pos: { x, y, z }, vel: { x: 0, y: 0, z: 0 },
+    type: kind, dim: "over", pos: { x, y, z }, vel: { x: 0, y: 0, z: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
     maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     capabilities: { walk: true, float: true },
@@ -86,6 +89,8 @@ function stepAll(mobs, dt = DT) {
   for (const m of mobs) tickFarmMob(m, dt, stay, m.rand, null, null);
   return tickSoak(dt, mobs);
 }
+
+for (KIND of KINDS) {
 
 // --- nearest-by-nav mob wins, walks, dwells ~1.5 s, pine grows ---
 fresh();
@@ -651,15 +656,20 @@ console.log("PASS pivot-escape");
 fresh();
 floor(-10, -10, 10, 10);
 wet(0, 1, 0);
-for (const [sx, sz] of [[1, 0], [0, 1], [0, -1]]) for (let y = 1; y <= 2; y++) setBlock(sx, y, sz, STONE);
-setBlock(-3, 1, 0, STONE); setBlock(-3, 2, 0, STONE); // back wall, gap cell at -2
-setBlock(-2, 1, 1, STONE); setBlock(-2, 2, 1, STONE); // SW diagonal shut
+const top135 = Math.max(3, 1 + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1); // unclimbable (pig top 3)
+for (const [sx, sz] of [[1, 0], [0, 1], [0, -1]]) for (let y = 1; y < top135; y++) setBlock(sx, y, sz, STONE);
+const backX135 = -3;
+for (let y = 1; y < top135; y++) setBlock(backX135, y, 0, STONE); // back wall, gap cell ahead of it
+for (let y = 1; y < top135; y++) setBlock(-2, y, 1, STONE); // SW diagonal shut
 const e135 = makeMob(-4.5, 1, -2.5, 235);
-let e135Cell = null, e135Away = null;
+let e135Cell = null, e135Away = null, e135PivotPos = null;
 for (let t = 0; t < 4000 && variantAt(0, 1, 0) != null; t++) {
   stepAll([e135]);
   if ((e135._soakDwell ?? 0) > 0) e135Cell = [Math.floor(e135.pos.x), Math.floor(e135.pos.z)];
-  if (e135Away == null && e135._soakPivot) e135Away = Math.atan2(e135.pos.x - 0.5, e135.pos.z - 0.5);
+  if (e135Away == null && e135._soakPivot) {
+    e135Away = Math.atan2(e135.pos.x - 0.5, e135.pos.z - 0.5);
+    e135PivotPos = { x: e135.pos.x, z: e135.pos.z };
+  }
 }
 assert.deepEqual(e135Cell, [-1, 0], `e135: dwelled in the west face slot (got ${e135Cell})`);
 assert.ok(variantAt(0, 1, 0) == null, "e135: dried");
@@ -670,8 +680,16 @@ for (let t = 0; t < 600 && e135._soakQueue; t++) {
 }
 assert.ok(!e135._soakQueue, "e135: released after");
 const e135Off = Math.atan2(Math.sin(e135Head - e135Away), Math.cos(e135Head - e135Away));
-assert.ok(Math.abs(e135Off + Math.PI / 4) < 0.05,
-  `e135: leave took the open NW diagonal (off ${e135Off.toFixed(2)})`);
+// Expected from the away ray at the pivot pose (escapeDir's own reads):
+// a narrow body (cat hw 0.16) slips its away ray past the back wall's
+// south edge with 3 m clear, so away itself is practicable; pig/cow
+// (hw 0.32) are blocked at ~1.2 m and the leave takes the NW -45°.
+const e135Blocked = (x, z) =>
+  aabbIntersectsSolid(x, e135.pos.y, z, e135.hw, e135.h) || !centerHeadroom(x, e135.pos.y, z, e135.h);
+const e135AwayRay = rayDist(e135PivotPos.x, e135PivotPos.z, Math.sin(e135Away), Math.cos(e135Away), e135Blocked, 4, 0.1);
+const e135ExpectOff = e135AwayRay >= 3 ? 0 : -Math.PI / 4;
+assert.ok(Math.abs(e135Off - e135ExpectOff) < 0.05,
+  `e135 ${KIND}: leave took the practicable exit (off ${e135Off.toFixed(2)}, away ray ${e135AwayRay.toFixed(2)} m)`);
 console.log("PASS pivot-exit-135");
 
 // --- exit priority unit: 180° and both ±135° shut -> ±90° ---
@@ -681,9 +699,9 @@ console.log("PASS pivot-exit-135");
 fresh();
 floor(-10, -10, 10, 10);
 wet(0, 1, 0);
-setBlock(-3, 1, 0, STONE); setBlock(-3, 2, 0, STONE);
-setBlock(-2, 1, 1, STONE); setBlock(-2, 2, 1, STONE);
-setBlock(-2, 1, -1, STONE); setBlock(-2, 2, -1, STONE); // both diagonals shut
+const top90 = Math.max(3, 1 + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1); // unclimbable (pig top 3)
+const backX90 = -3;
+for (const [wx, wz] of [[backX90, 0], [-2, 1], [-2, -1]]) for (let y = 1; y < top90; y++) setBlock(wx, y, wz, STONE); // back + both diagonals shut
 const e90unit = makeMob(-0.5, 1, 0.5, 236);
 const e90Head = escapeDir(e90unit, { x: 0, y: 1, z: 0 });
 const e90Off = Math.atan2(Math.sin(e90Head + Math.PI / 2), Math.cos(e90Head + Math.PI / 2));
@@ -841,7 +859,8 @@ assert.equal(wl._soakQueue[0].x, -10, "wallswap: H stays head before the wall");
 // Wall between the mob and H (open ends far north/south, two high so it
 // stays a wall with step-up walkers): H stays
 // reachable around the end, B keeps open ground behind the mob.
-for (let z = -6; z <= 6; z++) { setBlock(-12, 1, z, STONE); setBlock(-12, 2, z, STONE); }
+const wallTopWs = Math.max(3, 1 + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1); // unclimbable (pig top 3)
+for (let z = -6; z <= 6; z++) for (let y = 1; y < wallTopWs; y++) setBlock(-12, y, z, STONE);
 let swappedAt = -1;
 for (let t = 0; t < 120 && swappedAt < 0; t++) {
   stepAll([wl]);
@@ -1065,7 +1084,8 @@ assert.ok(ref._soakLegs?.length === 1, "refresh: leg planned");
 const firstCost = ref._soakLegs[0].cost;
 assert.ok(firstCost > 0, "refresh: leg has a cost");
 // Wall across the straight leg: the display leg must replan longer.
-for (let z = -3; z <= 3; z++) for (let y = 1; y <= 3; y++) setBlock(3, y, z, STONE);
+// Unclimbable for this kind (pig top 4, the original y1..3 wall).
+for (let z = -3; z <= 3; z++) for (let y = 1; y < Math.max(4, 1 + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1); y++) setBlock(3, y, z, STONE);
 let synced = false;
 for (let t = 0; t < 60 && !synced; t++) {
   stepAll([ref]);
@@ -1398,12 +1418,18 @@ for (const [sx, sz] of [[1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, 
 setBlock(-1, 2, 0, STONE); // slab roof over the west stance: no headroom, no fit
 const roof = makeMob(-1.04, 1, 0.5, 704); // pressed against the west stance
 for (let t = 0; t < 30; t++) stepAll([roof]);
-assert.ok(!roof._soakQueue, "nofit: the pressed mob is not assigned to an unfit stance");
-assert.equal(soakPending("over").length, 1, "nofit: the block stays pending");
-assert.equal(variantAt(0, 1, 0), "wet_water", "nofit: the block stays soaked");
-setBlock(-1, 2, 0, AIR); // roof off: the west stance fits again
-for (let t = 0; t < 600 && !roof._soakQueue?.length; t++) stepAll([roof]);
-assert.ok(roof._soakQueue?.length === 1, "nofit: removing the roof reopens the stance");
+if (roof.h > 1) {
+  assert.ok(!roof._soakQueue, "nofit: the pressed mob is not assigned to an unfit stance");
+  assert.equal(soakPending("over").length, 1, "nofit: the block stays pending");
+  assert.equal(variantAt(0, 1, 0), "wet_water", "nofit: the block stays soaked");
+  setBlock(-1, 2, 0, AIR); // roof off: the west stance fits again
+  for (let t = 0; t < 600 && !roof._soakQueue?.length; t++) stepAll([roof]);
+  assert.ok(roof._soakQueue?.length === 1, "nofit: removing the roof reopens the stance");
+} else {
+  // Cat h 0.98 < 1: headroom needs ceil(h) = 1 cell, so the body fits
+  // the 1-high gap under the slab and the stance fits as-is.
+  assert.ok(roof._soakQueue?.length === 1, "nofit cat: sub-1-high body fits under the slab roof");
+}
 for (let t = 0; t < 3000 && variantAt(0, 1, 0) != null; t++) stepAll([roof]);
 assert.ok(variantAt(0, 1, 0) == null, "nofit: the block dries once fit");
 console.log("PASS pressed-fallback");
@@ -1458,7 +1484,7 @@ floor(-10, -10, 10, 10);
 wet(0, 1, 0);
 for (let x = -3; x <= 3; x++) for (let z = -3; z <= 3; z++) {
   if (Math.max(Math.abs(x), Math.abs(z)) !== 3) continue;
-  setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); // sealed ring two high, stances only inside (ring 3 leaves tail room)
+  for (let y = 1; y < Math.max(3, 1 + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1); y++) setBlock(x, y, z, STONE); // sealed ring (unclimbable), stances only inside
 }
 const tp = makeMob(10.5, 1, 0.5, 804);
 for (let t = 0; t < 10; t++) stepAll([tp]);
@@ -1548,7 +1574,7 @@ floor(-10, -10, 10, 10);
 wet(0, 1, 0);
 for (let x = -3; x <= 3; x++) for (let z = -3; z <= 3; z++) {
   if (Math.max(Math.abs(x), Math.abs(z)) !== 3) continue;
-  setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); // sealed ring two high, stances only inside (ring 3 leaves tail room)
+  for (let y = 1; y < Math.max(3, 1 + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1); y++) setBlock(x, y, z, STONE); // sealed ring (unclimbable), stances only inside
 }
 const gd = makeMob(10.5, 1, 0.5, 807);
 for (let t = 0; t < 10; t++) stepAll([gd]);
@@ -2007,3 +2033,5 @@ assert.ok(!rg._soakQueue, "ring: the mob is released");
 console.log("PASS soak-one-ring-front");
 
 console.log("PASS soak dispatch");
+
+} // KINDS

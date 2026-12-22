@@ -13,13 +13,21 @@ import { createTarget } from "../../../src/mobs/targets.js";
 const CAPS = { walk: true };
 const DT = 1 / 60;
 
-function makeMob(x, y, z) {
-  const spec = LIVESTOCK_SPECS.pig;
+const KINDS = ["pig", "cow", "cat", "wolf"];
+let KIND = "pig";
+// Unclimbable wall top for the loop kind: beyond feet (1) + dry stepUp.
+const wallTop = () => Math.max(3, 1 + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1);
+function wallCol(x, z, top = wallTop()) {
+  for (let y = 1; y < top; y++) setBlock(x, y, z, STONE);
+}
+
+function makeMob(x, y, z, kind = KIND) {
+  const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
-    type: "pig", dim: "over", pos: { x, y, z }, vel: { y: 0 },
+    type: kind, dim: "over", pos: { x, y, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
-    maxDrop: spec.drop ?? 1, alive: true, root: null,
+    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     yaw: Math.PI / 2, yawTarget: Math.PI / 2, target: null, wanderT: 0,
     speed: 1, stuckT: 0, lastX: x, lastZ: z, fallFrom: y,
     lane: null, servoStall: 0, blendFrom: null, blendT: 0,
@@ -43,6 +51,8 @@ function routeLen(mob) {
   return c[c.length - 1];
 }
 
+for (KIND of KINDS) {
+
 // --- a far blockage reroutes before the mob ever reaches it --------------
 {
   resetWorld("over");
@@ -53,7 +63,7 @@ function routeLen(mob) {
   assert.ok(assignNav(mob, target, { capabilities: CAPS }), "far: a path exists");
   const straight = mob.nav.path.some((c) => c.x === 6 && c.z === 0);
   assert.ok(straight, "far: the latched route crosses x=6");
-  for (let z = -2; z <= 2; z++) { setBlock(6, 1, z, STONE); setBlock(6, 2, z, STONE); }
+  for (let z = -2; z <= 2; z++) wallCol(6, z);
   tick(mob, 3);
   assert.ok(mob.nav, "far: the nav survives behind a detour");
   assert.ok(mob.nav.replans >= 1, `far: replanned at once (replans ${mob.nav.replans})`);
@@ -85,15 +95,14 @@ function routeLen(mob) {
   resetWorld("over");
   setDimension("over");
   floor(-8, -8, 16, 14);
-  for (let z = -8; z <= 6; z++) { setBlock(6, 1, z, STONE); setBlock(6, 2, z, STONE); }
+  for (let z = -8; z <= 6; z++) wallCol(6, z);
   const mob = makeMob(0.5, 1, 0.5);
   const target = createTarget("block", { x: 12, y: 0, z: 0 });
   assert.ok(assignNav(mob, target, { capabilities: CAPS }), "cut: a path exists");
   const beforeLen = routeLen(mob);
   assert.ok(!mob.nav.path.some((c) => c.x === 6 && c.z === 0),
     "cut: the detour does not cross the wall line at z=0");
-  setBlock(6, 1, 0, AIR);
-  setBlock(6, 2, 0, AIR);
+  for (let y = 1; y < wallTop(); y++) setBlock(6, y, 0, AIR);
   tick(mob, 3);
   assert.ok(mob.nav, "cut: the nav stands");
   assert.ok(mob.nav.path.some((c) => c.x === 6 && c.z === 0),
@@ -111,7 +120,7 @@ function routeLen(mob) {
   const mob = makeMob(0.5, 1, 0.5);
   const target = createTarget("block", { x: 10, y: 0, z: 0 });
   assert.ok(assignNav(mob, target, { capabilities: CAPS }), "seal: a path exists");
-  for (let z = -6; z <= 14; z++) { setBlock(6, 1, z, STONE); setBlock(6, 2, z, STONE); }
+  for (let z = -6; z <= 14; z++) wallCol(6, z);
   let ticks = 0;
   while (mob.nav && ticks < 600) { tick(mob); ticks++; }
   assert.equal(mob.nav, null, `seal: the mob gives up (after ${ticks} ticks)`);
@@ -131,8 +140,7 @@ function routeLen(mob) {
   // the finished seal must end in a give-up — never a stale green route.
   let replans = 0;
   for (let z = -6; z <= 14 && mob.nav; z++) {
-    setBlock(6, 1, z, STONE);
-    setBlock(6, 2, z, STONE);
+    wallCol(6, z);
     tick(mob, 2);
     replans = Math.max(replans, mob.nav?.replans ?? 0);
   }
@@ -151,7 +159,7 @@ function routeLen(mob) {
   const target = createTarget("block", { x: 88, y: 0, z: 0 });
   assert.ok(assignNav(mob, target, { capabilities: CAPS }), "local: a path exists");
   assert.ok(mob.nav.path.some((c) => c.x === 2 && c.z === 0), "local: the route crosses x=2");
-  for (let z = -2; z <= 2; z++) { setBlock(2, 1, z, STONE); setBlock(2, 2, z, STONE); }
+  for (let z = -2; z <= 2; z++) wallCol(2, z);
   // Capture the route on the splice tick itself: the queued background
   // optimization may legitimately replace the whole route from the next
   // tick on, prefix included.
@@ -180,7 +188,7 @@ function routeLen(mob) {
   const target = createTarget("block", { x: 10, y: 1, z: 6 });
   assert.ok(assignNav(mob, target, { capabilities: { walk: true, float: true } }), "wet: a float route exists");
   assert.ok(mob.nav.path.some((c) => c.wet), "wet: the latched route crosses water");
-  for (let z = 4; z <= 8; z++) { setBlock(6, 1, z, STONE); setBlock(6, 2, z, STONE); } // dam the pool
+  for (let z = 4; z <= 8; z++) wallCol(6, z); // dam the pool
   let ticks = 0;
   while (mob.nav && mob.nav.replans === 0 && ticks < 10) { tick(mob); ticks++; }
   assert.ok(mob.nav && mob.nav.replans >= 1, `wet: detected and replanned fast (${ticks} ticks)`);
@@ -217,7 +225,7 @@ function routeLen(mob) {
   const mob = makeMob(0.5, 1, 0.5);
   const target = createTarget("block", { x: 45, y: 0, z: 0 });
   assert.ok(assignNav(mob, target, { capabilities: CAPS }), "thick: a path exists");
-  for (let x = 6; x <= 40; x++) { setBlock(x, 1, 0, STONE); setBlock(x, 2, 0, STONE); }
+  for (let x = 6; x <= 40; x++) wallCol(x, 0);
   let ticks = 0;
   while (mob.nav && mob.nav.path.some((c) => c.x >= 6 && c.x <= 40 && c.z === 0) && ticks < 300) {
     tick(mob); ticks++;
@@ -235,15 +243,13 @@ function routeLen(mob) {
   setDimension("over");
   floor(-6, -8, 30, 8);
   // A long block the original route detours around (south side).
-  for (let x = 9; x <= 16; x++) for (let z = -1; z <= 1; z++) {
-    setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE);
-  }
+  for (let x = 9; x <= 16; x++) for (let z = -1; z <= 1; z++) wallCol(x, z);
   const mob = makeMob(0.5, 1, 0.5);
   const target = createTarget("block", { x: 25, y: 0, z: 0 });
   assert.ok(assignNav(mob, target, { capabilities: CAPS }), "opt: a path exists");
   // New wall across the straight: the local reconnect rejoins just past
   // it (valid, but the suffix still detours around the long block).
-  for (let z = -2; z <= 2; z++) { setBlock(5, 1, z, STONE); setBlock(5, 2, z, STONE); }
+  for (let z = -2; z <= 2; z++) wallCol(5, z);
   let ticks = 0;
   while (mob.nav && mob.nav.replans === 0 && ticks < 10) { tick(mob); ticks++; }
   assert.ok(mob.nav && mob.nav.replans >= 1, "opt: the local splice landed");
@@ -367,3 +373,5 @@ function routeLen(mob) {
 }
 
 console.log("nav-dynamic.test.mjs: ALL PASS");
+
+} // KINDS

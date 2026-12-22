@@ -17,9 +17,9 @@ export function spawnCatalog() {
 // The picker's state: the cursor, the ticked kinds, and the spawn
 // cycle. One shared selection for the session (the picker keeps it
 // between openings, so a tap of B places what the player chose).
-// Defaults to cow + pig + wolf (the farm trio).
+// Defaults to cow + pig + cat + wolf (the farm quad).
 export function createSpawnSelection() {
-  return { cursor: 0, keys: new Set(["cow", "pig", "wolf"]), cycle: 0 };
+  return { cursor: 0, keys: new Set(["cow", "pig", "cat", "wolf"]), cycle: 0 };
 }
 
 const selection = createSpawnSelection();

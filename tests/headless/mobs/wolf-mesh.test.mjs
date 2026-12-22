@@ -4,7 +4,7 @@
 // under paint tints with shaded roles (ears/tail/belly/snout shade,
 // nose fixed),
 // and a far (lite-tick) wolf climbing a dry 1-riser — the pig/cow dry
-// window. Three-stub-bootstrapped (farm.js owns
+// window, not the cat's 5. Three-stub-bootstrapped (farm.js owns
 // meshes), real store voxels: plain `node` direct.
 import assert from "node:assert/strict";
 import { register } from "node:module";
@@ -13,7 +13,7 @@ register(new URL("../three-resolve-hook.mjs", import.meta.url));
 
 const { STONE } = await import("../../../src/core/blocks.js");
 const { setDimension, resetWorld, setBlock } = await import("../../../src/core/store.js");
-const { spawnQuadrupedAt, tickFarmMobs, syncLegInstances, listFarmMobs, quadInstanceCount, legInstanceCount, quadGeometryFor, liteBlockedState } = await import("../../../src/mobs/farm.js");
+const { spawnQuadrupedAt, tickFarmMobs, syncLegInstances, listFarmMobs, quadInstanceCount, quadBucketCount, legInstanceCount, quadGeometryFor, liteBlockedState } = await import("../../../src/mobs/farm.js");
 const { LIVESTOCK_SPECS, specCircles, specColors, resolveCoatColor, coatShadeFactor, scaledHex } = await import("../../../src/mobs/livestock.js");
 const { mobType } = await import("../../../src/mobs/registry.js");
 const { spawnCatalog, createSpawnSelection } = await import("../../../src/mobs/spawn.js");
@@ -43,7 +43,7 @@ assert.ok(wolfSpec.spawn && wolfSpec.footprint, "registry: wolf has spawn hook +
 assert.deepEqual(wolfSpec.footprint(), { hw: 0.30, h: 1.24 }, "registry: wolf footprint is master's hw + visual top");
 assert.equal(specCircles(LIVESTOCK_SPECS.wolf).h, 1.24, "spec: derived top is the ear crown");
 assert.ok(spawnCatalog().some((e) => e.key === "wolf" && e.label === "Wolf"), "menu B: Wolf is catalogued");
-assert.deepEqual([...createSpawnSelection().keys].sort(), ["cow", "pig", "wolf"], "menu B: wolf joins the default selection");
+assert.deepEqual([...createSpawnSelection().keys].sort(), ["cat", "cow", "pig", "wolf"], "menu B: wolf joins the default selection");
 
 // Spec parity with pig/cow dry windows (not the cat's 5, not master's jump).
 assert.deepEqual(
@@ -57,6 +57,7 @@ const wolves = [];
 for (let i = 0; i < 3; i++) {
   const mob = spawnQuadrupedAt("wolf", scene, -8 + i * 4, 0.5, 2, () => 0.5, "over");
   assert.ok(mob, `spawn: wolf ${i} placed`);
+  assert.equal(mob.robe, 0, "spawn: single fur, robe 0");
   wolves.push(mob);
 }
 for (let i = 0; i < 5; i++) tickFarmMobs(1 / 60, "over", FAR);
@@ -111,6 +112,16 @@ assert.ok(hasColor(tintedTail, shadeOf(0x2255ff, col.tail)), "coat: tinted tail 
 assert.ok(!hasColor(tintedTail, col.tail), "coat: tinted tail bake drops the natural tail colour");
 assert.ok(!hasColor(tintedTail, 0x2255ff), "coat: tinted tail bake is never the pure tint (tail is shade)");
 
+// Bucket routing: a tinted wolf instances in its tint bucket, untinted
+// wolves stay natural; clearing the tint routes it back.
+wolves[1].root.userData.setPaintTint(0x2255ff);
+syncLegInstances("over");
+assert.equal(quadBucketCount("wolf", 0, 0x2255ff), 1, "coat: tinted wolf instances in the blue bucket");
+assert.equal(quadBucketCount("wolf", 0, null), 2, "coat: untinted wolves stay natural");
+wolves[1].root.userData.setPaintTint(null);
+syncLegInstances("over");
+assert.equal(quadBucketCount("wolf", 0, 0x2255ff), 0, "coat: tint off empties the blue bucket");
+assert.equal(quadBucketCount("wolf", 0, null), 3, "coat: tint off returns the wolf to natural");
 
 // Lite traversal: a wolf born far (lite from its first tick — no engaged
 // near-tick state) walks its forced target up the 1-riser.

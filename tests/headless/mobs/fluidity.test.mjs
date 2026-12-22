@@ -28,7 +28,10 @@ import {
 import { normYaw } from "../../../src/mobs/corridor.js";
 import { assignNav } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
-import { floatTargetY } from "../../../src/mobs/livestock.js";
+import { floatTargetY, LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
+import { registerMobType, mobType } from "../../../src/mobs/registry.js";
+// The audit harness registers pig/cow only; cat joins it here (guarded).
+if (!mobType("cat")) registerMobType({ key: "cat", capabilities: { walk: true, float: true, grabbable: true } });
 import { mobMode } from "../../../src/mobs/modes.js";
 import { makeFarmMob, farmTick } from "./audit/harness.mjs";
 
@@ -48,6 +51,9 @@ function pin(mob, target) {
   mob.roam = { mode: "commit", heading: h, target, tgt: target, t: 0, span: 1e9, runT: 0 };
 }
 
+const KINDS = ["pig", "cow", "cat", "wolf"];
+for (const KIND of KINDS) {
+
 // --- turn-curve -----------------------------------------------------------
 {
   for (let e = 0; e < SPIN; e += 0.05) assert.ok(Math.abs(turnWalk(e) - Math.cos(e)) < 1e-12, `turn-curve: legacy cos below SPIN (err ${e.toFixed(2)})`);
@@ -61,7 +67,7 @@ function pin(mob, target) {
   assert.equal(turnWalk(TURN_FADE_END), 0, "turn-curve: zero at the fade end (a reversal pivots)");
   world();
   fill(-12, 0, -12, 12, 0, 12, STONE);
-  const mob = makeFarmMob("pig", 0.5, 1, 0.5, 0, 5);
+  const mob = makeFarmMob(KIND, 0.5, 1, 0.5, 0, 5);
   pin(mob, { x: 0.5 + 8 * Math.sin(Math.PI * 100 / 180), z: 0.5 + 8 * Math.cos(Math.PI * 100 / 180) });
   // Walk straight first so the turn starts mid-motion.
   mob.yaw = 0; mob.yawTarget = 0;
@@ -80,7 +86,7 @@ function pin(mob, target) {
 {
   world();
   fill(-6, 0, -6, 6, 0, 6, STONE);
-  const mob = makeFarmMob("pig", 0.5, 1, 0.5, 0, 6);
+  const mob = makeFarmMob(KIND, 0.5, 1, 0.5, 0, 6);
   const stride = mob.speed * DT;
   mob.pos.x = 0.5 + 3 * stride;
   assert.equal(governStride(mob, 0.5, 0.5, DT), true, "governor: a 3-stride tick is clamped");
@@ -101,12 +107,18 @@ function pin(mob, target) {
 // --- wall-slide ------------------------------------------------------------
 {
   world();
-  fill(-10, 0, -10, 12, 0, 12, STONE);
+  fill(-10, 0, -10, 30, 0, 12, STONE); // east apron sized for the cow's longer slide (below)
   fill(-6, 1, 3, 2, 2, 3, STONE); // wall along x at z = 3, ending at x = 2
-  const mob = makeFarmMob("pig", -3.5, 1, 1.2, Math.PI / 4, 7);
+  const mob = makeFarmMob(KIND, -3.5, 1, 1.2, Math.PI / 4, 7);
   pin(mob, { x: 6.5, z: 8.5 });
+  // Pig/cat latch the touch ride on this draw sequence and round the end
+  // on the lane (~300 ticks). The cow's sequence never latches: it slides
+  // the wall's length under roam commits (re-picked headings) and rounds
+  // the end under drive alone (~1000 ticks) — same invariant (body clean,
+  // end rounded), kind-sized budget.
+  const maxTicks = KIND === "cow" ? 1800 : 600;
   let reached = false;
-  for (let t = 0; t < 600 && !reached; t++) {
+  for (let t = 0; t < maxTicks && !reached; t++) {
     tickFarmMob(mob, DT, (m) => m.target, mob.rand);
     assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw - 0.11, mob.h), `wall-slide: body in wall @${t}`);
     if (mob.pos.z > 5) reached = true;
@@ -119,8 +131,8 @@ function pin(mob, target) {
 {
   world();
   fill(-14, 0, -6, 14, 0, 6, STONE);
-  const a = makeFarmMob("pig", -9.5, 1, 0.5, Math.PI / 2, 8);
-  const b = makeFarmMob("cow", 9.5, 1, 0.5, -Math.PI / 2, 9);
+  const a = makeFarmMob(KIND, -9.5, 1, 0.5, Math.PI / 2, 8);
+  const b = makeFarmMob(KIND, 9.5, 1, 0.5, -Math.PI / 2, 9);
   assert.ok(assignNav(a, createTarget("block", { x: 10, y: 0, z: 0 })), "plans-meet: plan a");
   assert.ok(assignNav(b, createTarget("block", { x: -10, y: 0, z: 0 })), "plans-meet: plan b");
   const mobs = [a, b];
@@ -142,9 +154,10 @@ function pin(mob, target) {
   fill(-6, -1, -6, 6, -1, 6, STONE);
   fill(-6, 0, -6, 6, 0, 6, STONE);
   fill(-2, 0, -2, 2, 0, 2, WATER); // pool 1 deep, surface level with the rim
-  const feet = floatTargetY(1, 1.02);
+  const shp = specCircles(LIVESTOCK_SPECS[KIND]);
+  const feet = floatTargetY(1, shp.h);
   // Pressed against the east rim (rim face at x = 3).
-  const mob = makeFarmMob("pig", 3 - 0.33, feet, 0.5, Math.PI / 2, 10);
+  const mob = makeFarmMob(KIND, 3 - (shp.hw + 0.01), feet, 0.5, Math.PI / 2, 10);
   const hop = shoreExitTarget(mob, 1, 0);
   assert.ok(hop != null, "hop-lift: the pressed swimmer has an exit");
   assert.ok(hop.delay >= 0, `hop-lift: clearance arc (delay ${hop.delay?.toFixed(3)})`);
@@ -181,14 +194,15 @@ function pin(mob, target) {
 // landing at any Δ, so a peer at the landing level conflicts
 // during the step even though the takeoff pose is levels away.
 {
-  const pig = (x, y, z, seed) => makeFarmMob("pig", x, y, z, 0, seed);
+  const pig = (x, y, z, seed) => makeFarmMob(KIND, x, y, z, 0, seed);
   const a = pig(0.5, 1, 0.5, 201);
   const above1 = pig(0.5, 2, 0.5, 202); // Δ1, same XZ (pig h>1: volumes overlap)
   const above2 = pig(0.5, 3, 0.5, 203); // Δ2, same XZ (disjoint)
   const sx = Math.sin(a.yaw), sz = Math.cos(a.yaw);
-  assert.ok(peerYOverlap(a, above1), "volumes: Δ1 bodies overlap (head above next feet)");
-  assert.ok(peerPenAt(a, a.pos.x, a.pos.z, sx, sz, a.pos.y, [above1]) > 0,
-    "volumes: Δ1 same-XZ probe penetrates");
+  const overlap1 = a.h > 1; // pig 1.02 / cow 1.3 overlap a Δ1 neighbour; cat 0.98 does not
+  assert.equal(peerYOverlap(a, above1), overlap1, `volumes ${KIND}: Δ1 overlap reads h=${a.h.toFixed(2)}`);
+  assert.equal(peerPenAt(a, a.pos.x, a.pos.z, sx, sz, a.pos.y, [above1]) > 0, overlap1,
+    `volumes ${KIND}: Δ1 same-XZ probe ${overlap1 ? "penetrates" : "is clear"}`);
   assert.ok(!peerYOverlap(a, above2), "volumes: Δ2 bodies are disjoint");
   assert.equal(peerPenAt(a, a.pos.x, a.pos.z, sx, sz, a.pos.y, [above2]), 0,
     "volumes: Δ2 same-XZ probe is clear");
@@ -220,7 +234,7 @@ function pin(mob, target) {
 // on flat ground every sample is the legacy body volume — the 2D
 // prediction as the Δ=0 case of the same profile.
 {
-  const walker = makeFarmMob("pig", 0.5, 1, 0.5, 0, 301);
+  const walker = makeFarmMob(KIND, 0.5, 1, 0.5, 0, 301);
   const flat = extrapolate(walker, 0, 1.9);
   assert.ok(flat.length >= 12, "samples: horizon sampled");
   for (const s of flat) {
@@ -228,7 +242,7 @@ function pin(mob, target) {
     assert.ok(Math.abs(s.lo - 1) < 1e-9 && Math.abs(s.hi - (1 + walker.h)) < 1e-9,
       "samples: flat volume is the plain body");
   }
-  const stepper = makeFarmMob("pig", 0.5, 1, 0.5, 0, 302);
+  const stepper = makeFarmMob(KIND, 0.5, 1, 0.5, 0, 302);
   stepper.target = { x: 0.5, z: 4.5 };
   stepper.roam = { mode: "commit", step: true, stepY: 3, heading: 0, target: stepper.target, tgt: stepper.target, t: 0, span: 30 };
   const prof = extrapolate(stepper, 0, 1.9); // landing centre 4 m ahead
@@ -243,4 +257,6 @@ function pin(mob, target) {
     Math.abs(post.hi - (3 + stepper.h)) < 1e-9, "samples: past the landing the mob walks at stepY");
   console.log("PASS forecast-samples-3d");
 }
+} // KINDS
+
 console.log("fluidity.test.mjs: ALL PASS");

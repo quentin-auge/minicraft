@@ -53,8 +53,12 @@ function resolve(st) {
 
 // Mobs whose body renders as shared herd instances expose a
 // `setPaintTint(hexOrNull)` hook on their root instead of paintable
-// meshes (farm quadrupeds): the tint rides per-instance color there
-// (farm.js reads it every sync), so the owner only forwards the hex.
+// meshes (farm quadrupeds, enderman, dragon): the owner only forwards
+// the hex — the EXACT coat color to apply (no normalization downstream:
+// farm buckets bake it into coat-role geometry, mesh-kind hooks set
+// their coat materials from it). `null` restores the natural coat.
+// `paintables`, for per-mob-mesh kinds, lists COAT meshes only —
+// detail meshes (eyes, spots handled as fixed parts) are never listed.
 function apply(mob) {
   const st = state(mob);
   const hook = mob?.root?.userData?.setPaintTint;

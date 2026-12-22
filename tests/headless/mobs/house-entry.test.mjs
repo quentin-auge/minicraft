@@ -27,13 +27,13 @@ function scriptRand(vals) {
   return () => vals[(i++) % vals.length];
 }
 
-function makePinnedMob(x, y, z, yaw) {
-  const spec = LIVESTOCK_SPECS["pig"];
+function makePinnedMob(x, y, z, yaw, kind = "pig") {
+  const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
-    type: "pig", dim: "over", pos: { x, y, z }, vel: { y: 0 },
+    type: kind, dim: "over", pos: { x, y, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
-    maxDrop: spec.drop ?? 1, alive: true, root: null,
+    maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     floatCapable: true,
     yaw, yawTarget: yaw, target: null, wanderT: NO_EXPIRY,
     legPhase: 0, speed: FARM_WALK, rand: scriptRand([0.5]),
@@ -48,7 +48,7 @@ function makePinnedMob(x, y, z, yaw) {
 
 // Erect the kind-2 threading ride in house 0's 2-wide door, walk it out,
 // and require the ride to hold (blue, laned) well past the jambs.
-function runDoorThread(seed, postTicks) {
+function runDoorThread(seed, postTicks, kind = "pig") {
   resetWorld("over");
   clearEntryClaims();
   setDimension("over");
@@ -62,7 +62,7 @@ function runDoorThread(seed, postTicks) {
   placeVillage(setBlock, getBlock);
   const h = village.houses[0];
   const exitAxis = Math.atan2(h.doorNx, h.doorNz);
-  const mob = makePinnedMob(h.d0x + 0.5, vy + 1, h.d0z + 0.5, exitAxis);
+  const mob = makePinnedMob(h.d0x + 0.5, vy + 1, h.d0z + 0.5, exitAxis, kind);
   const key = mouthCellKey("over", 2, h.d0x, h.d0z, h.d1x, h.d1z);
   const r = scriptRand([0.1, 0.5, 0.3, 0.7, 0.2, 0.9, 0.4, 0.6]);
   // noSlide: the threading ride travels parallel without converging onto
@@ -79,8 +79,8 @@ function runDoorThread(seed, postTicks) {
     for (let t = 0; t < postTicks; t++) {
       tickFarmMob(mob, DT, () => mob.target, r);
       trace.push({ x: mob.pos.x, y: mob.pos.y, z: mob.pos.z, blue: mob.wallFollow === true, lane: mob.lane != null });
-      assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, 0.32, 1.3),
-        `house-entry seed${seed}: body in wall @tick${t}`);
+      assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
+        `house-entry seed${seed} ${kind}: body in wall @tick${t}`);
     }
   } finally {
     Math.random = realRandom;
@@ -91,16 +91,16 @@ function runDoorThread(seed, postTicks) {
 // The jamb wedge quit ~30 ticks out; the surviving ride holds hundreds
 // (its far later release at a true wall end is ordinary budget-free
 // behavior, not a wedge — so the window stops at +120, past the jamb).
-for (const seed of [99, 100, 21]) {
-  const trace = runDoorThread(seed, 200);
+for (const KIND of ["pig", "cow", "cat", "wolf"]) for (const seed of [99, 100, 21]) {
+  const trace = runDoorThread(seed, 200, KIND);
   for (const dt of [60, 120]) {
-    assert.ok(trace[dt].blue, `house-entry seed${seed}: still blue +${dt} (quit)`);
-    assert.ok(trace[dt].lane, `house-entry seed${seed}: still laned +${dt}`);
+    assert.ok(trace[dt].blue, `house-entry ${KIND} seed${seed}: still blue +${dt} (quit)`);
+    assert.ok(trace[dt].lane, `house-entry ${KIND} seed${seed}: still laned +${dt}`);
   }
   const a = trace[0], b = trace[120];
   let path = 0;
   for (let i = 1; i <= 120; i++) path += Math.hypot(trace[i].x - trace[i - 1].x, trace[i].z - trace[i - 1].z);
-  assert.ok(path > 2, `house-entry seed${seed}: keeps moving (path=${path.toFixed(2)})`);
-  console.log(`PASS house-entry-${seed}`);
+  assert.ok(path > 2, `house-entry ${KIND} seed${seed}: keeps moving (path=${path.toFixed(2)})`);
+  console.log(`PASS house-entry-${KIND}-${seed}`);
 }
 console.log("house-entry.test.mjs: ALL PASS");

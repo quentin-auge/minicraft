@@ -32,11 +32,12 @@ function fresh() {
   resetPines();
 }
 
-function makeMob(x, y, z, seed = 1) {
-  const spec = LIVESTOCK_SPECS.pig;
+const KINDS = ["pig", "cow", "cat", "wolf"];
+function makeMob(x, y, z, seed = 1, kind = "pig") {
+  const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
-    type: "pig", dim: "over", pos: { x, y, z }, vel: { x: 0, y: 0, z: 0 },
+    type: kind, dim: "over", pos: { x, y, z }, vel: { x: 0, y: 0, z: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
     maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     capabilities: { walk: true, float: true },
@@ -57,16 +58,20 @@ function floor(x0, z0, x1, z1, y = 0) {
 const DT = 1 / 60;
 const stay = (m) => ({ x: m.pos.x, z: m.pos.z });
 
+for (const KIND of KINDS) {
+  const HW = specCircles(LIVESTOCK_SPECS[KIND]).hw;
+  const H = specCircles(LIVESTOCK_SPECS[KIND]).h;
+
 // --- unit: trunk embed lifts up ---
 fresh();
 floor(-10, -10, 10, 10);
 setBlock(0, 1, 0, LOG);
 setBlock(0, 2, 0, LOG);
-assert.ok(aabbIntersectsSolid(0.5, 1, 0.5, 0.32, 1), "unit: trunk embeds the body");
+assert.ok(aabbIntersectsSolid(0.5, 1, 0.5, HW, H), "unit: trunk embeds the body");
 {
-  const e = embeddingExitFor(0.5, 1, 0.5, 0.32, 1, true);
+  const e = embeddingExitFor(0.5, 1, 0.5, HW, H, true);
   assert.ok(e && e.y > 1, `unit: trunk lifts up (got ${JSON.stringify(e)})`);
-  assert.ok(!aabbIntersectsSolid(e.x, e.y, e.z, 0.32, 1), "unit: the exit is free");
+  assert.ok(!aabbIntersectsSolid(e.x, e.y, e.z, HW, H), "unit: the exit is free");
 }
 console.log("PASS trunk lifts");
 
@@ -75,10 +80,10 @@ fresh();
 floor(-10, -10, 10, 10);
 setBlock(0, 1, 0, LEAVES);
 {
-  const e = embeddingExitFor(0.5, 1, 0.5, 0.32, 1, false);
+  const e = embeddingExitFor(0.5, 1, 0.5, HW, H, false);
   assert.ok(e && Math.abs(e.y - 1) < 1e-9, `unit: foliage shoves sideways (got ${JSON.stringify(e)})`);
   assert.ok(Math.hypot(e.x - 0.5, e.z - 0.5) > 0.5, "unit: a full cell out");
-  assert.ok(!aabbIntersectsSolid(e.x, e.y, e.z, 0.32, 1), "unit: the exit is free");
+  assert.ok(!aabbIntersectsSolid(e.x, e.y, e.z, HW, H), "unit: the exit is free");
 }
 console.log("PASS foliage shoves sideways");
 
@@ -89,7 +94,7 @@ setBlock(0, 1, 0, LEAVES);
 for (const [sx, sz] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]])
   setBlock(sx, 1, sz, STONE);
 {
-  const e = embeddingExitFor(0.5, 1, 0.5, 0.32, 1, false);
+  const e = embeddingExitFor(0.5, 1, 0.5, HW, H, false);
   assert.ok(e && e.y > 1, `unit: walled foliage goes up (got ${JSON.stringify(e)})`);
 }
 console.log("PASS walled fallback up");
@@ -97,14 +102,14 @@ console.log("PASS walled fallback up");
 // --- unit: free bodies and skipped states ---
 fresh();
 floor(-10, -10, 10, 10);
-assert.equal(embeddingExitFor(0.5, 1, 0.5, 0.32, 1, true), null, "unit: free body reads null");
-assert.equal(embeddingExitFor(0.5, 1, 0.5, 0.32, 1, false), null, "unit: free body reads null either way");
+assert.equal(embeddingExitFor(0.5, 1, 0.5, HW, H, true), null, "unit: free body reads null");
+assert.equal(embeddingExitFor(0.5, 1, 0.5, HW, H, false), null, "unit: free body reads null either way");
 {
-  const dead = makeMob(0.5, 1, 0.5, 11);
+  const dead = makeMob(0.5, 1, 0.5, 11, KIND);
   dead.alive = false;
   setBlock(0, 1, 0, LOG);
   assert.equal(shoveBodiesOutOfCells([[0, 1, 0]], [dead]), 0, "unit: dead bodies skipped");
-  const stuck = makeMob(0.5, 1, 0.5, 12);
+  const stuck = makeMob(0.5, 1, 0.5, 12, KIND);
   stuck.stuckT = 5;
   assert.equal(shoveBodiesOutOfCells([[0, 1, 0]], [stuck]), 1, "unit: embedded body moved");
   assert.equal(stuck.stuckT, 0, "unit: a shove is real movement");
@@ -120,7 +125,7 @@ setBlock(0, 1, 0, STONE); // pillar: soil at height 2, like the report
 setBlock(0, 2, 0, DIRT);
 const elig = pineEligible("over", 0, 2, 0, mulberry32(7));
 assert.ok(elig.ok, "ride: eligible before growth");
-const rider = makeMob(0.5, 3, 0.5, 13);
+const rider = makeMob(0.5, 3, 0.5, 13, KIND);
 const g = pineStartGrowth("over", 0, 2, 0, elig.dims);
 assert.ok(g, "ride: growth starts");
 assert.equal(getBlock(0, 2, 0), LOG, "ride: soil is the stump");
@@ -147,6 +152,16 @@ assert.equal(pineGrowthsPending("over"), 0, "ride: growth completes");
 assert.ok(!embeddedAfterShove, "ride: never embedded after a shove pass");
 assert.ok(everMoved > 0, `ride: the growth shoved the mob (${everMoved} shoves)`);
 assert.ok(maxY > 3.5, `ride: the trunk lifted the mob (maxY ${maxY})`);
-assert.ok(rider.pos.y < maxY, `ride: the mob fell back down (y ${rider.pos.y} < max ${maxY})`);
+// Crown leaves only embed a body taller than one cell (pig/cow h > 1):
+// the sideways shove carries them off and they fall back. A sub-1-high
+// body (cat h 0.98) rides the trunk into the crown top without ever
+// embedding, and ends standing on it, free and supported.
+if (rider.h > 1) {
+  assert.ok(rider.pos.y < maxY, `ride: the mob fell back down (y ${rider.pos.y} < max ${maxY})`);
+} else {
+  assert.ok(rider.pos.y >= maxY - 1e-9, `ride: sub-1-high mob stays on the crown top (y ${rider.pos.y}, max ${maxY})`);
+}
 assert.ok(!aabbIntersectsSolid(rider.pos.x, rider.pos.y, rider.pos.z, rider.hw, rider.h), "ride: finally free");
 console.log(`PASS trunk ride and crown shove (maxY ${maxY.toFixed(2)}, final y ${rider.pos.y.toFixed(2)})`);
+
+} // KINDS

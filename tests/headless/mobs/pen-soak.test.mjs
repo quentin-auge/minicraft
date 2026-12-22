@@ -11,7 +11,8 @@ import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 // (farm.js registers pig/cow at load; headless has no three, so the rig
 // registers the same shape through the three-free registry instead).
 import { registerMobType } from "../../../src/mobs/registry.js";
-registerMobType({ key: "pig", capabilities: { walk: true, float: true, grabbable: true } });
+const KINDS = ["pig", "cow", "cat", "wolf"];
+for (const kind of KINDS) registerMobType({ key: kind, capabilities: { walk: true, float: true, grabbable: true } });
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
 import { NO_EXPIRY } from "../../../src/mobs/step.js";
 import {
@@ -34,11 +35,11 @@ function mulberry32(a) {
   };
 }
 
-function makeMob(x, y, z, seed = 1) {
-  const spec = LIVESTOCK_SPECS.pig;
+function makeMob(x, y, z, seed = 1, kind = "pig") {
+  const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
-    type: "pig", dim: "over", pos: { x, y, z }, vel: { x: 0, y: 0, z: 0 },
+    type: kind, dim: "over", pos: { x, y, z }, vel: { x: 0, y: 0, z: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
     maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0, alive: true, root: null,
     // No explicit capabilities: like the browser farm mob, the walk
@@ -81,6 +82,9 @@ function buildPen() {
 
 const stay = (m) => ({ x: m.pos.x, z: m.pos.z });
 
+// Every rig below resets the world (buildPen), so it runs per kind.
+for (const KIND of KINDS) {
+
 // --- dirt inside the pen, mob 3 away on the grass ---
 buildPen();
 setBlock(0, VY + 1, 0, DIRT);
@@ -88,7 +92,7 @@ assert.equal(armReaction(0, VY + 1, 0, WATER)?.armed, true, "pen: arms on placed
 tickReactions(0.5);
 assert.equal(variantAt(0, VY + 1, 0), "wet_water", "pen: settles wet");
 noteSoakSettled("over", 0, VY + 1, 0);
-const pig = makeMob(-3.5, VY + 1, 0.5, 7);
+const pig = makeMob(-3.5, VY + 1, 0.5, 7, KIND);
 for (let t = 0; t < 5; t++) {
   tickFarmMob(pig, DT, stay, pig.rand, null, null);
   tickSoak(DT, [pig]);
@@ -120,12 +124,14 @@ setBlock(1, VY + 1, 3, DIRT);
 assert.equal(armReaction(1, VY + 1, 3, WATER)?.armed, true, "trough: arms");
 tickReactions(0.5);
 noteSoakSettled("over", 1, VY + 1, 3);
-const pig2 = makeMob(-2.5, VY + 1, 3.5, 9);
+const pig2 = makeMob(-2.5, VY + 1, 3.5, 9, KIND);
 for (let t = 0; t < 10; t++) {
   tickFarmMob(pig2, DT, stay, pig2.rand, null, null);
   tickSoak(DT, [pig2]);
 }
 assert.ok(pig2._soakQueue?.length === 1, "trough: assigns around the water");
 console.log("PASS pen-soak trough side");
+
+} // KINDS
 
 console.log("PASS pen-soak");

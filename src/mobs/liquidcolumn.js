@@ -17,7 +17,7 @@
 // above the landing) but never a drop limit — columns always drain.
 import { BLOCK_INFO, isLiquid } from "../core/blocks.js";
 import { getBlock, dimInfinite } from "../core/store.js";
-import { floatTargetY } from "./livestock.js";
+import { floatTargetY, WET_STEP } from "./livestock.js";
 import { mobCanFloat } from "./registry.js";
 import { SEP_GAP, WALL_ALLOW, worstPairPenAt } from "./collide.js";
 import { normYaw } from "./corridor.js";
@@ -434,7 +434,7 @@ export function liquidWetCommit(mob, floating = null) {
   const ts = liquidSurfaceTopAt(mob.pos.x, mob.pos.z, mob.hw, mob.pos.y)
     ?? liquidTouchSurface(mob);
   if (ts == null) return false;
-  if (ts > mob.pos.y + (mob.stepUp ?? 1) + LIQUID_SWIM_EPS) return true;
+  if (ts > mob.pos.y + WET_STEP + LIQUID_SWIM_EPS) return true;
   return liquidLidOver(mob, ts);
 }
 
@@ -477,7 +477,7 @@ export function liquidEntryProbe(mob, floating = null, peers = null) {
       const pz = mob.pos.z + Math.cos(yaw) * (mob.hw + LIQUID_PROBE_AHEAD);
       if (!liquidOverlapAt(px, mob.pos.y, pz, 0.05, mob.h)) continue;
       const surface = liquidSurfaceTopBelow(px, pz, 0.05, mob.pos.y + mob.h + 1);
-      if (surface == null || surface <= mob.pos.y + (mob.stepUp ?? 1) + LIQUID_SWIM_EPS) continue;
+      if (surface == null || surface <= mob.pos.y + WET_STEP + LIQUID_SWIM_EPS) continue;
       // Entry metering (ground queue): a shaft only holds so many rungs —
       // when the neighborhood ahead is full, the newcomer waits outside
       // where the full ground avoidance still runs instead of piling in.
