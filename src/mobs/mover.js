@@ -2138,8 +2138,8 @@ function tipSwimsFree(mob, supported, floating, dt, peers, grid) {
 // current phase target cell (approach or slot) — a neighbouring wall top
 // is refused, never hopped onto. Step flights and nav climbs keep their
 // own landings.
-function installShoreHop(mob, dx, dz) {
-  const hop = shoreExitTarget(mob, dx, dz);
+function installShoreHop(mob, dx, dz, opts = {}) {
+  const hop = shoreExitTarget(mob, dx, dz, opts);
   if (!hop) return false;
   const et = mob.roam?.entry === true && mob.nav == null && !isStepCommit(mob) ? mob.roam.target : null;
   if (et != null && (Math.floor(hop.toX) !== Math.floor(et.x) || Math.floor(hop.toZ) !== Math.floor(et.z))) return false;
@@ -2261,8 +2261,10 @@ function liquidExitHeading(mob, goalYaw, angleW) {
 }
 
 // Hop distance toward yaw when a validated shore stands there, else null.
+// Regime exit planning: the perch opt-out applies (a pillar top under a
+// lid is never a planned exit — see shoreExitTarget opts).
 function shoreHopDist(mob, yaw) {
-  const hop = shoreExitTarget(mob, Math.sin(yaw), Math.cos(yaw));
+  const hop = shoreExitTarget(mob, Math.sin(yaw), Math.cos(yaw), { requireWayOn: true });
   return hop ? Math.hypot(hop.toX - mob.pos.x, hop.toZ - mob.pos.z) : null;
 }
 
@@ -2523,9 +2525,10 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   const hopDz = mob.nav ? Math.cos(yawGoal) : hz;
   // A planned fall walks out and drops — a shore hop toward the steer
   // bearing could land it on a rim beside the fall column instead.
+  // Regime exit: the perch opt-out applies (no hop onto a pillar top).
   if (noseBlocked && Math.abs(normYaw(mob.yawTarget - mob.yaw)) <= INTENT_ALIGN_TOL
     && !fallSuppressed
-    && installShoreHop(mob, hopDx, hopDz)) {
+    && installShoreHop(mob, hopDx, hopDz, { requireWayOn: true })) {
     mob._transPrev = null;
     mob._transDecision = null;
     return;

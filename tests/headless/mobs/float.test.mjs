@@ -8,7 +8,8 @@ import { AIR, STONE, WATER, LAVA } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles, MOB_FLOAT_FRAC, floatTargetY } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob, aabbIntersectsSolid } from "../../../src/mobs/mover.js";
-import { liquidSurface, shoreExitTarget, strideTarget, stepShoreHop, GRAVITY, NO_EXPIRY, trueLiquidSurfaceTopAt } from "../../../src/mobs/step.js";
+import { liquidSurface, shoreExitTarget, landingHasWayOn, strideTarget, stepShoreHop, GRAVITY, NO_EXPIRY, trueLiquidSurfaceTopAt } from "../../../src/mobs/step.js";
+import { stanceEdge } from "../../../src/mobs/moves.js";
 import { FLOAT_ACCEL, FLOAT_AREA, FLOAT_BRAKE, FLOAT_MAX, floatTargetY as buoyTargetY, floatVelY, dampFloatEntryVelY } from "../../../src/core/floatability.js";
 import { mobCanFloat } from "../../../src/mobs/registry.js";
 import { planPath, assignNav, pickStrategy } from "../../../src/mobs/nav.js";
@@ -210,6 +211,41 @@ console.log("PASS float-wall-ride");
   assert.equal(shoreExitTarget(mob2, 1, 0), null, "a rim above the surface never admits an exit");
 }
 console.log("PASS float-shore-rule");
+
+// --- solo flush block: graph offers it, hop and roam take it ------------
+// One block stands flush with the surface, water on every side: no dry
+// way on (perch shape), yet the planner graph offers the stance, so the
+// shore hop must land on it — eligibility is the stance rule, and the
+// liquid-column regime is the only requireWayOn opt-out (liquidcolumn).
+{
+  buildPool();
+  setBlock(6, 1, 6, STONE); // sole block, top at SURFACE
+  const feet = floatTargetY(SURFACE, PIG_H);
+  const mob = makeMob("pig", 5.5, feet, 6.5, Math.PI / 2);
+  assert.equal(landingHasWayOn(mob, 6.5, SURFACE + 0.01, 6.5), false, "solo: no dry way on");
+  assert.equal(stanceEdge({ mob }, { x: 5, y: feet, z: 6, wet: true, surface: SURFACE }, 6, 6)?.y, SURFACE,
+    "solo: stanceEdge offers the block the graph walks");
+  const hop = shoreExitTarget(mob, 1, 0);
+  assert.ok(hop && Math.floor(hop.toX) === 6 && Math.floor(hop.toZ) === 6,
+    "solo: shoreExitTarget lands on the block (graph parity)");
+  assert.equal(shoreExitTarget(mob, 1, 0, { requireWayOn: true }), null,
+    "solo: the regime opt-out still refuses a perch landing");
+  const pm = makeMob("pig", 4.5, feet, 6.5, Math.PI / 2);
+  pm.entryScanT = 1e9;
+  pinCommit(pm, Math.PI / 2, { x: 11.5, z: 6.5 });
+  let blockHop = false, stood = false, done = false, wasHop = false;
+  for (let t = 0; t < 1500; t++) {
+    tickFarmMob(pm, DT, (m) => m.target, pm.rand);
+    if (pm.hop && !wasHop && Math.floor(pm.hop.toX) === 6 && Math.floor(pm.hop.toZ) === 6) blockHop = true;
+    wasHop = !!pm.hop;
+    if (Math.floor(pm.pos.x) === 6 && Math.floor(pm.pos.z) === 6 && pm.pos.y > SURFACE - 0.1) stood = true;
+    if (pm.pos.x > 9.5 && pm.pos.y > SURFACE - 0.1) { done = true; break; }
+  }
+  assert.ok(blockHop, "solo: pinned roam hops onto the block");
+  assert.ok(stood, "solo: pinned roam stands on the block");
+  assert.ok(done, `solo: pinned roam crosses out (x=${pm.pos.x.toFixed(2)})`);
+}
+console.log("PASS float-solo-block-shore");
 
 // --- high shores never trigger a hop ------------------------------------
 {

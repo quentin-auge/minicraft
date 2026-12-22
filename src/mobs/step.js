@@ -762,7 +762,15 @@ function hopClearance(mob) {
 // peak above the highest rim on the way (mob-height adjusted), landing
 // exactly on the target top; a pressed start falls back to lift-then-go.
 // Returns a hop descriptor or null.
-export function shoreExitTarget(mob, dx, dz) {
+// Eligibility is the stance rule and nothing else (window top + landing
+// fit + arc), so this read and the planner graph (moves.js stanceEdge,
+// which offers the same support) can never disagree: a solo flush block
+// in open water is a legal landing, way back into the water included.
+// `opts.requireWayOn` is the ONE opt-out: the landing must also have a
+// dry way on (landingHasWayOn) — the liquid-column regime only, where a
+// pillar top level with the surface under a lid is a strand, never an
+// exit. No other caller passes it.
+export function shoreExitTarget(mob, dx, dz, opts = {}) {
   const len = Math.hypot(dx, dz) || 1;
   const nx = dx / len, nz = dz / len;
   const afloat = mobFloatDrive(mob);
@@ -812,6 +820,11 @@ export function shoreExitTarget(mob, dx, dz) {
     // cell sitting on the ground top): the hop carries it over the
     // riser its draft could never cross, buoyancy owns the rise after.
     const wetLanding = afloat && isLiquid(getBlock(Math.floor(px), top, Math.floor(pz)));
+    // A wet landing only buys height — a riser the draft cannot cross,
+    // with buoyancy owning the rise after touchdown. A submerged tread
+    // at or below the float feet is already under the ride: hopping down
+    // onto it gains nothing (and pops the body up to the arc peak first).
+    if (wetLanding && top <= feetY + 1e-3) continue;
     let hx = tx, hz = tz;
     if (!landingFitsAt(mob, tx, ty, tz, 0, wetLanding)) {
       if (!(top > feetY + 1e-3)) continue;
@@ -832,9 +845,9 @@ export function shoreExitTarget(mob, dx, dz) {
         hx = qx; hz = qz;
       } else continue;
     }
-    // A perch is not a landing: a landing with no dry way on (a 1x1 pillar
-    // top, an islet) would strand the mob up there.
-    if (!landingHasWayOn(mob, hx, ty, hz)) continue;
+    // Regime opt-out only (see the header): a landing with no dry way on
+    // is a perch under a lid. The default rule admits it like the graph.
+    if (opts.requireWayOn && !landingHasWayOn(mob, hx, ty, hz)) continue;
     // Highest rim on the way out: the arc must peak past it with clearance.
     // Windowed like the surface read above — an overhead plate in the
     // takeoff column is not a rim the arc must clear.
@@ -880,7 +893,8 @@ export function shoreExitTarget(mob, dx, dz) {
 // Dry way on from a hop landing: at least one of the 8 one-cell strides
 // from the landing reaches dry ground within the legal drop, with room for
 // the body. The water just left never counts — a landing whose only way on
-// is back into it is a perch.
+// is back into it is a perch. Sole consumer: the requireWayOn opt-out of
+// shoreExitTarget (liquid-column regime); open-water hops never ask.
 export function landingHasWayOn(mob, tx, ty, tz) {
   // Strides land on neighbouring cell CENTRES (√2 out on diagonals):
   // a 1.0 m diagonal point still sits inside the landing pad's own

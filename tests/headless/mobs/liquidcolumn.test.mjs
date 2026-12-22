@@ -1629,10 +1629,12 @@ const PIG_DRIFT = 11 - PIG_H - 0.02;
   assert.ok(liquidEntryProbe(high, true, [...load, high])?.wet === true, "lidded: a high body in a full shaft re-arms");
   const low = makeMob("pig", 5.6, 1.0, 5.6, 0);
   assert.equal(liquidEntryProbe(low, true, [...load, low]), null, "lidded: a bottom newcomer still waits for a rung");
-  // The pillar top (7, 11, 5) stands level with the water: a perch, no hop.
+  // The pillar top (7, 11, 5) stands level with the water: a perch for
+  // the regime — the requireWayOn opt-out refuses it, while the plain
+  // shore rule (open water, graph parity) admits any flush landing.
   const swimmer = makeMob("pig", 6.6, PIG_DRIFT, 5.5, Math.PI / 2);
   assert.equal(landingHasWayOn(swimmer, 7.5, 11.01, 5.5), false, "lidded: the 1x1 pillar top has no dry way on");
-  assert.equal(shoreExitTarget(swimmer, 1, 0), null, "lidded: no hop onto the pillar top");
+  assert.equal(shoreExitTarget(swimmer, 1, 0, { requireWayOn: true }), null, "lidded: no hop onto the pillar top under the regime rule");
   // Goal east from beside the pillar: the goal side is shut, the plan
   // takes a real exit off the pillar's line.
   const top = makeMob("pig", 6.0, PIG_DRIFT, 5.5, Math.PI / 2);
