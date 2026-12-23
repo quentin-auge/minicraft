@@ -12,7 +12,7 @@ import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 // No mob is driven here (pure placement policy); the per-kind geometry
 // the doorway must admit is parameterized from each spec instead: the
 // 2-wide door must fit 2*hw across and ceil(h) cells of headroom.
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 
 // Adversarial slope across any village site (±3 over a house footprint).
 const slopeHeight = (x, z) => 14 + Math.floor(x / 3) + Math.floor(z / 4);

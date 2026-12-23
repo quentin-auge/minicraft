@@ -24,9 +24,9 @@ assert.equal(mobLabel("__spawn_zebra"), "Zebra");
 registerMobType({ key: "__spawn_plain" });
 assert.equal(mobLabel("__spawn_plain"), "__spawn_plain"[0].toUpperCase() + "__spawn_plain".slice(1));
 
-// --- selection defaults to the farm quad ---
+// --- selection defaults to the whole farm roster ---
 const fresh = createSpawnSelection();
-assert.deepEqual([...fresh.keys].sort(), ["cat", "cow", "pig", "wolf"]);
+assert.deepEqual([...fresh.keys].sort(), ["baby_villager", "cat", "cow", "pig", "villager", "wolf"]);
 assert.equal(fresh.cursor, 0);
 
 // --- cursor wraps at both ends ---

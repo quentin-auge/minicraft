@@ -33,7 +33,7 @@ import { clearEntryClaims } from "../../../src/mobs/entry.js";
 
 const DT = 1 / 60;
 const CAPS = { walk: true, float: true };
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 
 function rng(seed) {

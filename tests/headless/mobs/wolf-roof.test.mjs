@@ -65,7 +65,7 @@ function climb(kind, sx, sy, sz, seed = 7) {
   return { reached, maxY, mob };
 }
 
-for (const kind of ["pig", "cow", "wolf"]) {
+for (const kind of ["pig", "cow", "wolf", "villager", "baby_villager"]) {
   const g = climb(kind, 3.5, 1, -1.5);
   assert.ok(g.reached, `roof ${kind}: ground face climbs to the apex (y=${g.mob.pos.y.toFixed(2)} @ ${g.mob.pos.x.toFixed(2)},${g.mob.pos.z.toFixed(2)})`);
   const a = climb(kind, 3.5, 2, 0.5);

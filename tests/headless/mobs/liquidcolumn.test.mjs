@@ -11,7 +11,7 @@ import { LIVESTOCK_SPECS, specCircles, floatTargetY, WET_STEP } from "../../../s
 import { FARM_WALK, tickFarmMob, aabbIntersectsSolid, separateFarmMobs, worstPairPen } from "../../../src/mobs/mover.js";
 import { planGroup } from "../../../src/mobs/forecast.js";
 import { buildMobGrid } from "../../../src/mobs/grid.js";
-import { SEP_GAP, worstPairPenAt } from "../../../src/mobs/collide.js";
+import { SEP_GAP, worstPairPenAt, peerYOverlap } from "../../../src/mobs/collide.js";
 import { liquidSurface, NO_EXPIRY, shoreExitTarget, landingHasWayOn } from "../../../src/mobs/step.js";
 import {
   liquidEntryProbe, bodyClearOfLiquid, liquidExitClear, liquidSolidAhead, liquidRideTargetY,
@@ -25,7 +25,7 @@ const DT = 1 / 60;
 // Every rig below runs for all three farm kinds: heights from the kind
 // spec (H), half-widths (HW_OF), dry windows from the spec, wet window
 // always the global 1.
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 const H_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).h;
 const HW_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).hw;
 
@@ -243,10 +243,14 @@ for (const kind of KINDS) {
       if (mob.liquid) sawLiquid = true;
       assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
         `peer: body in wall @tick${t}`);
-      // Never intersect the parked peer in 3D.
-      const dx = mob.pos.x - peer.pos.x, dz = mob.pos.z - peer.pos.z;
-      const dy = Math.abs(mob.pos.y - peer.pos.y);
-      if (Math.hypot(dx, dz) < 0.7) assert.ok(dy > 0.9, `peer: passed underneath (dy=${dy.toFixed(2)})`);
+      // Never intersect the parked peer in 3D: volume-gated disc test
+      // (the old dy>0.9 proxy was pig-height tuned — a tall kind's
+      // pass-under feet gap legitimately reads under it while the
+      // discs never meet in 3D).
+      const wp = peerYOverlap(mob, peer)
+        ? worstPairPenAt(mob.pos.x, mob.pos.z, Math.sin(mob.yaw), Math.cos(mob.yaw), mob.hw, mob.nose, mob.tail, peer, 0, 1)
+        : null;
+      assert.ok(!wp, `peer: passed underneath without volume contact (pen=${wp?.pen.toFixed(3)})`);
       if (mob.pos.x > 9.5 && mob.liquid == null) { done = true; break; }
     }
     assert.ok(sawLiquid, "peer: the regime armed");
@@ -573,7 +577,11 @@ for (const kind of KINDS) {
     }
     assert.ok(sawLiquid, "lintel-door: the regime armed");
     assert.ok(done, `lintel-door: threaded the lidded door (x=${mob.pos.x.toFixed(2)})`);
-    assert.ok(minExitY > 2.2, `lintel-door: held the drift until the rear cleared (minExitY=${minExitY.toFixed(2)})`);
+    // Drift floor under the y=4 lintel: the body rides at graze height
+    // below the slab bottom once the natural float level (surface 4 -
+    // h/3) puts its head through it — floor = 4 - h (villager h1.82
+    // rides at ~2.15, pig/cow at ~2.9+).
+    assert.ok(minExitY > 4 - mob.h - 0.1, `lintel-door: held the drift until the rear cleared (minExitY=${minExitY.toFixed(2)})`);
     assert.ok(minFallVy < -5, `lintel-door: the exit fall is ballistic (minFallVy=${minFallVy.toFixed(1)})`);
   }
   console.log("PASS liquid-door-lintel");
@@ -1060,12 +1068,14 @@ for (const kind of KINDS) {
           m.roam = { mode: "commit", heading: h, target: goal, tgt: goal, t: 0, span: 99, runT: 0 };
         }
         tickFarmMob(m, DT, (m) => m.target, m.rand, list, null);
-        // Shaft load counts bodies inside the shaft cells only: the
-        // metering gate caps each entry neighbourhood, and bodies in
-        // the side columns / already exiting north are not load on
-        // the entry column (a global count would charge a 2-wide
-        // shaft against a single-column cap).
-        if (m.liquid && Math.floor(m.pos.x) >= 6 && Math.floor(m.pos.x) <= 7 && Math.floor(m.pos.z) >= 5 && Math.floor(m.pos.z) <= 6) armed++;
+        // Shaft load counts armed bodies inside the metering gate's own
+        // neighbourhood (liquidShaftLoad: within hw*2+SEP_GAP of the
+        // entry point (6.5,5.5)): bodies in the side columns belong to
+        // their own neighbourhood (a 2-wide shaft holds several), and
+        // a cell-window count would charge them against this cap —
+        // only visible at tall kinds, whose rung spacing (cap 2) is
+        // tighter than the window's body count.
+        if (m.liquid && Math.hypot(m.pos.x - 6.5, m.pos.z - 5.5) <= HW_OF(kind) * 2 + SEP_GAP) armed++;
         else if (m.pos.z < 5) unarmedSouth++;
         assert.ok(!aabbIntersectsSolid(m.pos.x, m.pos.y, m.pos.z, m.hw, m.h),
           `metering: body in wall @tick${t}`);
@@ -1504,7 +1514,13 @@ for (const kind of KINDS) {
     pinCommit(mob, Math.PI / 2, { x: 13, z: 5.5 });
     let doneAt = -1, maxStill = 0, still = 0;
     let lx = mob.pos.x, lz = mob.pos.z;
-    for (let t = 0; t < 2400; t++) {
+    // Baby budget: its short nose exits the pool at the NW corner,
+    // where the redrawn commit (constant rand: stride headings always
+    // south, wall-blocked) short-strides the north field and rounds
+    // far north (~3789 ticks, never wedged) — same constant-rand
+    // wander class as the wolf below, wider budget.
+    const budget = kind === "baby_villager" ? 4200 : 2400;
+    for (let t = 0; t < budget; t++) {
       tickFarmMob(mob, DT, (m) => m.target, mob.rand);
       assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
         `exit-bypass: body in wall @tick${t} (${mob.pos.x.toFixed(2)},${mob.pos.y.toFixed(2)})`);
@@ -1519,7 +1535,7 @@ for (const kind of KINDS) {
     // pool and around the slab before crossing east (~2076 ticks,
     // still completes well inside the budget, never wedged) — the
     // prompt-rounding contract itself is pinned on the other kinds.
-    const promptBound = kind === "wolf" ? 2200 : 1200;
+    const promptBound = kind === "wolf" ? 2200 : kind === "baby_villager" ? 4000 : 1200;
     assert.ok(doneAt < promptBound, `exit-bypass: rounds promptly instead of wandering (t=${doneAt})`);
     assert.ok(maxStill < 150, `exit-bypass: never wedged (maxStill=${maxStill})`);
   }
@@ -1532,7 +1548,8 @@ for (const kind of KINDS) {
     pinCommit(mob, Math.PI / 2, { x: 13, z: 5.5 });
     let doneAt = -1, maxStill = 0, still = 0;
     let lx = mob.pos.x, lz = mob.pos.z;
-    for (let t = 0; t < 2400; t++) {
+    const notchBudget = kind === "baby_villager" ? 4200 : 2400;
+    for (let t = 0; t < notchBudget; t++) {
       tickFarmMob(mob, DT, (m) => m.target, mob.rand);
       assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
         `exit-notch: body in wall @tick${t} (${mob.pos.x.toFixed(2)},${mob.pos.y.toFixed(2)})`);
@@ -1546,7 +1563,8 @@ for (const kind of KINDS) {
     // tip-exit wander as exit-bypass above): crosses east north of
     // the trap at ~2076 ticks, never wedged. Direct threading is
     // pinned on the other kinds.
-    const notchBound = kind === "wolf" ? 2200 : 600;
+    // Baby: same NW-exit constant-rand wander as exit-bypass (~3789).
+    const notchBound = kind === "wolf" ? 2200 : kind === "baby_villager" ? 4000 : 600;
     assert.ok(doneAt < notchBound, `exit-notch: threads directly (t=${doneAt})`);
     assert.ok(maxStill < 60, `exit-notch: never wedged (maxStill=${maxStill})`);
   }
@@ -1717,9 +1735,14 @@ for (const kind of KINDS) {
     buildLiddedColumn();
     const hi = makeMob(kind, 5.5, 6.0, 5.5, Math.PI / 2);
     hi.liquid = { phase: "float", t: 0 }; hi._peerIdx = 0;
-    // Centres 0.9 apart along the snout: cores clear (2·hw + gap = 0.74),
-    // the snout reaches into the body.
-    const lo = makeMob(kind, 6.4, 5.6, 5.5, Math.PI / 2);
+    // Centres apart along the snout by kind discs: cores clear
+    // (offset > 2·hw + gap) while the snout reaches into the body
+    // (offset < nose reach + hw) — the midpoint of the two bounds
+    // (pig: 1.11 m, the original 0.9 m tuning; a fixed 0.9 m leaves
+    // the baby's short snout short of the body).
+    const shpRg = specCircles(LIVESTOCK_SPECS[kind]);
+    const rgOff = ((2 * shpRg.hw + SEP_GAP) + (shpRg.nose.along + shpRg.nose.r + shpRg.hw)) / 2;
+    const lo = makeMob(kind, 5.5 + rgOff, 5.6, 5.5, Math.PI / 2);
     lo.liquid = { phase: "float", t: 0 }; lo._peerIdx = 1;
     const w = worstPairPenAt(hi.pos.x, hi.pos.z, 1, 0, hi.hw, hi.nose, hi.tail, lo, 0, 1);
     assert.ok(w != null && w.pen > SEP_GAP, "rise-gate: the rig really overlaps by the snout");

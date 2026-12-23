@@ -573,7 +573,7 @@ function soakDoorstep(mob, c) {
   const slots = soakValidSlots(mob, c);
   if (!slots.length) return false;
   for (const f of slots) {
-    if (Math.abs(mob.pos.y - (f.surface ?? f.y)) > 0.5) continue;
+    if (Math.abs(mob.pos.y - (f.wet && f.surface != null ? f.surface - (mob.h ?? 1) * MOB_FLOAT_FRAC : f.y)) > 0.5) continue;
     if (Math.hypot(mob.pos.x - (f.x + 0.5), mob.pos.z - (f.z + 0.5)) <= ARRIVE_D) return true;
   }
   return false;
@@ -589,14 +589,14 @@ const SOAK_PRESS_D = 0.5;
 function soakPressed(mob, c) {
   const reach = (mob.hw ?? 0.3) + SOAK_PRESS_D;
   for (const f of soakValidSlots(mob, c)) {
-    if (Math.abs(mob.pos.y - (f.surface ?? f.y)) > 0.5) continue;
+    if (Math.abs(mob.pos.y - (f.wet && f.surface != null ? f.surface - (mob.h ?? 1) * MOB_FLOAT_FRAC : f.y)) > 0.5) continue;
     if (Math.hypot(mob.pos.x - (f.x + 0.5), mob.pos.z - (f.z + 0.5)) <= reach) return true;
   }
   return false;
 }
 function soakArrived(mob, c) {
   for (const f of soakValidSlots(mob, c)) {
-    if (Math.abs(mob.pos.y - (f.surface ?? f.y)) > 0.5) continue;
+    if (Math.abs(mob.pos.y - (f.wet && f.surface != null ? f.surface - (mob.h ?? 1) * MOB_FLOAT_FRAC : f.y)) > 0.5) continue;
     if (Math.abs(mob.pos.x - (f.x + 0.5)) <= 0.5 &&
         Math.abs(mob.pos.z - (f.z + 0.5)) <= 0.5) return true;
   }

@@ -14,7 +14,7 @@ import { clearEntryClaims } from '../../../src/mobs/entry.js';
 
 const DT = 1 / 60;
 
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 function makeMob(x, y, z, yaw = 0, kind = "pig") {
   const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);

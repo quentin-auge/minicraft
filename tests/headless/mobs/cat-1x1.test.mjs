@@ -1082,4 +1082,139 @@ for (const [label, blockY, towerUp] of [["dy1tower", 2, true], ["dy3", 4, false]
   assert.ok(r.worstPen <= 0.04, `edge block ${label}: feet/snout never cut the flank block (worst=${r.worstPen.toFixed(3)})`);
   console.log(`PASS cat-1x1-edge-block-${label}`);
 }
+// --- baby villager in 1x1x1 cells: same fit as the cat (hw 0.16,
+// h 0.98) at the pig/cow dry window (stepUp/drop 1), so the +5/+3
+// jump scenarios above stay cat-only and the baby runs the
+// height-gated subset at its own window: straight, L, dead-end,
+// level door, raised +1 door, floor hole, shaft, lidded water,
+// free roam, lite, exact spawn. The adult villager (h 1.82) is the
+// refusal control beside the pig. ---
+const BABY = "baby_villager";
+{
+  resetFlat(); floor(2); tunnelX(3, 12, 2);
+  const baby = spawn(BABY, 0.5, 2, 3.5);
+  goTo(baby, 13, 1, 3);
+  const ticks = driveUntil(baby, (m) => m.pos.x > 12.5);
+  assert.ok(ticks > 0, `baby-1x1 straight: baby walked the tunnel through (stuck at x=${baby.pos.x.toFixed(2)})`);
+  assert.equal(Math.floor(baby.pos.y), 2, "baby-1x1 straight: baby rode the tunnel floor");
+  console.log("PASS baby-1x1-straight");
+}
+{
+  resetFlat(); floor(2); tunnelX(3, 10, 2); tunnelZ(4, 8, 2, 10);
+  setBlock(11, 2, 3, STONE); setBlock(11, 3, 3, STONE);
+  const baby = spawn(BABY, 0.5, 2, 3.5);
+  goTo(baby, 10, 1, 8);
+  const ticks = driveUntil(baby, (m) => inCell(m, 10, 8) || (m.pos.z > 7.5 && m.pos.x > 9.5));
+  assert.ok(ticks > 0, `baby-1x1 L: baby turned the corner (at ${baby.pos.x.toFixed(1)},${baby.pos.z.toFixed(1)})`);
+  console.log("PASS baby-1x1-turn");
+}
+{
+  resetFlat(); floor(2); tunnelX(3, 8, 2);
+  setBlock(9, 2, 3, STONE); setBlock(9, 3, 3, STONE);
+  const baby = spawn(BABY, 0.5, 2, 3.5);
+  goTo(baby, 8, 1, 3);
+  const inTicks = driveUntil(baby, (m) => m.pos.x > 7.5);
+  assert.ok(inTicks > 0, `baby-1x1 dead-end: baby reached the end (x=${baby.pos.x.toFixed(2)})`);
+  goTo(baby, 0, 1, 3);
+  const outTicks = driveUntil(baby, (m) => m.pos.x < 2.5);
+  assert.ok(outTicks > 0, `baby-1x1 dead-end: baby U-turned and left (x=${baby.pos.x.toFixed(2)})`);
+  console.log("PASS baby-1x1-deadend");
+}
+{
+  resetFlat(); floor(2);
+  for (let z = -2; z <= 8; z++) for (let y = 2; y <= 5; y++) {
+    if (z === 3 && y === 2) continue;
+    setBlock(6, y, z, STONE);
+  }
+  const baby = spawn(BABY, 0.5, 2, 3.5);
+  goTo(baby, 10, 1, 3);
+  const ticks = driveUntil(baby, (m) => m.pos.x > 7.5);
+  assert.ok(ticks > 0, `baby-1x1 door: baby threaded the wall door (x=${baby.pos.x.toFixed(2)})`);
+  console.log("PASS baby-1x1-door");
+}
+{
+  resetFlat(); floor(2);
+  for (let x = 7; x <= 14; x++) for (let z = -2; z <= 8; z++) setBlock(x, 2, z, STONE);
+  for (let z = -2; z <= 8; z++) for (let y = 2; y <= 5; y++) {
+    if (z === 3 && y === 3) continue;
+    setBlock(6, y, z, STONE);
+  }
+  const baby = spawn(BABY, 0.5, 2, 3.5);
+  goTo(baby, 10, 2, 3);
+  const ticks = driveUntil(baby, (m) => m.pos.x > 7.5 && m.pos.y > 2.5);
+  assert.ok(ticks > 0, `baby-1x1 raised door: baby hopped through at +1 (at ${baby.pos.x.toFixed(1)},${baby.pos.y.toFixed(1)})`);
+  console.log("PASS baby-1x1-raised-door");
+}
+{
+  resetFlat(); floor(2);
+  setBlock(6, 1, 3, 0);
+  const baby = spawn(BABY, 0.5, 2, 3.5);
+  goTo(baby, 10, 1, 3);
+  const ticks = driveUntil(baby, (m) => m.pos.x > 9.5);
+  assert.ok(ticks > 0, `baby-1x1 hole: baby crossed the floor hole (x=${baby.pos.x.toFixed(2)},y=${baby.pos.y.toFixed(2)})`);
+  console.log("PASS baby-1x1-floor-hole");
+}
+{
+  // Shaft descent is a 3-drop: the baby's drop=1 cannot plan it (the
+  // cat's drop=5 nav-plans the same shaft above), so the baby spawns
+  // over the mouth itself, falls in, then walks east under the deck.
+  resetFlat(); floor(2);
+  for (let x = 8; x <= 14; x++) for (let z = 1; z <= 5; z++) {
+    if (x === 8 && z === 3) continue;
+    for (let y = 3; y <= 4; y++) setBlock(x, y, z, STONE);
+  }
+  const baby = spawn(BABY, 8.5, 5, 3.5, Math.PI / 2);
+  baby.target = { x: 11.5, z: 3.5 };
+  baby.wanderT = 1e9;
+  baby.roam = { mode: "commit", heading: Math.PI / 2, target: baby.target, tgt: baby.target, t: 0, span: 1e9, runT: 0 };
+  const ticks = driveUntil(baby, (m) => m.pos.y < 4.5 && m.pos.x > 9.5);
+  assert.ok(ticks > 0, `baby-1x1 shaft: baby dropped through the shaft and walked out under the deck (x=${baby.pos.x.toFixed(2)},y=${baby.pos.y.toFixed(2)})`);
+  console.log("PASS baby-1x1-shaft");
+}
+{
+  resetFlat(); floor(2); tunnelX(3, 11, 2); fillWaterX(3, 11, 2);
+  setBlock(12, 2, 3, STONE); setBlock(12, 3, 3, STONE);
+  const baby = spawn(BABY, 0.5, 2, 3.5);
+  goTo(baby, 11, 1, 3);
+  const ticks = driveUntil(baby, (m) => m.pos.x > 10.2);
+  assert.ok(ticks > 0, `baby-1x1 water: baby swam the lidded tunnel (x=${baby.pos.x.toFixed(2)},y=${baby.pos.y.toFixed(2)})`);
+  console.log("PASS baby-1x1-water");
+}
+{
+  resetFlat(); floor(2); tunnelX(3, 12, 2);
+  const baby = spawn(BABY, 0.5, 2, 5.5, Math.PI / 4);
+  let ticks = 0;
+  for (let i = 0; i < 60 * 40; i++) {
+    if (!baby.target) baby.target = { x: 13.5, z: 3.5 };
+    tickFarmMobs(DT, "over", { x: baby.pos.x, y: baby.pos.y, z: baby.pos.z });
+    if (baby.pos.x > 12.5) { ticks = i + 1; break; }
+  }
+  assert.ok(ticks > 0, `baby-1x1 free: baby threaded on wander targets (at ${baby.pos.x.toFixed(1)},${baby.pos.z.toFixed(1)})`);
+  console.log("PASS baby-1x1-free");
+}
+{
+  resetFlat(); floor(2); tunnelX(3, 12, 2);
+  const baby = spawn(BABY, 0.5, 2, 3.5);
+  baby.target = { x: 13.5, z: 3.5 };
+  const ticks = driveLiteUntil(baby, (m) => m.pos.x > 12.5);
+  assert.ok(ticks > 0, `baby-1x1 lite: far baby traversed in lite (x=${baby.pos.x.toFixed(2)})`);
+  console.log("PASS baby-1x1-lite");
+}
+{
+  resetFlat(); floor(2); tunnelX(3, 12, 2);
+  const mob = spawnQuadrupedAt(BABY, scene, 6.5, 3.5, 2, rand, "over", { exact: true, yaw: Math.PI / 2 });
+  assert.ok(mob, "baby-1x1 spawn: exact spawn inside the tunnel places");
+  assert.ok(inCell(mob, 6, 3), "baby-1x1 spawn: placed in the tunnel cell");
+  const adult = spawn("villager", 0.5, 2, 5.5);
+  const adultPlan = planPath(adult, createTarget("block", { x: 11, y: 1, z: 3 }), { capabilities: { walk: true, float: true } });
+  assert.equal(adultPlan, null, "baby-1x1 nav: adult villager (h 1.82) refused the 1-high tunnel like the pig");
+  console.log("PASS baby-1x1-spawn-adult-refusal");
+}
+{
+  const babyShape = specCircles(LIVESTOCK_SPECS[BABY]);
+  assert.ok(babyShape.h <= 1, `baby-1x1 fit: baby physics height ${babyShape.h} fits one cell`);
+  assert.ok(babyShape.hw * 2 <= 1, "baby-1x1 fit: baby width fits one cell");
+  assert.ok(LIVESTOCK_SPECS[BABY].drop === 1 && LIVESTOCK_SPECS[BABY].stepUp === 1, "baby-1x1 fit: baby dry window is pig/cow's 1");
+  console.log("PASS baby-1x1-spec");
+}
 console.log("cat-1x1.test.mjs: ALL PASS");

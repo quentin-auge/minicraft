@@ -51,7 +51,7 @@ function pin(mob, target) {
   mob.roam = { mode: "commit", heading: h, target, tgt: target, t: 0, span: 1e9, runT: 0 };
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 for (const KIND of KINDS) {
 
 // --- turn-curve -----------------------------------------------------------

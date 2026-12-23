@@ -13,7 +13,7 @@ import { createTarget } from "../../../src/mobs/targets.js";
 const CAPS = { walk: true };
 const DT = 1 / 60;
 
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 // Unclimbable wall top for the loop kind: beyond feet (1) + dry stepUp.
 const wallTop = () => Math.max(3, 1 + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1);

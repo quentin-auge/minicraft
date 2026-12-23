@@ -730,7 +730,7 @@ export function datumSupportAt(mob, x, z, upMax = null) {
 // staircases and open shores never match through it.
 export function levelBankAt(mob, bx, bz, feetLv) {
   const x = bx + 0.5, z = bz + 0.5;
-  const g = groundBelow(x, feetLv + 1 + 1e-3, z);
+  const g = windowGroundAt(mob, x, z, feetLv);
   if (g == null || Math.abs(g - feetLv) > 1e-3) return false;
   if (isLiquid(getBlock(bx, Math.floor(feetLv), bz))) return false;
   if (aabbIntersectsSolid(x, feetLv + 0.01, z, mob.hw, mob.h)) return false;
@@ -796,7 +796,7 @@ export function datumFlatAt(mob, x, z, lvl = null) {
     if (bx + 1 <= x - mob.hw || bx >= x + mob.hw) continue;
     for (let bz = z0; bz <= z1; bz++) {
       if (bz + 1 <= z - mob.hw || bz >= z + mob.hw) continue;
-      const g = groundBelow(bx + 0.5, datum + 1 + 1e-3, bz + 0.5);
+      const g = windowGroundAt(mob, bx + 0.5, bz + 0.5, datum);
       if (g == null || Math.abs(g - datum) > 1e-3) return false;
     }
   }
@@ -1208,6 +1208,23 @@ export function shoreExitTarget(mob, dx, dz, opts = {}) {
         for (let ry = feetY + 0.1; ry < ty && clear; ry += 0.1) {
           if (aabbIntersectsSolid(mob.pos.x, ry, mob.pos.z, Math.max(0.05, mob.hw - HOP_GRAZE), mob.h)) clear = false;
         }
+        // The walk-in after the rise must actually reach the tread:
+        // no intermediate cell between takeoff and landing may stand
+        // above tread level (a rim wall in between makes the rise a
+        // pop-in-place that can never walk in — ported from the
+        // villagers rise guard; adjacent treads pass trivially).
+        if (clear) {
+          const mcx = Math.floor(mob.pos.x), mcz = Math.floor(mob.pos.z);
+          const ccx = Math.floor(hx), ccz = Math.floor(hz);
+          const csteps = Math.max(Math.abs(ccx - mcx), Math.abs(ccz - mcz));
+          for (let si = 1; si < csteps && clear; si++) {
+            const ix = mcx + Math.round((ccx - mcx) * si / csteps);
+            const iz = mcz + Math.round((ccz - mcz) * si / csteps);
+            if (ix === ccx && iz === ccz) continue;
+            const it = windowTop(ix, iz);
+            if (it == null || it > ty + 1e-3) clear = false;
+          }
+        }
         const vy0R = Math.sqrt(Math.max(1e-6, 2 * GRAVITY * dy));
         const riseDesc = { fromX: mob.pos.x, fromY: feetY, fromZ: mob.pos.z, toX: mob.pos.x, toY: ty, toZ: mob.pos.z, t: 0, dur: vy0R / GRAVITY, vx: 0, vz: 0, vy0: vy0R, peak: dy, throughRise: true };
         if (clear) {
@@ -1218,7 +1235,8 @@ export function shoreExitTarget(mob, dx, dz, opts = {}) {
           }
         }
         if (clear) return riseDesc;
-      }      return null;
+      }
+      return null;
     };
     // Profile arc (1-high stepped pockets and tunnels): when every flat
     // arc clips, the body bridges the riser slice by slice — each slice
@@ -1306,6 +1324,13 @@ export function landingHasWayOn(mob, tx, ty, tz) {
     const a = (k * Math.PI) / 4;
     const px = tx + Math.round(Math.sin(a));
     const pz = tz + Math.round(Math.cos(a));
+    // Raw read, deliberately NOT windowGroundAt: this perch gate feeds
+    // shoreExitTarget acceptance, which chainStepCommit's flight choice
+    // at a lateral mouth reads — the windowed floor read lets the chain
+    // re-detect a descent back out of the mouth and steal the rail
+    // handover (cat dy1 lateral rig). A landing at a tunnel mouth still
+    // finds its way-on stride on the approach side (raw tops of the
+    // lower neighbours sit inside the step window).
     const g = groundBelow(px, ty + 1, pz);
     if (g == null || !dropAllowed(ty, g, mob.maxDrop ?? 1, mob.stepUp ?? 0)) continue;
     if (isLiquid(getBlock(Math.floor(px), Math.floor(g), Math.floor(pz)))) continue;
@@ -2154,6 +2179,29 @@ export function groundWindowAt(x, z, fromCell, up, depth = 8) {
   return best;
 }
 
+// Windowed ground read: the surface a body at refY stands on, never a
+// ceiling overhead. groundBelow scans from refY+1 down, so under any
+// lintel in the headroom cell (a 1-high tunnel above all) the first
+// solid met is the ceiling and its TOP (refY+2) aliases as "the
+// ground" — every windowed compare downstream then refuses a body
+// that fits by datum+fit+headroom (the baby villager, stepUp 1, was
+// refused every 1x1 tunnel cell the cat's stepUp-5 window waved
+// through). When the raw read lands above refY+1, fall back to the
+// surface NEAREST the datum inside the step window (groundWindowAt —
+// the tunnel floor wins over the slab top); no in-window surface
+// keeps the raw read (a riser ahead still reads its top). One rule
+// for every level compare: footing, headroom, cell-free, segment,
+// datum-flat, shore way-on. `depth` overrides both scans (deep
+// liquid reads).
+export function windowGroundAt(mob, x, z, refY, depth = null) {
+  const datum = Math.floor(refY + 1e-3);
+  const upWin = mob.stepUp ?? 0;
+  const depthWin = depth ?? stepWindowDepth(upWin, mob.maxDrop ?? 1);
+  let g = groundBelow(x, refY + 1, z, depth ?? 8);
+  if (g != null && g > refY + 1 + 1e-3) g = groundWindowAt(x, z, datum, upWin, depthWin) ?? g;
+  return g;
+}
+
 // Uniform void rule — the air-wall hitbox: the core + nose columns (the
 // body and the leading head) must stand over legal ground (drop within
 // maxDrop of refY). The decorative tail never leads a step — mobs turn,
@@ -2174,10 +2222,7 @@ export function groundWindowAt(x, z, fromCell, up, depth = 8) {
 // maxDrop from the takeoff, so a cliff, a pit and a ledge still refuse.
 export function footingOkAt(mob, x, z, refY, yaw, noseAlong = null, edge = false) {
   const nose = noseAlong ?? mob.nose.along;
-  const datum = Math.floor(refY + 1e-3);
-  const upWin = mob.stepUp ?? 0;
-  const depthWin = stepWindowDepth(upWin, mob.maxDrop ?? 1);
-  const gCore = groundBelow(x, refY + 1, z);
+  const gCore = windowGroundAt(mob, x, z, refY);
   if (gCore == null) {
     // A corner crossing steps off the tread: the void under the body is
     // the way down, not a wall.
@@ -2187,7 +2232,7 @@ export function footingOkAt(mob, x, z, refY, yaw, noseAlong = null, edge = false
   if (!dropAllowed(refY, gCore, mob.maxDrop, mob.stepUp ?? 0)) return false;
   if (!nose) return true;
   const nx = x + Math.sin(yaw) * nose, nz = z + Math.cos(yaw) * nose;
-  const gNose = groundBelow(nx, refY + 1, nz);
+  const gNose = windowGroundAt(mob, nx, nz, refY);
   if (gNose == null) return edge;
   if (gNose > refY + (mob.stepUp ?? 0) + 1e-3) return false;
   // At most maxDrop below the level the body lands on: one tread further.
@@ -2209,7 +2254,7 @@ export function noseOverDrop(mob, x, z, yaw, tol = 0) {
     // reads every standing nose as over a drop, which silently disarmed
     // the dead-end nose gate for any mob whose pos.y was fractional.
     // The soft-nose caller keeps the exact historical read.
-    const g = groundBelow(x + dx * t, mob.pos.y + 1, z + dz * t);
+    const g = windowGroundAt(mob, x + dx * t, z + dz * t, mob.pos.y);
     if (g == null || Math.abs(g - mob.pos.y) > tol) return true;
   }
   return false;
@@ -2224,16 +2269,12 @@ export function footingOk(mob, x, z, refY) {
 // descent like a wall.
 export function headroomOkAt(mob, x, z, refY, yaw, noseAlong = null, edge = false) {
   const nose = noseAlong ?? mob.nose.along;
-  const datum = Math.floor(refY + 1e-3);
-  const upWin = mob.stepUp ?? 0;
-  const depthWin = stepWindowDepth(upWin, mob.maxDrop ?? 1);
   for (let i = 0; i < 2; i++) {
     const along = i === 0 ? 0 : nose;
     const cx = x + Math.sin(yaw) * along, cz = z + Math.cos(yaw) * along;
-    // Hybrid like footingOkAt: a lintel in the headroom cell must not
-    // become "the ground" whose headroom then fails.
-    let g = groundBelow(cx, refY + 1, cz);
-    if (g != null && g > refY + 1 + 1e-3) g = groundWindowAt(cx, cz, datum, upWin, depthWin) ?? g;
+    // Windowed read (windowGroundAt): a lintel in the headroom cell
+    // must not become "the ground" whose headroom then fails.
+    const g = windowGroundAt(mob, cx, cz, refY);
     // A corner crossing hangs over the void: there is no floor to clear.
     if (g == null) { if (edge) continue; return false; }
     if (!centerHeadroom(cx, g, cz, mob.h)) return false;
@@ -2310,7 +2351,7 @@ export function floatEntryOkAt(mob, x, z, refY, yaw, noseAlong = null) {
       if (!centerHeadroom(cx, floatTargetY(surface, mob.h), cz, mob.h)) return false;
       continue;
     }
-    const g = groundBelow(cx, refY + 1, cz);
+    const g = windowGroundAt(mob, cx, cz, refY);
     if (g == null || !dropAllowed(refY, g, mob.maxDrop ?? 1)) return false;
     if (!centerHeadroom(cx, g, cz, mob.h)) return false;
   }
@@ -2340,7 +2381,7 @@ export function treadWide(mob, cx, cz, level, yaw) {
   for (const s of [1, -1]) {
     const nx = Math.round(cx + px * s), nz = Math.round(cz + pz * s);
     if (nx === cx && nz === cz) continue;
-    const g = groundBelow(nx + 0.5, level + 1, nz + 0.5);
+    const g = windowGroundAt(mob, nx + 0.5, nz + 0.5, level);
     if (g == null || Math.abs(g - level) > 1e-3) continue;
     if (!cellFitsLevel(mob, nx, g, nz)) continue;
     return true;
@@ -2402,7 +2443,7 @@ export function makeCellFree(mob, floating = false, step = false, flat = false) 
     // a wall for a dry mover. Falls through to
     // the strict rule below, so stairs never read as mouths.
     if (!floatDrive && isLiquid(getBlock(bx, Math.floor(refY), bz))) return false;
-    const g = groundBelow(bx + 0.5, refY + 1, bz + 0.5);
+    const g = windowGroundAt(mob, bx + 0.5, bz + 0.5, refY);
     if (g == null) return false;
     // The cell rule stays strict: a cell one level below the feet reads
     // as unwalkable, so a staircase never passes for a tunnel mouth (the
@@ -2720,7 +2761,7 @@ export function moveVector(mob, nx, nz, stepOk) {
 // (ground or water at any depth) is never a pit: the column always drains.
 export function descendOk(mob, nx, nz) {
   if (mob.liquid != null && liquidLandingBelow(mob, nx, nz, mob.pos.y) != null) return true;
-  const g = groundBelow(nx, mob.pos.y + 1, nz);
+  const g = windowGroundAt(mob, nx, nz, mob.pos.y);
   if (g == null || g >= mob.pos.y - 1e-3) return true;
   for (let by = Math.floor(g); by <= Math.floor(mob.pos.y); by++) {
     if (isLiquid(getBlock(Math.floor(nx), by, Math.floor(nz)))) return true;
@@ -2729,7 +2770,7 @@ export function descendOk(mob, nx, nz) {
   for (const [dx, dz] of dirs) {
     const cx = Math.floor(nx) + dx + 0.5, cz = Math.floor(nz) + dz + 0.5;
     if (aabbIntersectsSolid(cx, g, cz, mob.hw, mob.h)) continue;
-    const gg = groundBelow(cx, g + 1, cz);
+    const gg = windowGroundAt(mob, cx, cz, g);
     if (gg == null || Math.abs(gg - g) > 1e-3) continue;
     if (!centerHeadroom(cx, gg, cz, mob.h)) continue;
     return true;
@@ -2760,7 +2801,7 @@ export function segmentWalkable(mob, x0, z0, x1, z1, ground = false) {
   const floatCapable = mobCanFloat(mob);
   const dist = Math.hypot(x1 - x0, z1 - z0);
   const steps = Math.max(1, Math.ceil(dist / 0.5));
-  let prevG = groundBelow(x0, mob.pos.y + 1, z0);
+  let prevG = windowGroundAt(mob, x0, z0, mob.pos.y);
   const startFloat = floatCapable ? liquidDriftLevelAt(mob, x0, z0, mob.pos.y) : null;
   if (prevG == null && !startFloat) return false;
   let prevWet = startFloat != null;
@@ -2802,7 +2843,7 @@ export function segmentWalkable(mob, x0, z0, x1, z1, ground = false) {
       }
     }
     if (aabbIntersectsSolid(x, prevY, z, mob.hw, mob.h)) return false;
-    const g = groundBelow(x, prevY + 1, z);
+    const g = windowGroundAt(mob, x, z, prevY);
     if (g == null) {
       // Seam corner sample: ONLY a sample landing (near-)exactly on the
       // corner point of a gated diagonal seam — the sample floors into
@@ -2817,8 +2858,8 @@ export function segmentWalkable(mob, x0, z0, x1, z1, ground = false) {
       const axq = sdx > 0 ? cxc - 1 : cxc, azq = sdz > 0 ? czc - 1 : czc;
       const bxq = sdx > 0 ? cxc : cxc - 1, bzq = sdz > 0 ? czc : czc - 1;
       if (prevWet || !sdx || !sdz || !onCorner
-        || groundBelow(axq + 0.5, prevG + 1, azq + 0.5) !== prevG
-        || groundBelow(bxq + 0.5, prevG + 1, bzq + 0.5) !== prevG) return false;
+        || windowGroundAt(mob, axq + 0.5, azq + 0.5, prevG) !== prevG
+        || windowGroundAt(mob, bxq + 0.5, bzq + 0.5, prevG) !== prevG) return false;
       continue;
     }
     if (prevWet) {
@@ -2855,7 +2896,7 @@ export function strideTarget(mob, heading = null, rand = Math.random, minD = WAN
     const dist = minD + rand() * (maxD - minD);
     const sx = Math.floor(mob.pos.x + Math.sin(h) * dist) + 0.5;
     const sz = Math.floor(mob.pos.z + Math.cos(h) * dist) + 0.5;
-    const gy = groundBelow(sx, mob.pos.y + 1, sz);
+    const gy = windowGroundAt(mob, sx, sz, mob.pos.y);
     let destOk = gy != null
       && (!ground || Math.abs(gy - commitStanceCellY(mob)) <= 1e-3)
       && dropAllowed(mob.pos.y, gy, mob.maxDrop ?? 1, mob.stepUp ?? 0)

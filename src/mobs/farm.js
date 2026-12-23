@@ -1,4 +1,5 @@
-// Farm livestock: pigs, cows and cats from the generic quadruped plan. Types
+// Farm livestock: every LIVESTOCK_SPECS kind (quadrupeds and the biped
+// villagers) from the one generic part-list builder. Types
 // are dimension-agnostic (spawn policy is just a point supplier, the pen
 // by default); enterDimHerd restocks each dim fresh on boot/travel —
 // farm mobs deliberately do NOT persist across dimensions (TEMP herd).
@@ -134,24 +135,32 @@ export function quadGeometryFor(kind, which, robe = 0, tintHex = null) {
   const paint = (hex, slot) => resolveCoatColor(tintHex, paintRole(slot), hex, col.body);
   let parts;
   if (which === "static") {
+    // Every part is optional data: kinds without a snout/eyes/ears (the
+    // biped villagers) simply omit the field. Head color/slot default to
+    // the coat (quadruped fur); a kind may point them elsewhere (the
+    // villager's fixed skin head), the ears.color precedent.
     parts = [
       { ...spec.body, color: paint(col.body, "body") },
       ...(spec.spots ?? []).map((sp) => ({ ...sp, color: paint(col.spot, "marking") })),
-      { ...spec.head, color: paint(col.body, "head") },
-      { ...spec.snout, color: paint(col.snout, spec.snout.slot ?? "snout") },
+      ...(spec.head ? [{ ...spec.head, color: paint(col[spec.head.color ?? "body"], spec.head.slot ?? "head") }] : []),
+      ...(spec.snout ? [{ ...spec.snout, color: paint(col.snout, spec.snout.slot ?? "snout") }] : []),
       ...(spec.nostrils?.at ?? []).map((at) => ({ size: spec.nostrils.size, at, color: paint(INK_COLOR, "nose") })),
       ...(spec.horns?.at ?? []).map((at) => ({ size: spec.horns.size, at, color: paint(HORN_COLOR, "horns") })),
       ...(spec.ears?.at ?? []).map((at) => ({ size: spec.ears.size, at, color: paint(col[spec.ears.color] ?? col.body, "ears") })),
-      ...spec.eyes.at.map((at) => ({ size: spec.eyes.size, at, color: paint(col.eye ?? INK_COLOR, "eyes") })),
-      // Generic extra parts (cat belly/nose, wolf belly/nose): color is
-      // a key into the kind's (robe) color map, at single or per-instance
-      // list; the slot is the entry's `slot` field when it carries one
-      // (a nose piece, the cat's coat-exact markings), else marking.
+      ...(spec.eyes?.at ?? []).map((at) => ({ size: spec.eyes.size, at, color: paint(col.eye ?? INK_COLOR, "eyes") })),
+      // Generic extra parts (cat belly/nose, wolf belly/nose, villager
+      // neck/nose/arms): color is a key into the kind's (robe) color
+      // map, at single or per-instance list; the slot is the entry's
+      // `slot` field when it carries one (a nose piece, the cat's
+      // coat-exact markings), else marking. `faces` and `rotX` ride
+      // along when present (flush shells, leaned arms).
       ...(spec.extras ?? []).flatMap((e) => {
         const ats = Array.isArray(e.at[0]) ? e.at : [e.at];
-        return ats.map((at) => ({ size: e.size, at, color: paint(col[e.color] ?? col.body, e.slot ?? "marking"), ...(e.faces ? { faces: e.faces } : {}) }));
+        return ats.map((at) => ({ size: e.size, at, color: paint(col[e.color] ?? col.body, e.slot ?? "marking"), ...(e.faces ? { faces: e.faces } : {}), ...(e.rotX ? { rotX: e.rotX } : {}) }));
       }),
     ];
+  } else if (!spec.tail) {
+    parts = [];
   } else if (spec.tail.kind === "upright") {
     parts = spec.tail.parts.map((tp) => ({ ...tp, color: paint(col[tp.color] ?? col.body, tp.slot ?? "tail") }));
   } else if (spec.tail.kind === "coil") {
@@ -174,7 +183,7 @@ export function quadGeometryFor(kind, which, robe = 0, tintHex = null) {
   return geo;
 }
 
-// Generic quadruped builder: every body part is spec data, so future farm
+// Generic farm-root builder: every body part is spec data, so future farm
 // animals (sheep, goats) register a LIVESTOCK_SPECS entry and nothing else.
 // The root carries NO meshes: static/tail geometries instance per kind in
 // syncLegInstances (from mob pos/yaw + tail sway); leg pivots and the tail
@@ -182,19 +191,25 @@ export function quadGeometryFor(kind, which, robe = 0, tintHex = null) {
 // setPaintTint (paint.js hook): the hex selects a tint-baked geometry
 // bucket (quadGeometryFor) whose coat parts carry the hex exactly —
 // legs included, via legColorFor below.
-function buildQuadruped(kind) {
+function buildFarmRoot(kind) {
   const spec = LIVESTOCK_SPECS[kind];
   const g = new THREE.Group();
-  const legs = spec.legs.at.map(([lx, ly, lz]) => {
+  // Legs/tail are optional spec data (the biped villager: two leg
+  // pivots, no tail anchor at all — applyLegPose and the instance
+  // writer both guard a missing tailGroup).
+  const legs = (spec.legs?.at ?? []).map(([lx, ly, lz]) => {
     const pivot = new THREE.Group();
     pivot.position.set(lx, ly + spec.legs.size[1] / 2, lz);
     g.add(pivot);
     return { pivot };
   });
-  const tailGroup = new THREE.Group();
-  tailGroup.position.set(...spec.tail.at);
-  g.add(tailGroup);
-  const ud = { kind, legs, legSize: spec.legs.size, tailGroup, tintHex: null, heldAlpha: 1 };
+  let tailGroup = null;
+  if (spec.tail) {
+    tailGroup = new THREE.Group();
+    tailGroup.position.set(...spec.tail.at);
+    g.add(tailGroup);
+  }
+  const ud = { kind, legs, legSize: spec.legs?.size ?? [0, 0, 0], tailGroup, tintHex: null, heldAlpha: 1 };
   ud.setPaintTint = (hex) => { ud.tintHex = hex; };
   // Held-alpha hook (hook.js setMobAlpha/setMobAlphaFaded, the paint-tint
   // pattern): the shared herd material can't go transparent for one mob,
@@ -248,6 +263,7 @@ function ensureQuadMeshes(kind, robe = 0, tintHex = null) {
   let qm = quadMeshes.get(key);
   if (!qm) {
     const mk = (which) => {
+      if (which === "tail" && !LIVESTOCK_SPECS[kind].tail) return null;
       const mesh = new THREE.InstancedMesh(quadGeometryFor(kind, which, robe, tintHex), mergedMat, QUAD_CAPACITY);
       mesh.frustumCulled = false; // instances span the whole level
       mesh.count = 0;
@@ -322,6 +338,7 @@ function ensureGhostQuadMeshes(kind, rider, robe = 0, tintHex = null) {
   if (!qm) {
     const mat = rider ? riderGhostMat : heldGhostMat;
     const mk = (which) => {
+      if (which === "tail" && !LIVESTOCK_SPECS[kind].tail) return null;
       const mesh = new THREE.InstancedMesh(quadGeometryFor(kind, which, robe, tintHex), mat, GHOST_CAP);
       mesh.frustumCulled = false;
       mesh.count = 0;
@@ -505,23 +522,23 @@ export function syncLegInstances(dimName) {
   for (const [quadKey, qm] of quadMeshes) {
     const n = quadCounts.get(quadKey) ?? 0;
     qm.body.count = n;
-    qm.tail.count = n;
+    if (qm.tail) qm.tail.count = n;
     qm.body.instanceMatrix.needsUpdate = true;
-    qm.tail.instanceMatrix.needsUpdate = true;
+    if (qm.tail) qm.tail.instanceMatrix.needsUpdate = true;
   }
   for (const [key, qm] of heldGhostMeshes) {
     const n = heldCounts.get(key) ?? 0;
     qm.body.count = n;
-    qm.tail.count = n;
+    if (qm.tail) qm.tail.count = n;
     qm.body.instanceMatrix.needsUpdate = true;
-    qm.tail.instanceMatrix.needsUpdate = true;
+    if (qm.tail) qm.tail.instanceMatrix.needsUpdate = true;
   }
   for (const [key, qm] of riderGhostMeshes) {
     const n = riderCounts.get(key) ?? 0;
     qm.body.count = n;
-    qm.tail.count = n;
+    if (qm.tail) qm.tail.count = n;
     qm.body.instanceMatrix.needsUpdate = true;
-    qm.tail.instanceMatrix.needsUpdate = true;
+    if (qm.tail) qm.tail.instanceMatrix.needsUpdate = true;
   }
   if (heldGhostLegMesh) { heldGhostLegMesh.count = heldLegIdx; heldGhostLegMesh.instanceMatrix.needsUpdate = true; }
   if (riderGhostLegMesh) { riderGhostLegMesh.count = riderLegIdx; riderGhostLegMesh.instanceMatrix.needsUpdate = true; }
@@ -533,7 +550,7 @@ export function syncLegInstances(dimName) {
 function makeFarmMob(kind, { x, z, y, dim, yaw, rand = Math.random }) {
   const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
-  const root = buildQuadruped(kind);
+  const root = buildFarmRoot(kind);
   root.position.set(x, y, z);
   root.rotation.y = yaw;
   sceneRef.add(root);
@@ -588,7 +605,9 @@ function disposeFarmMob(mob) {
   mobs.delete(mob);
 }
 
-for (const kind of ["pig", "cow", "cat", "wolf"]) {
+// Every LIVESTOCK_SPECS entry registers the same farm type shape: a
+// new kind (sheep, villager, ...) is a spec entry, never a fork here.
+for (const kind of Object.keys(LIVESTOCK_SPECS)) {
   registerMobType({
     key: kind,
     label: LIVESTOCK_SPECS[kind].label,
@@ -634,7 +653,7 @@ function spotFree(x, y, z, yaw, hw, h, nose) {
   return !aabbIntersectsSolid(gx, y, gz, nose.r, h);
 }
 
-// Debug spawn (cheat only, B key): drops one quadruped of the given kind
+// Debug spawn (cheat only, B key): drops one farm mob of the given kind
 // at an arbitrary point in the active dimension. Free-roaming — no pen
 // attachment exists anywhere in this system — under the standard
 // persistence rule. Peer-aware like the grab release: never stacks the
@@ -713,11 +732,12 @@ export function spawnQuadrupedAt(kind, scene, x, z, y, rand = Math.random, dimNa
   return mob;
 }
 
-// Random-kind wrapper (legacy debug path, browser hook rig): picks cow,
-// pig, or cat, then places it like the registry spawn hooks do.
+// Random-kind wrapper (legacy debug path, browser hook rig): picks any
+// registered farm kind uniformly, then places it like the registry
+// spawn hooks do.
 export function spawnFarmMobAt(scene, x, z, y, rand = Math.random) {
-  const r = rand();
-  const kind = r < 1 / 4 ? "cow" : r < 1 / 2 ? "pig" : r < 3 / 4 ? "cat" : "wolf";
+  const kinds = Object.keys(LIVESTOCK_SPECS);
+  const kind = kinds[Math.floor(rand() * kinds.length) % kinds.length];
   return spawnQuadrupedAt(kind, scene, x, z, y, rand);
 }
 
@@ -756,10 +776,10 @@ function boundedScatterSpots(dimName, total, rand) {
 
 // Enter a dimension's farm population, no persistence: wipe the dim's
 // farm mobs, restock the overworld pen (pigs + cows only — cats are
-// herd-only), then scatter the wild herd (200 per kind where the spec
-// carries `herd`). Called on boot and on every portal travel, so the
+// herd-only), then scatter the wild herd (`herd` per kind, every
+// LIVESTOCK_SPECS kind). Called on boot and on every portal travel, so the
 // herd never accumulates across trips.
-const HERD_KINDS = ["pig", "cow", "cat", "wolf"];
+const HERD_KINDS = Object.keys(LIVESTOCK_SPECS);
 export function enterDimHerd(scene, dimName = "over") {
   sceneRef = scene;
   activeDim = dimName;

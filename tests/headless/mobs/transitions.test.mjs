@@ -19,7 +19,7 @@ const DT = 1 / 60;
 const SURFACE = 2;
 // Every rig below runs for all three farm kinds: heights from the kind
 // spec (H), dry windows from the spec, wet window always the global 1.
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 const H_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).h;
 
 // Scripted rand: consumes the queue, then repeats the tail.

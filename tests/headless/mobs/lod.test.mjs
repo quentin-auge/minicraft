@@ -16,7 +16,7 @@ const { spawnQuadrupedAt, clearFarmMobs, tickFarmMobs, syncLegInstances, liteBlo
 const { readFileSync } = await import("node:fs");
 const { Color: StubColor } = await import("three");
 const { mobMode } = await import("../../../src/mobs/modes.js");
-const { resolveCoatColor } = await import("../../../src/mobs/livestock.js");
+const { LIVESTOCK_SPECS, resolveCoatColor } = await import("../../../src/mobs/livestock.js");
 
 resetWorld("over");
 setDimension("over");
@@ -80,7 +80,7 @@ for (const [label, mob] of LITE_OK) {
 // InstancedMesh per kind for the whole herd, legs one shared
 // InstancedMesh (4/mob); the debug tint rides setPaintTint (instance
 // color), not paintable meshes.
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 for (const KIND of KINDS) {
   clearFarmMobs();
   const mob = spawnQuadrupedAt(KIND, scene, 0.5, 0.5, 2, rand, "over");
@@ -91,7 +91,7 @@ for (const KIND of KINDS) {
   mob.root.userData.setPaintTint(null);
   tickFarmMobs(DT, "over", { x: 0, y: 2, z: 0 });
   syncLegInstances("over"); // main.js drives the sync late; tests call it directly
-  assert.equal(legInstanceCount(), 4, "lod: one mob instances 4 legs");
+  assert.equal(legInstanceCount(), LIVESTOCK_SPECS[KIND].legs.at.length, `lod: one ${KIND} instances its spec legs`);
   assert.equal(quadInstanceCount(KIND), 1, `lod: one ${KIND} instances one body (+tail)`);
 }
 clearFarmMobs();
@@ -114,7 +114,7 @@ for (const KIND of KINDS) {
   assert.equal(quadInstanceCount(KIND), 0, "`ghost: held ${KIND} leaves the herd`");
   assert.equal(legInstanceCount(), 0, "ghost: held pig's legs leave the herd legs");
   assert.equal(heldGhostCount(KIND), 1, "`ghost: held ${KIND} instances on the held pool`");
-  assert.equal(heldGhostLegCount(), 4, "ghost: held pig instances 4 ghost legs");
+  assert.equal(heldGhostLegCount(), LIVESTOCK_SPECS[KIND].legs.at.length, `ghost: held ${KIND} instances its spec ghost legs`);
   assert.ok(Math.abs(heldGhostOpacity() - 0.35) < 1e-9, "ghost: held pool opacity is the held alpha");
   held.root.userData.setHeldAlpha(1);
   syncLegInstances("over");
@@ -127,7 +127,7 @@ for (const KIND of KINDS) {
   syncLegInstances("over");
   assert.equal(quadInstanceCount(KIND), 0, "`ghost: rider ${KIND} leaves the herd`");
   assert.equal(riderGhostCount(KIND), 1, "`ghost: rider ${KIND} instances on the rider pool`");
-  assert.equal(riderGhostLegCount(), 4, "ghost: rider pig instances 4 ghost legs");
+  assert.equal(riderGhostLegCount(), LIVESTOCK_SPECS[KIND].legs.at.length, `ghost: rider ${KIND} instances its spec ghost legs`);
   assert.ok(Math.abs(riderGhostOpacity() - 0.6) < 1e-9, "ghost: rider pool opacity is the hull curve");
   delete held._riding;
   delete held._rideFadeOp;

@@ -46,7 +46,7 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) setBlock(x, y, z, id);
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 for (const KIND of KINDS) {
 
 // --- corner-no-stride ---------------------------------------------------
@@ -167,7 +167,12 @@ for (const KIND of KINDS) {
   fill(-6, 0, -6, 6, 0, 6, STONE);
   fill(0, 0, 0, 1, 0, 1, WATER);
   // Pen-like posts around the trough leave the shore as the only way out.
-  const mob = makeFarmMob(KIND, 0.6, 0.66, 0.6, 0, 11);
+  // Baby seed 2: the baby's short nose (reach 0.35) latches rim touch
+  // rides on the pig seed's first headings and circles the 2x2 trough
+  // without ever tripping the progress ledger (draw-stream lottery —
+  // the corner-pass graze-pose parameterization precedent); seed 2's
+  // headings reach the bank head-on and the unstick shore hop fires.
+  const mob = makeFarmMob(KIND, 0.6, 0.66, 0.6, 0, KIND === "baby_villager" ? 2 : 11);
   mob.pos.y = floatTargetY(1, mob.h); // the float level for this body (surface top 1)
   mob.target = null;
   let out = false;

@@ -29,7 +29,7 @@ import {
 import { isLiquid } from "../core/blocks.js";
 import { mobXZLimit } from "../world/level.js";
 import {
-  groundBelow, centerHeadroom, aabbIntersectsSolid, hasSupport, liquidSurface,
+  groundBelow, windowGroundAt, centerHeadroom, aabbIntersectsSolid, hasSupport, liquidSurface,
   NO_EXPIRY, commitStanceCellY, effStepUp, segmentWalkable, dropLane, diagSweepSupportOk, shoreHopFromCell,
 } from "./step.js";
 import { dirVec, normYaw } from "./corridor.js";
@@ -223,7 +223,7 @@ function resolveCapabilities(mob, opts = {}) {
 // up owns the plan.
 function startCell(mob) {
   const cx = Math.floor(mob.pos.x), cz = Math.floor(mob.pos.z);
-  const g0 = groundBelow(mob.pos.x, mob.pos.y + 1, mob.pos.z);
+  const g0 = windowGroundAt(mob, mob.pos.x, mob.pos.z, mob.pos.y);
   if (g0 != null && Math.abs(mob.pos.y - g0) <= 0.6) return { x: cx, y: g0, z: cz };
   const hw = mob.hw ?? 0.3;
   let best = null;
@@ -529,7 +529,7 @@ function liquidTargetEligible(mob, c) {
   if (ride.y < c.y + 1 - 1e-3 && ride.y + (mob.h ?? 1) > c.y + 1e-3) return true;
   const ctx = { mob, canFloat: true, maxDrop: mob.maxDrop ?? 1 };
   for (const [nx, nz] of [[c.x - 1, c.z], [c.x + 1, c.z], [c.x, c.z - 1], [c.x, c.z + 1]]) {
-    const t = groundBelow(nx + 0.5, c.y + 1, nz + 0.5, LIQUID_VERT_SCAN);
+    const t = windowGroundAt(mob, nx + 0.5, nz + 0.5, c.y, LIQUID_VERT_SCAN);
     if (t == null || t > c.y + 1) continue;
     if (isLiquid(getBlock(nx, Math.floor(t), nz))) continue;
     const to = stanceEdge(ctx, { x: nx, y: t, z: nz, wet: false, surface: null }, c.x, c.z);
@@ -1667,7 +1667,7 @@ function nextMarch(nav, mob, fl) {
     for (const a of d === 0 ? [cellAlong] : [cellAlong - d, cellAlong + d]) {
       if (a <= fl.marchAlong + 0.3) continue;
       const px = fl.ref.x + dirX * a, pz = fl.ref.z + dirZ * a;
-      if (groundBelow(px, want + 1, pz) === want) { point = { x: px, z: pz }; pointAlong = a; break; }
+      if (windowGroundAt(mob, px, pz, want) === want) { point = { x: px, z: pz }; pointAlong = a; break; }
     }
   }
   if (!point) return null;

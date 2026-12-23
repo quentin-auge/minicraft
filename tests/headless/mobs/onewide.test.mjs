@@ -45,7 +45,7 @@ function mob(kind, x, z, yaw, seed) {
 }
 
 // --- R1: the 1-wide cell rule over every shape ---------------------------
-for (const probeKind of ["pig", "cow", "cat", "wolf"]) {
+for (const probeKind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   const probe = mob(probeKind, 0.5, 0.5, 0, 1);
   for (const [name, cells] of Object.entries(ONEWIDE_SHAPES)) {
     carve(cells);
@@ -230,7 +230,7 @@ function crossRun(arm, n, seed, seconds = 30) {
     const mobs = [];
     for (let k = 0; k < n; k++) {
       const [dx, dz] = arms[k];
-      mobs.push(makeFarmMob(["pig", "cow", "cat", "wolf"][k % 3], arm * dx + 0.5, 1, arm * dz + 0.5, Math.atan2(-dx, -dz), s * 100 + k));
+      mobs.push(makeFarmMob(["pig", "cow", "cat", "wolf", "villager", "baby_villager"][k % 3], arm * dx + 0.5, 1, arm * dz + 0.5, Math.atan2(-dx, -dz), s * 100 + k));
     }
     return { mobs };
   } }, { seconds, seed });
@@ -336,7 +336,7 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
 // a lone mob); the 1x1 case never changes cell at all — both must
 // accumulate exposure encounters and take the rim step.
 {
-  for (const animal of ["pig", "cow", "cat", "wolf"]) {
+  for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   for (const len of [1, 2, 3]) {
     resetWorld("over");
     setDimension("over");
@@ -401,7 +401,7 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
 // walled +2 and whose side rims are walled +2 everywhere except one
 // north gap mid-trench. Lip visits accumulate at the gap's lip cell
 // on every pass; the exit installs there, never at an end.
-for (const animal of ["pig", "cow", "cat", "wolf"]) {
+for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   // End/rim walls stand stepUp+2 above the trench floor (impassable
   // to this kind): pig walls top y=4 (blocks y2..3), cat top y=8.
   const wallTopY = (LIVESTOCK_SPECS[animal].stepUp ?? 1) + 3;
@@ -620,7 +620,7 @@ console.log("PASS onewide-trench-middle-exit");
   resetWorld("over"); setDimension("over");
   fill(-30, 0, -30, 32, 0, 30, STONE); // floor tops y=1
   for (const [x, top] of [[0, 2], [1, 3], [2, 4], [3, 5], [4, 6]]) fill(x, 0, 0, x, top - 1, 0, STONE);
-  for (const kind of ["pig", "cow", "cat", "wolf"]) {
+  for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
     // Descent goal from the drop window: the floor east of the top
     // cell is 5 below it (top y=6, floor y=1) — inside a drop-5 cat's
     // window, so the cat exits east off the top in yellow; pig/cow
@@ -952,7 +952,7 @@ for (const seed of [1, 2]) {
     checkerWorld();
     const spots = [[-4.5, -4.5], [4.5, 4.5], [-4.5, 3.5], [3.5, -4.5]];
     const mobs = spots.map(([x, z], i) => {
-      const m = makeFarmMob(["pig", "cow", "cat", "wolf"][i % 3], x, 2, z, i % 2 ? -3 * Math.PI / 4 : Math.PI / 4, s * 100 + i);
+      const m = makeFarmMob(["pig", "cow", "cat", "wolf", "villager", "baby_villager"][i % 3], x, 2, z, i % 2 ? -3 * Math.PI / 4 : Math.PI / 4, s * 100 + i);
       m.target = null; m.wanderT = 1e9;
       return m;
     });

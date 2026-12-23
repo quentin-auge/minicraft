@@ -32,7 +32,7 @@ function fresh() {
   resetPines();
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 function makeMob(x, y, z, seed = 1, kind = "pig") {
   const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);

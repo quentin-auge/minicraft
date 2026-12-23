@@ -21,7 +21,7 @@ const DT = 1 / 60;
 const CAPS = { walk: true, float: true };
 // Every rig below runs for all three farm kinds: heights from the kind
 // spec (H), dry windows from the spec, wet window always WET_STEP = 1.
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 const H_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).h;
 
 function makeMob(kind, x, y, z, { stepUp = null, maxDrop = null, rand = () => 0.5 } = {}) {

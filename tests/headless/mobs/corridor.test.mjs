@@ -14,7 +14,7 @@ import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 // every section but the point-probe one under it is body-dims-free by
 // construction. That probe reads the flank points at ±hw, so it runs
 // per kind with hw from the spec.
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 
 const N = 0, E = Math.PI / 2, S = Math.PI, W = -Math.PI / 2;
 

@@ -32,7 +32,7 @@ const CAPS = { walk: true };
 // band the mover's plan veto holds: a ride that drifts further ends).
 const PATH_DEV = 0.85;
 
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 function makeMob(x, y, z, yaw = 0, type = KIND) {
   const spec = LIVESTOCK_SPECS[type];
@@ -563,10 +563,13 @@ function runPressHunt(mob, maxTicks = 3000, seed = 1) {
     const rideDevBound = PATH_DEV + Math.max(0, mob.nose.along + mob.nose.r - 1.09);
     assert.ok(maxDev <= rideDevBound, `ride seed${seed}: stays on the path (${maxDev.toFixed(2)}, bound ${rideDevBound.toFixed(2)})`);
     // The ride ends at the turn: the centre may overshoot the wall end
-    // face (x=9) by at most one nose reach (+1 stride) while rounding it.
+    // face (x=9) by at most nose reach + tail reach (+1 stride) while
+    // rounding it (the baby's short discs read the turn late: centre
+    // 9.55 against nose reach alone 0.35).
     const noseReach = mob.nose.along + mob.nose.r;
-    assert.ok(maxRideX <= 9 + noseReach + FARM_WALK * DT,
-      `ride ${KIND} seed${seed}: the ride ends at the turn (centre max x=${maxRideX.toFixed(2)}, nose reach ${noseReach.toFixed(2)})`);
+    const tailReach = -mob.tail.along + mob.tail.r;
+    assert.ok(maxRideX <= 9 + noseReach + tailReach + FARM_WALK * DT,
+      `ride ${KIND} seed${seed}: the ride ends at the turn (centre max x=${maxRideX.toFixed(2)}, nose reach ${noseReach.toFixed(2)}, tail reach ${tailReach.toFixed(2)})`);
     onGoal(mob, { x: 9, y: 0, z: -3 }, `ride seed${seed}`);
     rode += rodeTicks;
   }

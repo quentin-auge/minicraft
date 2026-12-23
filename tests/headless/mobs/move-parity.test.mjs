@@ -17,7 +17,7 @@ import { liquidColumnSurfaceAt } from "../../../src/mobs/liquidcolumn.js";
 import { navCellPose } from "../../../src/mobs/nav-debug.js";
 
 const FLOAT_CAPS = { walk: true, float: true };
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 
 function makeMob(x, y, z, kind = KIND) {

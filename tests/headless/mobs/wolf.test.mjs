@@ -48,7 +48,7 @@ enterDimHerd(scene, "over");
 const counts = {};
 for (const m of listFarmMobs()) if (m.dim === "over") counts[m.type] = (counts[m.type] ?? 0) + 1;
 console.log("herd counts (over, seed 9):", counts);
-for (const kind of ["pig", "cow", "cat", "wolf"]) {
+for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.ok(counts[kind] >= 85, `herd: ${kind} scattered ~100 (got ${counts[kind]})`);
   assert.ok(counts[kind] <= 104, `herd: ${kind} never exceeds the pen + scatter budget (got ${counts[kind]})`);
 }

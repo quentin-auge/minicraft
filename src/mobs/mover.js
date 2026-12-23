@@ -2372,6 +2372,23 @@ function tipSwimsFree(mob, supported, floating, dt, peers, grid) {
   return outerCornerPass(mob, gb, supported, floating, stride, peerOk, 0);
 }
 
+// Floating shore-exit trigger for the closed-forward latch: the step
+// already refuses at the shore, or the shore hop validates along the
+// heading as a CLIMB (landing above the float feet — a rim riser the
+// stride cannot mount). The nose probe alone made the trigger distance
+// body-dependent (a long snout refuses a step far from the bank, a
+// short one only at contact), so short-nosed floaters latched into a
+// flank wall-ride along the rim before their probe ever fired and
+// circled the pool indefinitely. Descending hops stay excluded: a
+// landing at/below the feet is a walk-out air exit, never a hop.
+function shoreExitAhead(mob, hx, hz) {
+  const blocked = !makeStepOk(mob, true, true, mob.nose.along, mob.yaw)(
+    mob.pos.x + hx * (mob.hw + 0.15), mob.pos.z + hz * (mob.hw + 0.15));
+  if (blocked) return true;
+  const hop = shoreExitTarget(mob, hx, hz, { requireWayOn: false });
+  return hop != null && hop.toY > mob.pos.y + 1e-3;
+}
+
 // Install a floating shore-hop arc along (dx, dz) when the exact height
 // rule admits it. The validator solves the ballistic arc, so installing
 // is just latching it. Returns true when the hop latched.
@@ -2461,6 +2478,17 @@ function liquidStall(mob, release) {
     liq.plan = null;
     liq.fails = (liq.fails ?? 0) + 1;
     if (liq.fails >= LIQUID_GHOST_FAILS) liq.ghostT = LIQUID_GHOST_T;
+    // Sealed pocket: no exit heading is known at all (the goal ray is
+    // shut and the planner found nothing) — holding the regime forever
+    // is exempt from LIQUID_TIMEOUT by the high branch above, so a
+    // body whose drift level crosses liquidHigh by a hair would hang
+    // in float phase indefinitely. Release to the legacy float plane
+    // (same ride level, re-arms on any geometry change) instead.
+    if (liq.fails >= LIQUID_GHOST_FAILS && !liq.exitOpen) {
+      clearLiquid(mob);
+      mob.stuckT = 0;
+      return;
+    }
     if (release && mob.target == null) {
       liq.yield = true;
       liq.exitYaw ??= mob.yaw;
@@ -2589,7 +2617,10 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
   // grind: back out through the shared glide, keeping the regime. A violet
   // holds its bearing instead (the progress ledger below gives up, like
   // the dry detour path — backing out would leave the hole).
-  if ((mob.stuckT ?? 0) > 1.0 && mob.roam?.entry !== true) liquidStall(mob, false);
+  if ((mob.stuckT ?? 0) > 1.0 && mob.roam?.entry !== true) {
+    liquidStall(mob, false);
+    if (mob.liquid == null) return; // sealed-pocket release cleared the regime
+  }
   // Single progress ledger: one anchor, role-dependent window. A capped
   // wait (the peer cap holds the ride) and goalless bobbing (no ceiling, no
   // target) are legit holds — the ledger resets. A driven stall releases;
@@ -2620,6 +2651,7 @@ function liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate) {
       else liq.fails = 0;
     }
   }
+  if (mob.liquid == null) return; // sealed-pocket release cleared the regime
   // Sustained glide (see liquidEscape): arrival releases or holds per the
   // recorded policy; a refused step holds and counts. Runs before the
   // setters below so a recorded glide always progresses instead of
@@ -2994,6 +3026,11 @@ function unwedgeLiquidBody(mob) {
         mob.pos.x = cx; mob.pos.z = cz;
         return true;
       }
+      // Raw read, deliberately NOT windowGroundAt: the candidate pose's
+      // ground is the first surface below eye level at that spot (a roof
+      // slab top qualifies as a depenetration perch). The windowed read
+      // returns the floor UNDER the slab, rejects every slab-top pose,
+      // and strands the exit search on disconnected wall tops.
       const g = groundBelow(cx, mob.pos.y + 1, cz) ?? mob.pos.y;
       if (aabbIntersectsSolid(cx, g, cz, mob.hw, mob.h)) continue;
       // Core-only footing here: the drive's own nose probe owns walls
@@ -3092,9 +3129,7 @@ function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
       // the blocked bearing instead of grinding nose-first.
       if (mobFloatDrive(mob, floating) && headon) {
         const chx = Math.sin(mob.yaw), chz = Math.cos(mob.yaw);
-        const blocked = !makeStepOk(mob, true, true, mob.nose.along, mob.yaw)(
-          mob.pos.x + chx * (mob.hw + 0.15), mob.pos.z + chz * (mob.hw + 0.15));
-        if (blocked && installShoreHop(mob, chx, chz, null, false, false)) {
+        if (shoreExitAhead(mob, chx, chz) && installShoreHop(mob, chx, chz, null, false, false)) {
           mob.lane = null;
           mob.stuckT = 0;
           return true;
@@ -5658,8 +5693,12 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // Floating shore exit: a float-capable mob facing straight into a
   // legal low shore hops out instead of grinding the rim. The forward
   // step must already refuse; the hop validator owns the exact height
-  // rule. Entry commits skip it (the violet dock-and-hop above owns bank
-  // slots) and stair flights skip it (their stall path owns wedges).
+  // rule. (The closed-forward latch in tryPreLane owns the earlier
+  // shore-valid trigger — shoreExitAhead — so short-nosed floaters hop
+  // before a flank ride can take them; this late gate keeps the exact
+  // refused-step trigger.) Entry commits skip it (the violet
+  // dock-and-hop above owns bank slots) and stair flights skip it
+  // (their stall path owns wedges).
   // Column bodies own their exit (liquidTickDrive above). An outer-corner
   // tip diagonal that swims free threads through the drive below instead
   // of hopping around it (lane-less only: a ride owns its corners).

@@ -58,7 +58,7 @@ function buildPenRing() {
     const gz = mob.pos.z + Math.cos(mob.yaw) * mob.nose.along;
     return aabbIntersectsSolid(gx, mob.pos.y, gz, mob.nose.r, mob.h);
   };
-  for (const KIND of ["pig", "cow", "cat", "wolf"]) for (const [label, sx, sz, tx, tz, useNav] of [
+  for (const KIND of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) for (const [label, sx, sz, tx, tz, useNav] of [
     ["out", 4.5, 1.8, 0.5, 0.5, false], ["out", 4.5, 1.8, 0.5, 0.5, true],
     ["in", 0.5, -0.3, 4.5, 0.5, false], ["in", 0.5, -0.3, 4.5, 0.5, true],
   ]) {

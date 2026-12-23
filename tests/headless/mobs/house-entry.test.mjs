@@ -91,7 +91,7 @@ function runDoorThread(seed, postTicks, kind = "pig") {
 // The jamb wedge quit ~30 ticks out; the surviving ride holds hundreds
 // (its far later release at a true wall end is ordinary budget-free
 // behavior, not a wedge — so the window stops at +120, past the jamb).
-for (const KIND of ["pig", "cow", "cat", "wolf"]) for (const seed of [99, 100, 21]) {
+for (const KIND of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) for (const seed of [99, 100, 21]) {
   const trace = runDoorThread(seed, 200, KIND);
   for (const dt of [60, 120]) {
     assert.ok(trace[dt].blue, `house-entry ${KIND} seed${seed}: still blue +${dt} (quit)`);

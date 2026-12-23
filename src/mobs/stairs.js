@@ -17,7 +17,7 @@
 //
 // Three-free: plain cell math over the voxel store.
 import {
-  groundBelow, groundWindowAt, centerHeadroom, aabbIntersectsSolid, hasSupport, NO_EXPIRY,
+  groundBelow, windowGroundAt, groundWindowAt, centerHeadroom, aabbIntersectsSolid, hasSupport, NO_EXPIRY,
   cellFitsLevel, floatLevelAt, commitStanceCellY, mobFloatDrive, effStepUp, stepWindowDepth,
   stairStepEdge, shoreHopFromCell, ceilingBandBlocked, drySurfacesList, sameLevelStanceAt,
 } from "./step.js";
@@ -74,15 +74,21 @@ export const CORNER_MARGIN = 0.02;
 
 // The surface level of a cell, searched downward from the reference level:
 // the walkable top the mob would stand on.
-function surfaceAt(cx, cz, refY) {
-  return groundBelow(cx + 0.5, refY + 1, cz + 0.5);
+function surfaceAt(mob, cx, cz, refY) {
+  return windowGroundAt(mob, cx + 0.5, cz + 0.5, refY);
 }
 
 // The two cells flanking a diagonal step, with their surface levels: the
 // single read behind every corner rule, so the scan and the planner agree.
+// Deliberately the RAW scan, not the windowed surfaceAt: a flank whose
+// column contains any solid above the takeoff (a lidded tunnel cell's
+// ceiling included) sticks into the hop's swept band at the shared
+// corner — the climb arc rises while the footprint still overlaps that
+// corner cell, and the arc validator refuses it. Reading the flank's
+// floor instead would offer diagonals the executor can never fly.
 function flankTops(mob, cx0, cz0, dx, dz, level) {
   const cells = [[cx0 + dx, cz0], [cx0, cz0 + dz]];
-  return cells.map(([cx, cz]) => ({ x: cx, z: cz, g: surfaceAt(cx, cz, level) }));
+  return cells.map(([cx, cz]) => ({ x: cx, z: cz, g: groundBelow(cx + 0.5, level + 1, cz + 0.5) }));
 }
 
 // A diagonal step squeezes between its corner cells: the mob walks the
@@ -128,7 +134,7 @@ export function cornerVia(mob, cx0, cz0, dx, dz, level) {
   // The swing cell must be reachable: the mob steps onto it (it stands
   // at the takeoff level) before it drops. A cell two levels down is a
   // hole, not a swing — the diagonal stays refused.
-  const g = groundBelow(via.x, level + 1, via.z);
+  const g = windowGroundAt(mob, via.x, via.z, level);
   if (g != null && !dropAllowed(level, g, mob.maxDrop, mob.stepUp ?? 0)) return null;
   return via;
 }
@@ -220,7 +226,7 @@ function padStepsOnward(mob, cx, cz, g, backA, backB) {
     const nx = cx + dx, nz = cz + dz;
     if ((backA && nx === backA[0] && nz === backA[1])
       || (backB && nx === backB[0] && nz === backB[1])) continue;
-    const ng = surfaceAt(nx, nz, g);
+    const ng = surfaceAt(mob, nx, nz, g);
     if (ng == null) continue;
     if (Math.abs(ng - g) <= 1e-3) {
       if (landingHolds(mob, nx, ng, nz)) return false;
@@ -250,7 +256,7 @@ function flightContinues(mob, cx, cz, g, sign, exX = null, exZ = null) {
   for (const [dx, dz] of STEP_DIRS) {
     const nx = cx + dx, nz = cz + dz;
     if (nx === exX && nz === exZ) continue;
-    const ng = surfaceAt(nx, nz, g);
+    const ng = surfaceAt(mob, nx, nz, g);
     if (ng == null) continue;
     if (Math.abs(ng - g) <= 1e-3) {
       if (!landingWet && landingHolds(mob, nx, ng, nz)) return true;
@@ -317,7 +323,7 @@ function walkFlatTo(mob, cx0, cz0, dx, dz, k, L) {
   for (let j = 1; j < k; j++) {
     const ix = cx0 + dx * j, iz = cz0 + dz * j;
     const jx = cx0 + dx * (j - 1), jz = cz0 + dz * (j - 1);
-    const ig = surfaceAt(ix, iz, L);
+    const ig = surfaceAt(mob, ix, iz, L);
     if (ig == null || Math.abs(ig - L) > 1e-3 || !landingHolds(mob, ix, L, iz)) return false;
     if (!cornerFree(mob, jx, jz, L, ix, iz)) return false;
   }
@@ -330,7 +336,7 @@ function walkFlatTo(mob, cx0, cz0, dx, dz, k, L) {
 // never the flight's next tread.
 function flightAxisBlocked(mob, cx0, cz0, yaw, L) {
   const ahead = nearestDir(yaw);
-  const aheadSurf = surfaceAt(cx0 + ahead[0], cz0 + ahead[1], L);
+  const aheadSurf = surfaceAt(mob, cx0 + ahead[0], cz0 + ahead[1], L);
   return !(aheadSurf != null && Math.abs(aheadSurf - L) <= 1e-3 &&
     landingHolds(mob, cx0 + ahead[0], L, cz0 + ahead[1]));
 }
@@ -421,7 +427,7 @@ function vetoExemptMob(mob) {
   const L = commitStanceCellY(mob);
   const cx0 = Math.floor(mob.pos.x), cz0 = Math.floor(mob.pos.z);
   for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
-    if ((dx || dz) && groundBelow(cx0 + dx + 0.5, L + 1, cz0 + dz + 0.5) === L) return false;
+    if ((dx || dz) && windowGroundAt(mob, cx0 + dx + 0.5, cz0 + dz + 0.5, L) === L) return false;
   }
   return true;
 }
@@ -575,7 +581,7 @@ function onwardRun(mob, cx, cz, g, exX, exZ, fwdX = 1, fwdZ = 0) {
     for (const [dx, dz] of STEP_DIRS) {
       const nx = x + dx, nz = z + dz, key = `${nx},${nz}`;
       if (seen.has(key) || (nx === exX && nz === exZ)) continue;
-      const ng = surfaceAt(nx, nz, g);
+      const ng = surfaceAt(mob, nx, nz, g);
       if (ng == null || !landingHolds(mob, nx, ng, nz)) continue;
       if (Math.abs(ng - g) <= 1e-3) {
         seen.add(key);
@@ -915,7 +921,7 @@ function sameLevelPocket(mob, cap = 256) {
     for (const [dx, dz] of STEP_DIRS) {
       const nx = cx + dx, nz = cz + dz, key = `${nx},${nz}`;
       if (seen.has(key)) continue;
-      const g = surfaceAt(nx, nz, L);
+      const g = surfaceAt(mob, nx, nz, L);
       if (g == null || Math.abs(g - L) > 1e-3 || !landingHolds(mob, nx, L, nz)) continue;
       if (dx && dz && !cornerFree(mob, cx, cz, nx, nz, L)) continue;
       seen.add(key);
@@ -1183,7 +1189,7 @@ export function tickLedgeExposure(mob, dt = 0, _stuck = false, fairGame = true, 
         // the SAME level whose two lateral cells sit at other
         // levels — two pads touching at a point. Stair treads
         // (diagonal neighbours at other levels) never qualify.
-        const topAt = (x, z) => surfaceAt(x, z, pl.y);
+        const topAt = (x, z) => surfaceAt(mob, x, z, pl.y);
         const isCorner = [[1, 1], [1, -1], [-1, 1], [-1, -1]].some(([dx, dz]) =>
           topAt(pl.lx + dx, pl.lz + dz) === pl.y &&
           topAt(pl.lx + dx, pl.lz) !== pl.y && topAt(pl.lx, pl.lz + dz) !== pl.y);

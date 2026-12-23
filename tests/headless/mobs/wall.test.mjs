@@ -47,7 +47,7 @@ function flat(x0, x1, z0, z1) {
   for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) setBlock(x, 0, z, STONE);
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 // Rig walls stay unclimbable for the loop kind: top beyond feet + dry
 // stepUp (pig/cow top 3, the original y1..2 walls; the cat steps 5).

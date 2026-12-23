@@ -125,6 +125,61 @@ export const LIVESTOCK_SPECS = {
   },
 };
 
+// Master's villager, body plan as data: hw/h are his AABB (0.27/1.82) and
+// the visual top is authored to EXACTLY that h (master's mesh peaked at
+// 2.10 over a 1.82 box — here Y is compressed ×1.82/2.10 so the physics
+// height and the silhouette agree: the adult fits a 2-high opening).
+// Robe palettes: four colors (blue/green/red/yellow), trim = body
+// ×0.55 (darker same hue for arms/collar), as full robe color maps
+// (skin/nose/shoe/eye are robe-invariant constants repeated per robe,
+// the cat pattern). The crossed arms/collar take the robe's dark tone in the
+// `trim` paint slot. Eyes are touching face plates (cow-eye
+// style) — the merged vertex-color geometry has no face texture, so
+// brows/mouth are dropped. No snout/tail: the builder treats every
+// part as optional. The baby is the same spec uniformly scaled
+// (×0.98/1.82), hw pinned to master's baby 0.16 (the cat's AABB) —
+// h 0.98 fits a 1-high opening.
+function scaleBoxPart(p, s) {
+  const at = Array.isArray(p.at?.[0])
+    ? p.at.map((a) => a.map((v) => v * s))
+    : p.at.map((v) => v * s);
+  return { ...p, size: p.size.map((v) => v * s), at };
+}
+function villagerSpec(label, hw, h) {
+  const robe = (body, dark) => ({
+    body, dark,
+    skin: 0xc19a78, nose: 0xb0805a, leg: 0x6b4a33, eye: 0x1a1a1a,
+  });
+  return {
+    hw, h, drop: 1, stepUp: 1, label,
+    body: { size: [0.64, 0.971, 0.38], at: [0, 0.641, 0] },
+    head: { size: [0.66, 0.537, 0.66], at: [0, 1.551, 0], color: "skin", slot: "skin" },
+    eyes: { size: [0.09, 0.08, 0.02], at: [[-0.17, 1.6, 0.34], [0.17, 1.6, 0.34]] },
+    extras: [
+      { size: [0.24, 0.22, 0.24], at: [0, 1.21, 0], color: "skin", slot: "skin" },
+      { size: [0.2, 0.191, 0.32], at: [0, 1.473, 0.49], color: "nose", slot: "snout" },
+      { size: [0.36, 0.087, 0.02], at: [0, 1.144, 0.2], color: "dark", slot: "trim" },
+      { size: [0.14, 0.364, 0.14], at: [-0.31, 0.971, 0.18], color: "dark", slot: "trim", rotX: -0.47 },
+      { size: [0.14, 0.364, 0.14], at: [0.31, 0.971, 0.18], color: "dark", slot: "trim", rotX: -0.47 },
+      { size: [0.76, 0.113, 0.14], at: [0, 0.808, 0.275], color: "dark", slot: "trim", rotX: -0.47 },
+    ],
+    legs: { size: [0.22, 0.16, 0.24], at: [[-0.15, 0.08, 0], [0.15, 0.08, 0]] },
+    robes: [
+      robe(0x003ea1, 0x002259),
+      robe(0x007439, 0x00401f),
+      robe(0xac1229, 0x5f0a17),
+      robe(0xb58900, 0x644b00),
+    ],
+  };
+}
+const _villagerAdult = villagerSpec("Villager", 0.27, 1.82);
+const _babyS = 0.98 / 1.82;
+const _villagerBaby = villagerSpec("Villager Baby", 0.16, 0.98);
+for (const k of ["body", "head", "eyes", "legs"]) _villagerBaby[k] = scaleBoxPart(_villagerAdult[k], _babyS);
+_villagerBaby.extras = _villagerAdult.extras.map((e) => scaleBoxPart(e, _babyS));
+LIVESTOCK_SPECS.villager = _villagerAdult;
+LIVESTOCK_SPECS.baby_villager = _villagerBaby;
+
 // Wet step window (normative, global): liquid entry/exit steps cap at
 // 1 for EVERY mob — banks only, never a wet multi-hop. The per-kind
 // custom `stepUp`/`drop` in the specs below is DRY-only; wet reads go
@@ -181,10 +236,10 @@ export function resolveCoatColor(tintHex, role, partHex, bodyHex) {
 // stripes and bellies share the `marking` slot; the nose piece
 // (nostrils or a nose extra) is `nose`. The cat's coat-exact markings
 // (belly, muzzle, tail tip) carry the `coatmark` slot instead.
-export const PAINT_SLOTS = ["body", "head", "snout", "nose", "eyes", "ears", "horns", "marking", "coatmark", "legs", "tail"];
+export const PAINT_SLOTS = ["body", "head", "snout", "nose", "eyes", "ears", "horns", "marking", "coatmark", "legs", "tail", "skin", "trim"];
 export const PAINT_ROLES = {
-  body: "coat", head: "coat", coatmark: "coat",
-  ears: "shade", tail: "shade", snout: "shade", legs: "shade", marking: "shade",
+  body: "coat", head: "coat", coatmark: "coat", skin: "coat",
+  ears: "shade", tail: "shade", snout: "shade", legs: "shade", marking: "shade", trim: "shade",
   nose: "fixed", eyes: "fixed", horns: "fixed",
 };
 export function paintRole(slot) {

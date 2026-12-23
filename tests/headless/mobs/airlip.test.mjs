@@ -12,7 +12,7 @@ import { clearEntryClaims } from '../../../src/mobs/entry.js';
 
 const DT = 1 / 60;
 const FLOOR = 3; // deck top: two blocks of air beneath (void below)
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 
 function buildDeck(cells, wallPastEnd = false) {
   resetWorld('over'); setDimension('over'); clearEntryClaims();

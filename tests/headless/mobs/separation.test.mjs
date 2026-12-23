@@ -46,7 +46,7 @@ function mulberry32(a) {
   };
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 // Unclimbable fence top for the loop kind (pig/cow top 3, the original ring).
 const fenceTop = () => Math.max(3, FEET + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1);
@@ -941,8 +941,11 @@ function violetTo(m, tx, tz) {
   yielder.lane = null; yielder.followLine = null;
   planGroup(list, DT);
   assert.equal(holder._plan?.detach === true, false, "holder never detaches after the yield");
-  assert.ok(holder._plan?.forced && holder._plan.slow === 1, "holder keeps full stride");
-  assert.ok(Math.abs(normYaw(holder._plan.heading - holder.lane.axis)) < 1e-9, "holder holds its wall line");
+  // Full stride reads either as an explicit forced hold plan (pig: the
+  // deal engages at spawn distance) or as no plan at all (baby: discs
+  // too small to engage a threat at 3 m — null override = unimpeded).
+  assert.ok(holder._plan == null || (holder._plan.forced && holder._plan.slow === 1), "holder keeps full stride");
+  if (holder._plan != null) assert.ok(Math.abs(normYaw(holder._plan.heading - holder.lane.axis)) < 1e-9, "holder holds its wall line");
   for (let t = 0; t < 4; t++) {
     planGroup(list, DT);
     assert.equal(holder._plan?.detach === true, false, `holder never detaches @tick${t}`);
@@ -955,7 +958,11 @@ function violetTo(m, tx, tz) {
   buildFlat();
   const red = tierMob(0, 0.5, 0, 131, 0);
   red.lane = { axis: 0, entry: Math.PI, lockX: -1, lockZ: -1 };
-  const free = tierMob(0, 3.5, Math.PI, 132, 1);
+  // Spawn distance keeps the pig rig's disc-front gap (0.74 m) at any
+  // kind: short discs engage the deal later, so a fixed 3 m centre
+  // distance leaves the baby's threat outside the planner horizon.
+  const shpRed = specCircles(LIVESTOCK_SPECS[KIND]);
+  const free = tierMob(0, 0.5 + 0.74 + 2 * (shpRed.nose.along + shpRed.nose.r), Math.PI, 132, 1);
   free.target = { x: 0, z: -6 };
   free.wanderT = NO_EXPIRY;
   free.roam = { mode: "commit", heading: Math.PI, target: free.target, tgt: free.target, t: 0, span: 30 };
@@ -1035,7 +1042,11 @@ function wedgedEntry() {
 {
   buildFlat();
   const blue = laneRide(tierMob(-2, -0.5, 0, 191, 0));
-  const free = tierMob(-2, 2.5, Math.PI, 192, 1);
+  // Same disc-front gap as the pig spawn (0.74 m) at any kind, so the
+  // deal engages this tick (short discs at a fixed 3 m stay outside
+  // the planner horizon and plan nothing).
+  const shpFy = specCircles(LIVESTOCK_SPECS[KIND]);
+  const free = tierMob(-2, -0.5 + 0.74 + 2 * (shpFy.nose.along + shpFy.nose.r), Math.PI, 192, 1);
   free.target = { x: -2, z: -6 };
   free.wanderT = NO_EXPIRY;
   free.roam = { mode: "commit", heading: Math.PI, target: free.target, tgt: free.target, t: 0, span: 30 };
@@ -1076,7 +1087,10 @@ function wedgedEntry() {
   const sortie = laneRide(tierMob(-2, -0.5, 0, 211, 0));
   sortie.target = { x: -2, z: 6 };
   sortie.entryCoolT = 999; sortie.entryCoolKey = "over|1:9,9";
-  const blue = laneRide(tierMob(-2, 2.5, Math.PI, 212, 1), Math.PI);
+  // Disc-front gap scaled per kind (see tiers-free-yields): short
+  // discs at a fixed 3 m never engage the deal this tick.
+  const shpEx = specCircles(LIVESTOCK_SPECS[KIND]);
+  const blue = laneRide(tierMob(-2, -0.5 + 0.74 + 2 * (shpEx.nose.along + shpEx.nose.r), Math.PI, 212, 1), Math.PI);
   const list = [sortie, blue];
   planGroup(list, DT);
   assert.equal(sortie._plan?.detach === true, false, "exit holder never detaches");
@@ -1093,7 +1107,9 @@ function wedgedEntry() {
   const a = tierMob(0, -2, 0, 221, 0);
   a.target = { x: 0, z: 6 }; a.wanderT = NO_EXPIRY;
   a.roam = { mode: "commit", heading: 0, target: a.target, tgt: a.target, t: 0, span: 30 };
-  const b = tierMob(0, 2, Math.PI, 222, 1);
+  // Disc-front gap scaled per kind (pig spawn gap 1.74 m at 4 m centres).
+  const shpFf = specCircles(LIVESTOCK_SPECS[KIND]);
+  const b = tierMob(0, -2 + 1.74 + 2 * (shpFf.nose.along + shpFf.nose.r), Math.PI, 222, 1);
   b.target = { x: 0, z: -6 }; b.wanderT = NO_EXPIRY;
   b.roam = { mode: "commit", heading: Math.PI, target: b.target, tgt: b.target, t: 0, span: 30 };
   planGroup([a, b], DT);
@@ -1144,8 +1160,13 @@ const engSc = Math.min(1, (shpEng.hw + shpEng.nose.along + shpEng.nose.r) / 1.33
 {
   buildFlat();
   wallRun(3, 3, -6, 0);
-  const a = laneRide(tierMob(3.5, 0.8 - 1.3 * engSc, 0, 241, 0), 0);
-  const b = laneRide(tierMob(3.5 + 1.3 * engSc, 0.8, -Math.PI / 2, 242, 1), -Math.PI / 2);
+  // Tip scale floored at 0.5: below it the spawns sit so close to the
+  // crossing that the deal reads a slowed crossing only (no detach
+  // negotiation) — the baby's reach ratio is 0.38, inside the detach
+  // window from 0.5 up. The inner-corner rig above keeps engSc as-is.
+  const tipSc = Math.max(engSc, 0.5);
+  const a = laneRide(tierMob(3.5, 0.8 - 1.3 * tipSc, 0, 241, 0), 0);
+  const b = laneRide(tierMob(3.5 + 1.3 * tipSc, 0.8, -Math.PI / 2, 242, 1), -Math.PI / 2);
   const list = [a, b];
   planGroup(list, DT);
   const detached = list.filter((m) => m._plan?.detach === true);
@@ -1327,7 +1348,11 @@ function wallRow(x0, x1, z, skip = []) {
   // File spacing clears nose+tail reach for this kind (pig 2.0 m,
   // cow ~2.13 m, cat ~1.41 m) so the follower's flank touch is unimpeded.
   const shpA2 = specCircles(LIVESTOCK_SPECS[KIND]);
-  const fileGap = (shpA2.nose.along + shpA2.nose.r) + (-shpA2.tail.along + shpA2.tail.r) + 0.11;
+  // Minimum 1.4 m: below it the follower spawns inside the leader's
+  // claimed ride line and its latch is declined (lineClaimedByPeer) —
+  // the short-nosed kinds (baby gap 0.64 m by discs alone) never latch
+  // their own blue by tick 60.
+  const fileGap = Math.max(1.4, (shpA2.nose.along + shpA2.nose.r) + (-shpA2.tail.along + shpA2.tail.r) + 0.11);
   const a = latchMob(-6, faceZ, Math.PI / 2 - 0.2, 303);
   const a2 = latchMob(-6 + fileGap, faceZ, Math.PI / 2 - 0.2, 304);
   const b = latchMob(6, faceZ, -Math.PI / 2 + 0.2, 305);
@@ -1609,13 +1634,18 @@ function runMerge(active, picks, { ticks = 700, laned = [], setup = null, name =
 {
   buildFlat(); clearEntryClaims();
   wallRow(-8, 8, 2);
+  // Pair spacing = half the kind's nose+tail span: discs overlap by half
+  // the span at any body size (pig ~0.99 m — the original 1.2 m tuning;
+  // short-nosed kinds overlap-claim at their own smaller spacing).
+  const shpM3 = specCircles(LIVESTOCK_SPECS[KIND]);
+  const m3dx = ((shpM3.nose.along + shpM3.nose.r) + (-shpM3.tail.along + shpM3.tail.r)) * 0.5;
   const a = blueRide(latchMob(-0.6, 1.5, Math.PI / 2, 405), Math.PI / 2);
-  const b = latchMob(0.6, 1.5, Math.PI / 2, 406);
+  const b = latchMob(-0.6 + m3dx, 1.5, Math.PI / 2, 406);
   b.pinWallRide = true; b.entryScanT = 1e9;
   // Unit pins: a rival erected on the same line (as the servo would erect
   // it before the veto runs) reads claimed when overlapping, free when far.
   const u1 = blueRide(latchMob(-0.6, 1.5, Math.PI / 2, 1405), Math.PI / 2);
-  const u2 = blueRide(latchMob(0.6, 1.5, Math.PI / 2, 1406), Math.PI / 2);
+  const u2 = blueRide(latchMob(-0.6 + m3dx, 1.5, Math.PI / 2, 1406), Math.PI / 2);
   assert.equal(lineClaimedByPeer(u2, [u1, u2]), true, "M3: an overlapped line reads claimed");
   u2.pos.x = 9;
   assert.equal(lineClaimedByPeer(u2, [u1, u2]), false, "M3: a clear line reads free");
@@ -1899,7 +1929,9 @@ function runMerge(active, picks, { ticks = 700, laned = [], setup = null, name =
   const sortie = laneRide(tierMob(-2, -0.5, 0, 521, 0));
   sortie.target = { x: -2, z: 6 };
   sortie.entryCoolT = 999; sortie.entryCoolKey = "over|1:9,9";
-  const red = laneRide(tierMob(-2, 2.5, Math.PI, 522, 1), Math.PI);
+  // Disc-front gap scaled per kind (see tiers-free-yields).
+  const shpPl = specCircles(LIVESTOCK_SPECS[KIND]);
+  const red = laneRide(tierMob(-2, -0.5 + 0.74 + 2 * (shpPl.nose.along + shpPl.nose.r), Math.PI, 522, 1), Math.PI);
   red.followLine = { touch: false };
   planGroup([sortie, red], DT);
   assert.equal(sortie._plan?.detach === true, true, "place: exit holder detaches for a rail at equal room");

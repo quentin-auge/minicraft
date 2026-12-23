@@ -104,7 +104,8 @@ assert.throws(() => paintRole("wings"), /Unknown paint slot/, "roles: an unliste
 assert.equal(paintRole("body"), "coat", "roles: body is coat");
 assert.equal(paintRole("head"), "coat", "roles: head is coat");
 assert.equal(paintRole("coatmark"), "coat", "roles: coatmark is coat (the cat's exact-tint markings)");
-for (const slot of ["ears", "tail", "snout", "legs", "marking"])
+assert.equal(paintRole("skin"), "coat", "roles: skin is coat (the villager's exact-tint head/neck)");
+for (const slot of ["ears", "tail", "snout", "legs", "marking", "trim"])
   assert.equal(paintRole(slot), "shade", `roles: ${slot} is shade`);
 for (const slot of ["nose", "eyes", "horns"])
   assert.equal(paintRole(slot), "fixed", `roles: ${slot} is fixed`);

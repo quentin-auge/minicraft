@@ -43,7 +43,7 @@ assert.ok(wolfSpec.spawn && wolfSpec.footprint, "registry: wolf has spawn hook +
 assert.deepEqual(wolfSpec.footprint(), { hw: 0.30, h: 1.24 }, "registry: wolf footprint is master's hw + visual top");
 assert.equal(specCircles(LIVESTOCK_SPECS.wolf).h, 1.24, "spec: derived top is the ear crown");
 assert.ok(spawnCatalog().some((e) => e.key === "wolf" && e.label === "Wolf"), "menu B: Wolf is catalogued");
-assert.deepEqual([...createSpawnSelection().keys].sort(), ["cat", "cow", "pig", "wolf"], "menu B: wolf joins the default selection");
+assert.deepEqual([...createSpawnSelection().keys].sort(), ["baby_villager", "cat", "cow", "pig", "villager", "wolf"], "menu B: wolf joins the default selection");
 
 // Spec parity with pig/cow dry windows (not the cat's 5, not master's jump).
 assert.deepEqual(

@@ -19,7 +19,10 @@ import { mobMode } from "../../../../src/mobs/modes.js";
 import { isStepCommit, stepBeforeTakeoff } from "../../../../src/mobs/stairs.js";
 import { onewideGhost } from "../../../../src/mobs/onewide.js";
 
-for (const kind of ["pig", "cow", "cat", "wolf"]) {
+// Every LIVESTOCK_SPECS kind gets the harness stub registration
+// (capabilities only — makeFarmMob below builds the duck-typed body),
+// so a new farm kind rides the audit rigs with no harness edit.
+for (const kind of Object.keys(LIVESTOCK_SPECS)) {
   registerMobType({ key: kind, capabilities: { walk: true, float: true, grabbable: true } });
 }
 

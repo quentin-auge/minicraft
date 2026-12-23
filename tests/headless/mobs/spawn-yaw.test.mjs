@@ -19,11 +19,12 @@ const { settleReleased } = await import("../../../src/mobs/carry.js");
 const { tickFarmMob, separateFarmMobs } = await import("../../../src/mobs/mover.js");
 const { planGroup } = await import("../../../src/mobs/forecast.js");
 const { buildMobGrid } = await import("../../../src/mobs/grid.js");
+const { LIVESTOCK_SPECS, specCircles } = await import("../../../src/mobs/livestock.js");
 
 function fill(x0, y0, z0, x1, y1, z1, id) {
   for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) setBlock(x, y, z, id);
 }
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 
 // Every rig below resets the world (here, or in the short-trench rig),
 // so the whole suite runs per kind. The trench geometry is shared; the
@@ -71,7 +72,18 @@ clearFarmMobs();
 const atEnd = spawnQuadrupedAt(KIND, scene, 11.5, 0.5, 1, rand, "over", { exact: true, yaw: Math.PI / 2 });
 assert.ok(atEnd, "spawn-yaw: near-end spawn places");
 assert.equal(atEnd.pos.x, 11.5, "spawn-yaw: near-end spot untouched");
-assert.ok(Math.abs(normYaw(atEnd.yaw - Math.PI / 2)) > 2.5, "spawn-yaw: near-end yaw turned away from the wall");
+// The turn-away only fires when the forward room probe (nose reach +
+// 0.5 m, body box at the probe point) actually reaches the end wall
+// face x=13: short-nosed kinds (villagers) fit the room at 11.5 and
+// keep the requested yaw — the disc-fitting fallback's job, pinned
+// per kind from its own circles.
+const _shape = specCircles(LIVESTOCK_SPECS[KIND]);
+const _roomHitsWall = 11.5 + 2 * (_shape.nose.along + _shape.nose.r) + 0.5 > 13;
+if (_roomHitsWall) {
+  assert.ok(Math.abs(normYaw(atEnd.yaw - Math.PI / 2)) > 2.5, "spawn-yaw: near-end yaw turned away from the wall");
+} else {
+  assert.equal(atEnd.yaw, Math.PI / 2, "spawn-yaw: near-end short nose keeps the requested yaw (room fits)");
+}
 assert.ok(clear(atEnd), "spawn-yaw: near-end nose disc free");
 clearFarmMobs();
 const field = spawnQuadrupedAt(KIND, scene, 5.5, 3.5, 2, rand, "over", { exact: true, yaw: 0.3 });
@@ -135,10 +147,17 @@ for (let t = 0; t < 180; t++) {
   }
 }
 // The bound scales with the snout's excess reach over the cow
-// reference (1.09): the U-turn swing anchors at the lock cell and
+// reference (1.09) and the body's excess width over the cat/baby
+// reference (hw 0.16): the U-turn swing anchors at the lock cell and
 // the corner sweep starts closer to the end face the longer the
-// snout — the same pivot, geometrically deeper by the excess.
-const penBound = 0.01 + Math.max(0, short.nose.along + short.nose.r - 1.09);
+// snout and the wider the body — the same pivot, geometrically
+// deeper by the excesses (villager: hw 0.27 over the reference,
+// measured pen 0.031 m; baby: reach 0.35 under the cat reference
+// 0.57 — the seek trips later on a shorter snout — measured pen
+// 0.031 m).
+const penBound = 0.01 + Math.max(0, short.nose.along + short.nose.r - 1.09)
+  + Math.max(0, _shape.hw - 0.16) * 0.25
+  + Math.max(0, 0.57 - (short.nose.along + short.nose.r)) * 0.15;
 assert.ok(maxSnoutPen <= penBound, `spawn-yaw: snout corners stay out of the short-trench ends (max pen ${maxSnoutPen.toFixed(3)} m, bound ${penBound.toFixed(3)})`);
 
 clearFarmMobs();

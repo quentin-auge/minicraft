@@ -11,7 +11,7 @@ import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 // (farm.js registers pig/cow at load; headless has no three, so the rig
 // registers the same shape through the three-free registry instead).
 import { registerMobType } from "../../../src/mobs/registry.js";
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 for (const kind of KINDS) registerMobType({ key: kind, capabilities: { walk: true, float: true, grabbable: true } });
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
 import { NO_EXPIRY } from "../../../src/mobs/step.js";

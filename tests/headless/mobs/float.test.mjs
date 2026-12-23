@@ -109,7 +109,7 @@ function buildHighPool() {
 const SURFACE = 2;
 // Every rig below runs for all three farm kinds: heights from the kind
 // spec (H), dry windows from the spec, wet window always the global 1.
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 const H_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).h;
 
 function makeMob(kind, x, y, z, yaw, { floatCapable = true, rand = () => 0.5, pinWallRide = false } = {}) {
@@ -181,6 +181,32 @@ for (const kind of KINDS) {
     assert.ok(Math.abs(mob.pos.y - 2.01) < 0.08, `cross: stands on the far bank (y=${mob.pos.y.toFixed(3)})`);
   }
   console.log("PASS float-cross-exit");
+
+  // --- free-roam pool exit: unpinned wander must find the shore hop -------
+  // Regression: the exit trigger was the nose probe alone, so its firing
+  // distance scaled with snout length — the short-nosed kinds (baby
+  // villager worst) latched a flank wall-ride along the rim before the
+  // probe ever fired and circled the pool indefinitely. The pinned
+  // rig above never saw it (the commit drives straight at the bank).
+  {
+    for (const seed of [11, 12, 13]) {
+      buildPool();
+      const feet = floatTargetY(SURFACE, H);
+      const mob = makeMob(kind, 6.5, feet, 6.5, 0, { rand: mulberry32(seed * 31 + 7) });
+      mob.vel = { x: 0, y: 0, z: 0 };
+      mob.target = null;
+      mob.wanderT = 0;
+      let done = false;
+      for (let t = 0; t < 60 * 60 && !done; t++) {
+        tickFarmMob(mob, DT, (m, r) => strideTarget(m, null, r) ?? m.target, mob.rand);
+        const inWaterXZ = mob.pos.x >= 4 && mob.pos.x < 9 && mob.pos.z >= 4 && mob.pos.z < 9;
+        const wet = liquidSurface(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h) != null;
+        done = !inWaterXZ && !wet && Math.abs(mob.pos.y - 2.01) < 0.15;
+      }
+      assert.ok(done, `free-exit seed${seed}: wandered out of the pool (x=${mob.pos.x.toFixed(2)},z=${mob.pos.z.toFixed(2)})`);
+    }
+  }
+  console.log("PASS float-free-exit");
 
   // --- wall-following while floating: flank ride along the rim -----------
   {

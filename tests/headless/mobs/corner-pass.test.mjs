@@ -15,7 +15,7 @@ import { outerCornerPass, makeStepOk } from "../../../src/mobs/step.js";
 const DT = 1 / 60;
 // Every rig below runs for all three farm kinds: heights from the kind
 // spec (H), dry windows from the spec, wet window always the global 1.
-const KINDS = ["pig", "cow", "cat", "wolf"];
+const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 const H_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).h;
 
 function makeMob(kind, x, y, z, yaw, rand = null) {
@@ -64,6 +64,10 @@ for (const kind of KINDS) {
       cat: [[5.3, 6.4, 0.84], [5.35, 6.5, 0.93], [5.3, 6.45, 0.90]],
       // Wolf (reach 1.34): first passing x at the same z/yaw rows as pig.
       wolf: [[4.75, 5.5, 0.84], [4.65, 6.2, 0.93], [4.7, 5.9, 0.90]],
+      // Villager (reach 0.65, hw 0.27): cat-like x rows, wider body.
+      villager: [[5.2, 6.3, 0.93], [5.2, 6.4, 0.90], [5.2, 6.5, 0.93]],
+      // Villager baby (reach 0.35, hw 0.16): closest approach of all.
+      baby_villager: [[5.45, 6.3, 0.93], [5.45, 6.5, 0.93], [5.45, 6.7, 0.93]],
     };
     const grazes = GRAZE_POSES[kind];
     for (const [gx, gz, yaw] of grazes) {
@@ -105,12 +109,12 @@ for (const kind of KINDS) {
     // Peer standing on the diagonal band: the passer waits.
     {
       buildTip();
-      const [pgx, pgz] = grazes[0];
-      const mob = makeMob(kind, pgx, 1.01, pgz, 0.84);
+      const [pgx, pgz, pyaw] = grazes[0];
+      const mob = makeMob(kind, pgx, 1.01, pgz, pyaw);
       const peer = makeMob(kind, pgx + 0.6, 1.01, pgz + 0.1, 0);
       const peerOk = (x, z) => Math.hypot(x - peer.pos.x, z - peer.pos.z) > 0.5;
-      assert.equal(outerCornerPass(mob, 0.84, true, false, 0.3, peerOk, 0), false, "peer on the band refuses");
-      assert.equal(outerCornerPass(mob, 0.84, true, false, 0.3, null, 0), true, "same graze without the peer threads");
+      assert.equal(outerCornerPass(mob, pyaw, true, false, 0.3, peerOk, 0), false, "peer on the band refuses");
+      assert.equal(outerCornerPass(mob, pyaw, true, false, 0.3, null, 0), true, "same graze without the peer threads");
     }
   }
   console.log("PASS corner-pass-units");
