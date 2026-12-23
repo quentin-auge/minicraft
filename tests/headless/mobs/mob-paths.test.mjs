@@ -2,6 +2,7 @@
 // (store.js), headless (mob.root is null, cosmetics self-skip).
 // Paired rigs — waist-high physical murets vs 1-deep ground trenches — must
 // behave identically: air walls and solid walls share the unified predicate.
+import { KINDS } from "./kinds.mjs";
 import { UNSTICK_T } from "../../../src/mobs/unstick.js";
 import assert from "node:assert/strict";
 import { AIR, STONE, LOG, WATER } from "../../../src/core/blocks.js";
@@ -66,7 +67,7 @@ const START_YAW = {
   entry1: 0,
 };
 
-function buildRig(kind, layout, { auto = true, skip = [], extra = [], animal = "pig" } = {}) {
+function buildRig(kind, layout, { auto = true, skip = [], extra = [], animal } = {}) {
   // Wall height from the animal's step window: a wall must stand
   // stepUp+1 above the corridor floor (feet y=1, wall-top surface
   // feet+stepUp+1) or a stepUp-5 cat would hop the muret/trench rim
@@ -133,7 +134,7 @@ function makeTestMob(kind, x, y, z, yaw) {
 
 // Fixed far target along the start heading; the servo ignores it while
 // engaged, roam/wander use it otherwise. walls passes buildRig options.
-function runTrial(kind, name, { seed = 1, maxTicks = 1500, goal = null, yaw = null, off = null, walls = null, animal = "pig" } = {}) {
+function runTrial(kind, name, { seed = 1, maxTicks = 1500, goal = null, yaw = null, off = null, walls = null, animal } = {}) {
   buildRig(kind, LAYOUTS[name], { ...(walls ?? {}), animal });
   const [sx, sz] = START[name];
   const syaw = yaw ?? START_YAW[name] ?? N;
@@ -222,7 +223,7 @@ function assertNoReturn(trace, layout, label) {
 
 // --- straight: centre tracking, full speed, servo latched. The end goal is
 // the last nose-clear position before the end wall, not the wall-side cell.
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 for (const kind of ["muret", "trench"]) {
   // End goal = last nose-clear centre before the end wall (face z=7)
   // for THIS animal's reach — a fixed 5.9 was the cow's geometry.
@@ -244,7 +245,7 @@ console.log("PASS straight (muret + trench, pig + cow + cat)");
 // --- straightE: same centre tracking on the other axis (spawned off-centre
 // so the lateral slide must actually work — the tz component only runs here).
 // Regression guard for the az/ax swap: without it z never recentres.
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 for (const kind of ["muret", "trench"]) {
   const endGoal = 7 - (() => { const s2 = specCircles(LIVESTOCK_SPECS[animal]); return s2.nose.along + s2.nose.r; })() - 0.05;
   const trace = runTrial(kind, "straightE", { animal, off: [0, 0.15], goal: (m) => m.pos.x >= endGoal });
@@ -261,7 +262,7 @@ console.log("PASS straightE (muret + trench, pig + cow + cat)");
 
 // --- doorway: the wall gap is a 2-wide passage — proximity
 // attraction steers through it (50/50 per visit), every seed crosses ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
   let crossed = 0;
   for (let s = 1; s <= 8; s++) {
     const trace = runTrial("muret", "doorway", {
@@ -284,7 +285,7 @@ console.log("PASS doorway (muret, pig + cow + cat)");
 // blocks out facing the mouth: some seeds draw accept at once (entry
 // commit observed), refusals cool down and walk on, but every seed ends
 // inside — attraction plus cruise both lead in, wall-clean throughout. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
   let sawEntry = 0;
   for (let s = 1; s <= 12; s++) {
     const trace = runTrial("muret", "entry1", {
@@ -349,7 +350,7 @@ function buildMouthRig() {
     setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE);
   }
 }
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // Refusal: one draw, no cooldown — the next scan draws again until accept.
   buildMouthRig();
@@ -367,7 +368,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
   console.log("PASS entry-refuse-retries");
 }
 }
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // Accept: entry commit on the mouth centre, lane/line dropped, hold.
   // Single thin hole held both sides (2-long banks): arrival can always
@@ -408,7 +409,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
   console.log("PASS entry-accept-hold-close");
 }
 }
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // 1-wide arrival handoff: the commit closes, no crossing state opens (rails
   // own 1-wide threading), the unified exit arms a 5 s cooldown that blocks
@@ -477,7 +478,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
   console.log("PASS arrival-handoff");
 }
 }
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // A cruising true lane never re-draws (its own mouth stays in range).
   buildMouthRig();
@@ -504,7 +505,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
   assert.equal(r.calls, 0, "slot pick: no draw at all");
   console.log("PASS entry-slots");
 }
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // Throttle: while entryScanT runs, no rescan and no draw at all.
   buildMouthRig();
@@ -521,7 +522,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
   console.log("PASS entry-throttle");
 }
 }
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // Directed latch: a stalled entry touches the blocking wall hole-ward
   // with the existing ride machinery — the shared pre-lane lottery plus
@@ -651,7 +652,7 @@ function rideLatchTick(seed, maxTicks) {
 
 // --- one deciding mob per passage: a latched claim blocks rivals, the
 // release hands over ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   buildMouthRig();
   const a = makeTestMob(animal, 0.5, FEET, 1.5, 0);
@@ -682,7 +683,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
 }
 
 // --- fallback: with two holes, a rival takes the nearest free one ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   resetWorld("over");
   setDimension("over");
@@ -747,7 +748,7 @@ function perpLatchTick(seed, maxTicks) {
     Math.random = realRandom;
   }
 }
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // Calibrated by running: early scans accept (acceptSeed, latch inside
   // 60 ticks) or refuse then accept on a later scan (refuseSeed, latch
@@ -814,7 +815,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
 // --- mouth: 1-wide path opening onto a field commits out; a pinballing
 // mob would never get deep into the field, so reaching z>=6 proves a
 // clean exit (later returns over the mouth are legitimate roaming) ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
   const trace = runTrial("muret", "mouth", { animal, walls: { skip: [[0, 4]] }, goal: (m) => m.pos.z >= 6, maxTicks: 1200 });
   assert.ok(trace.length < 1200, `mouth ${animal}: walked out into the field`);
   assertClean(trace, `mouth ${animal}`);
@@ -830,7 +831,7 @@ console.log("PASS mouth (muret, pig + cow + cat)");
 // (the fixed target lies past the back wall: pressing there makes no
 // progress, so the unstick guarantee turns the mob away instead of letting
 // it grind until a stall slides it a few centimetres further). ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 for (const kind of ["muret", "trench"]) {
   // Back-row goal scales with the snout's excess reach over the cow
   // reference (1.09): the nose guard turns the mob back from the
@@ -849,7 +850,7 @@ for (const kind of ["muret", "trench"]) {
 console.log("PASS room (muret + trench, pig + cow + cat)");
 
 // --- L: fluid corner, no stall, ends on the arm ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 for (const kind of ["muret", "trench"]) {
   const lGoalX = 2.9 - Math.max(0, (() => { const s2 = specCircles(LIVESTOCK_SPECS[animal]); return s2.nose.along + s2.nose.r - 1.09; })());
   const trace = runTrial(kind, "l", { animal, goal: (m) => m.pos.x >= lGoalX && Math.floor(m.pos.z) >= 2, maxTicks: 2000 });
@@ -871,7 +872,7 @@ console.log("PASS L (muret + trench, pig + cow + cat)");
 // deterministic (no backtrack coin flips), so every seed runs the same
 // fast line; the suite still asserts completion everywhere plus a
 // distribution bound as a guard.
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 for (const kind of ["muret", "trench"]) {
   const slows = [];
   for (let s = 1; s <= 8; s++) {
@@ -893,7 +894,7 @@ console.log("PASS zigzag (muret + trench, pig + cow + cat)");
 // assertClean). Live nose-disc counts with generous bounds: a broken
 // turn grinds nose-in-wall at 10-15x these, phase wobble is ±2, so the
 // bounds below pin "no worse than before" without flaking on timing.
-function runNoseOverlap(kind, name, { seed = 1, maxTicks = 2500, goal = null, animal = "pig" } = {}) {
+function runNoseOverlap(kind, name, { seed = 1, maxTicks = 2500, goal = null, animal } = {}) {
   buildRig(kind, LAYOUTS[name], { animal });
   const [sx, sz] = START[name];
   const syaw = START_YAW[name] ?? 0;
@@ -914,7 +915,7 @@ function runNoseOverlap(kind, name, { seed = 1, maxTicks = 2500, goal = null, an
   }
   return { hits, done };
 }
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 for (const kind of ["muret", "trench"]) {
   const lGoalX = 2.9 - Math.max(0, (() => { const s2 = specCircles(LIVESTOCK_SPECS[animal]); return s2.nose.along + s2.nose.r - 1.09; })());
   const l = runNoseOverlap(kind, "l", { animal, goal: (m) => m.pos.x >= lGoalX && Math.floor(m.pos.z) >= 2, maxTicks: 2000 });
@@ -941,7 +942,7 @@ const TURN_NOSE_ARMS = [
 ];
 for (const kind of ["muret", "trench"]) {
   for (const [name, goal, maxTicks, seeds, bounds] of TURN_NOSE_ARMS) {
-    for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+    for (const animal of KINDS) {
       for (const seed of (animal === "pig" ? seeds : [seeds[0]])) {
         const r = runNoseOverlap(kind, name, { seed, maxTicks, goal, animal });
         assert.ok(r.done, `${kind}/${animal}/turn-nose ${name} seed${seed}: completed`);
@@ -953,7 +954,7 @@ for (const kind of ["muret", "trench"]) {
 console.log("PASS junction nose overlap (muret + trench, pig + cow)");
 
 // --- dead end: approaches to nose clearance, U-turns once, walks back out ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 for (const kind of ["muret", "trench"]) {
   const trace = runTrial(kind, "deadend", { animal, maxTicks: 1200 });
   const maxZ = Math.max(...trace.map((p) => p.z));
@@ -1005,7 +1006,7 @@ function runStubEpisode(kind, animal) {
 }
 const STUB_NOSE = { pig: 85, cow: 90, cat: 85, wolf: 110, villager: 85, baby_villager: 85 };
 for (const kind of ["muret", "trench"]) {
-  for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+  for (const animal of KINDS) {
     const r = runStubEpisode(kind, animal);
     assert.ok(r.done, `${kind}/${animal}/stub-nose: mouth stop, U-turn, walked back`);
     assert.ok(r.hits <= STUB_NOSE[animal], `${kind}/${animal}/stub-nose: ${r.hits} nose ticks`);
@@ -1038,7 +1039,7 @@ for (const kind of ["muret", "trench"]) {
     }
     assert.ok(rev <= 8, `${kind}/${animal}/stub-nose: ${rev} yaw reversals`);
   }
-  for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+  for (const animal of KINDS) {
     const back = runTrial(kind, "lstubret", { animal, goal: (m) => m.pos.z <= 1 + Math.max(0, m.nose.along + m.nose.r - 1.09) && Math.floor(m.pos.x) === 0 });
     assert.ok(back.length < 1500, `${kind}/${animal}/lstubret: walked back out through the turn`);
     assertClean(back, `${kind}/${animal}/lstubret`);
@@ -1054,7 +1055,7 @@ console.log("PASS stub nose (muret + trench, pig + cow + cat)");
 // mouth stops at nose clearance and U-turns (nose counts for this exact
 // geometry ride on the stub-nose block above); the exit proves the way
 // back out. Both turns are forced (no coin flip).
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 for (const kind of ["muret", "trench"]) {
   const trace = runTrial(kind, "door2", { animal, goal: (m) => m.pos.x >= 0.9 && Math.abs(normYaw(m.yaw - Math.PI / 2)) > 1.2 });
   assert.ok(trace.length < 1500, `${kind}/${animal}/door2: reached the niche mouth and turned`);
@@ -1090,7 +1091,7 @@ const SPIRAL = [
 ];
 const PITSTRAIGHT = [[-2, 0], [-1, 0], [0, 0], [1, 0], [2, 0]];
 const PITDECOY = [[-2, -2], [-1, -2], [0, -2], [1, -2], [2, -2]];
-function buildElevated(kind, cells, pits = [], animal = "pig") {
+function buildElevated(kind, cells, pits = [], animal) {
   resetWorld("over");
   clearEntryClaims();
   setDimension("over");
@@ -1123,7 +1124,7 @@ function buildElevated(kind, cells, pits = [], animal = "pig") {
     for (let y = feet - 1; y > feet - 1 - d; y--) setBlock(x, y, z, AIR);
   return feet;
 }
-function makeElevMob(x, y, z, yaw, animal = "pig") {
+function makeElevMob(x, y, z, yaw, animal) {
   const spec = LIVESTOCK_SPECS[animal];
   const shape = specCircles(spec);
   return {
@@ -1140,7 +1141,7 @@ function makeElevMob(x, y, z, yaw, animal = "pig") {
   };
 }
 // visit(m) latches once (e.g. lip reached), goal(m) ends the run after that.
-function spiralTrial(kind, cells, { sx, sz, yaw, visit, goal, pits = [], seed = 1, maxTicks = 3000, animal = "pig" }) {
+function spiralTrial(kind, cells, { sx, sz, yaw, visit, goal, pits = [], seed = 1, maxTicks = 3000, animal }) {
   const feet = buildElevated(kind, cells, pits, animal);
   const mob = makeElevMob(sx, feet, sz, yaw, animal);
   const fixed = { x: sx + Math.sin(yaw) * 30, z: sz + Math.cos(yaw) * 30 };
@@ -1170,7 +1171,7 @@ function assertSpiralClean(trace, label, feet = SPIRAL_FEET, hw = 0.32, h = 1.3)
     assert.ok(Math.abs(p.y - feet) < 0.05, `${label}: off level @tick${i} (y=${p.y.toFixed(3)})`);
   }
 }
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
   const aspec = LIVESTOCK_SPECS[animal];
   const ashape = specCircles(aspec);
   const feet = (aspec.drop ?? 1) + 2;
@@ -1228,7 +1229,7 @@ for (const kind of ["muret", "trench"]) {
 console.log("PASS spiral (muret + trench, pig + cow + cat)");
 
 // --- spiral equivalence: same seed => bit-identical traces, mur ≡ air ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
   const adrop = LIVESTOCK_SPECS[animal].drop ?? 1;
   for (const [cells, opts, label] of [
     [SPIRAL, { sx: 0.5, sz: 0.5, yaw: Math.PI / 2, goal: (m) => Math.floor(m.pos.x) === 2 && Math.floor(m.pos.z) === 2 }, "spiral-in"],
@@ -1250,7 +1251,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
 console.log("PASS spiral≡trench equivalence (pig + cow + cat)");
 
 // --- T: random arm, both taken across trials, never back down the stem ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 for (const kind of ["muret", "trench"]) {
   const arms = new Set();
   for (let t = 0; t < 16; t++) {
@@ -1269,7 +1270,7 @@ for (const kind of ["muret", "trench"]) {
 console.log("PASS T branches (muret + trench, pig + cow + cat)");
 
 // --- cross: all three exits taken across trials, entry never ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 for (const kind of ["muret", "trench"]) {
   const exits = new Set();
   const ends = new Set(["1,3", "0,1", "2,1"]);
@@ -1294,7 +1295,7 @@ for (const kind of ["muret", "trench"]) {
 console.log("PASS cross branches (muret + trench, pig + cow + cat)");
 
 // --- equivalence: same seed => bit-identical traces, mur ≡ air ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 for (const name of ["straight", "l", "zigzag", "deadend", "lstub", "lstubret", "door2", "door2ret"]) {
   const goals = {
     straight: (m) => m.pos.z >= 5.9,
@@ -1327,7 +1328,7 @@ console.log("PASS muret≡trench equivalence (pig + cow + cat)");
 // nose guard never trips — body-first creep to the wall. Real engaged
 // wolves carry membership and the flat member read (the deadend rigs
 // above pass). Pig/cow/cat pin the stop contract here.
-for (const animal of ["pig", "cow", "cat", "villager", "baby_villager"]) {
+for (const animal of KINDS.filter((k) => k !== "wolf")) {
   buildRig("muret", LAYOUTS.deadend, { animal });
   const mob = makeTestMob(animal, 0.5, FEET, 1.5, 0);
   mob.lane = { axis: 0, entry: Math.PI, lockX: -1, lockZ: -1 };
@@ -1356,7 +1357,7 @@ console.log("PASS dead-end nose clearance (pig + cow)");
 console.log("mob-paths.test.mjs: ALL PASS");
 
 // --- segmentWalkable: whole-stride validation behind unified picks ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
   const aspec = LIVESTOCK_SPECS[animal];
   const S = (aspec.drop ?? 1) + 2; // approach surface: a drop+1 cliff still floors above y=0
   const mob = makeTestMob(animal, 0.5, S, 0.5, 0);
@@ -1447,7 +1448,7 @@ console.log("PASS fence-hole");
 // closed ring holds for 400 ticks; once the hole opens, mouth attraction
 // draws the mob out. Proves a player-made hole gets used, not just crossed
 // when aimed at.
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   let crossed = 0, sawEntry = 0, sawViolet = 0;
   for (let s = 1; s <= 8; s++) {
@@ -1503,7 +1504,7 @@ console.log("PASS hole-pen");
 // the approach cell (strict two-phase) instead of wedging into the jamb,
 // so the stall slide rarely even engages; whatever rides, it stays guided
 // (guideKey) until arrival/timeout, and the mob passes through the hole ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   let crossed = 0, aligned = 0;
   for (let s = 1; s <= 8; s++) {
@@ -1541,7 +1542,7 @@ console.log("PASS entry-oblique-hold");
 // --- ride-turns-to-hole: a touch ride along a wall diverts into a hole
 // knocked head-on in the ridden wall (travel line across the ride) and
 // passes through instead of sliding past ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   let diverted = 0, inside = 0;
   for (let s = 1; s <= 8; s++) {
@@ -1595,7 +1596,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
 // exterior face when it continues (pen ring) and roams otherwise; open
 // ground roams straight or ±45° with room, a blocked straight forces the
 // diagonal. Every exit arms the entry cooldown, so no mouth re-draws. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const setupExit = (walls) => {
     resetWorld("over");
@@ -1777,7 +1778,7 @@ console.log("PASS tunnel-exit-choice");
 // rail. Oblique approach to a pen hole: whenever the mob threads the hole
 // (guided slide after an oblique stall, or clean entry walk), oneWide
 // reads true in/near the hole — never blue through it ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   let crossed = 0, aligned = 0;
   for (let s = 1; s <= 8; s++) {
@@ -1821,7 +1822,7 @@ console.log("PASS hole-threads-red");
 // line to pivot toward it — the commit stays pending under the ride (blue
 // held, yaw locked) until the nose meets the wall, then the hole-ward
 // guided touch erects directly. No lanelless pivot, no blue break. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   let crossed = 0, guided = 0;
   for (let s = 1; s <= 8; s++) {
@@ -1930,7 +1931,7 @@ console.log("PASS village-door");
 // keep moving (no stuck clusters against houses), and doors still attract
 // (interiors visited, entries latched — no mass suppression by spurious
 // mouth holds or cooldowns). ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // Floating is legal (pool, trough): no wall penetration, no sinking, and
   // any above-ground tick floats on liquid, lands from it, or rides a
@@ -2033,7 +2034,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
 console.log("PASS village-soak");
 
 // --- open field: straight runs stay bounded, headings keep turning ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   resetWorld("over");
   clearEntryClaims();
@@ -2086,7 +2087,7 @@ console.log("PASS open-field-turns");
 // same corridor ride (fixed-step integration: exact SERVO_STEP slices, draws
 // aligned per sim-second). Engage frame, sampled states and final spot
 // match at both speeds.
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const ride = (stepMul, frames) => {
     resetWorld("over");
@@ -2134,7 +2135,7 @@ console.log("PASS v-invariance");
 
 // --- displacement-mode flags (the ?color=1 tint reads these: blue rides
 // a follow line, red runs a true 1-wide lane, neither walks open roam) ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // Red: true 1-wide straight cruise — lane held, never a line.
   const trace = runTrial("muret", "straight", { animal, seed: 3, maxTicks: 600 });
@@ -2145,7 +2146,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
 }
 }
 console.log("PASS modes-red");
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // Blue: frontal wall contact latches a permanent touch ride — lane
   // held, wallFollow on, glued 0.5 off the face, never through the wall.
@@ -2182,7 +2183,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
 }
 }
 console.log("PASS modes-blue");
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // Neither: open-field commit — no lane, no line, no flag.
   resetWorld("over");
@@ -2208,7 +2209,7 @@ for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"])
 }
 }
 console.log("PASS modes-open");
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // No red in the wide: open-field commits across seeds never raise a
   // 1-wide lane (the engage gate + the strict hold share one tunnel rule,
@@ -2242,7 +2243,7 @@ console.log("PASS modes-wide");
 // demi-tour while committed (yaw never reverses past 120° from the accept
 // heading — 90° hole-ward turns still read), every seed crosses. Lateral
 // drift itself is covered black-box by wide-straight below ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   let crossed = 0, sawViolet = 0;
   for (let s = 1; s <= 8; s++) {
@@ -2304,7 +2305,7 @@ console.log("PASS wide-cross");
 // no entry. No lane ever erects (the engage veto + flank guard decline the
 // mouth corners and the passage grazes), so the mob holds its line with
 // ~zero lateral drift instead of yanking onto an edge ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   for (const s of [1, 2, 3]) {
     resetWorld("over");
@@ -2355,7 +2356,7 @@ console.log("PASS wide-straight");
 // converges. The ride is an ordinary touch ride from there on: it turns with
 // its continuing wall and keeps following (blue) instead of quitting outward
 // past the wall end, wall-clean throughout ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
     resetWorld("over");
     clearEntryClaims();
@@ -2404,7 +2405,7 @@ console.log("PASS exit-gentle");
 // side with no wall takes the other side; with no wall at all (or an
 // unlatchable one) the exit roams free. Erected rides are ordinary,
 // unmarked touch rides; every exit arms the entry cooldown. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const setupExitTable = (walls) => {
     resetWorld("over");
@@ -2490,7 +2491,7 @@ console.log("PASS exit-table");
 // --- exit-noslide: a mouth exit drawn with noSlide latches parallel and
 // never slides laterally onto its line — the body keeps its threading
 // offset while advancing, still laned and blue, cooldown armed. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   resetWorld("over");
   clearEntryClaims();
@@ -2530,7 +2531,7 @@ console.log("PASS exit-noslide");
 // wall intent follows the nearest strictly-close flank, everything else
 // walks a locked straight (smooth marker) — a blocked nose holds in place
 // instead of maneuvering. Every roam commit carries the latch grace. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const setupArms = () => {
     resetWorld("over");
@@ -2659,7 +2660,7 @@ console.log("PASS exit-arms");
 // --- straight-smooth: locked kind-2 straights cross as one line: no lane
 // ever latches mid-thread, the heading never wavers, a blocked nose waits
 // in place, and only the span watchdog releases (liveness). ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const setupSmooth = () => {
     resetWorld("over");
@@ -2734,7 +2735,7 @@ console.log("PASS straight-smooth");
 // commit is captured outright: the passage opens (no violet walk), the
 // thread reads orange, the leave closes with cooldown. Rivals, cooldowns
 // and parallel passers-by are left alone. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const setupGap = () => {
     resetWorld("over");
@@ -2836,7 +2837,7 @@ console.log("PASS capture-no-violet");
 // around) never walks back through the gap while the cooldown runs — plain
 // roam decisions route around instead of strolling straight back in with no
 // draw. Baseline (no veto) marches every seed straight back through. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const setupGap = () => {
     resetWorld("over");
@@ -2896,7 +2897,7 @@ console.log("PASS exit-cooldown-no-return");
 // draw and no approach walk. Lane-less walkers thread straight through;
 // blue rides keep their wall (blue still outranks orange in paint) while the
 // flag reads orange underneath. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const setupDoor = () => {
     resetWorld("over");
@@ -2977,7 +2978,7 @@ console.log("PASS systematic-orange");
 // same-mouth cooldown, which gates notes and draws alike — but the body
 // is still in the mouth). The flag owns it — paint already ranks orange
 // over any ride. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const setupDoor = () => {
     resetWorld("over");
@@ -3031,7 +3032,7 @@ console.log("PASS orange-no-passage");
 // its wall past the threshold, and must hold straight (or take the
 // interior wall when one aligns) — never U-turn back into the mouth it
 // just threaded. Budget expiry still releases to open roam. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const setupDoor = () => {
     resetWorld("over");
@@ -3090,7 +3091,7 @@ console.log("PASS door-threshold");
 // --- fresh-from-mouth: the no-U-turn gate condition. A held 2-wide passage
 // or a just-armed same-mouth kind-2 cooldown reads fresh; anything else
 // (stale timer, kind-1 key, no key, 1-wide passage) does not. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const mk = () => makeTestMob(animal, 0.5, FEET, 3.5, 0);
   {
@@ -3139,7 +3140,7 @@ console.log("PASS fresh-from-mouth");
 // same face instead of U-turning at the gap (the lateral scan goes blind
 // inside it, but the wall resumes on the same plane — the straight looks
 // two cells ahead). Blue held across the whole door span, ends past it. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const setupDoor = () => {
     resetWorld("over");
@@ -3190,7 +3191,7 @@ console.log("PASS door-parade");
 // --- passage-orange: inside a live 2-wide passage reads orange while no rail
 // owns the tick (motif holds); 1-wide holes thread straight into the red
 // servo rail. Approach stays purple throughout. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   const trackPassage = (walls, sx, sz, yaw, maxTicks = 1500) => {
     resetWorld("over");
@@ -3298,7 +3299,7 @@ console.log("PASS passage-orange");
 // no commit ever points back out before the end wall is reached. Every seed
 // reaches the end wall out of a purple approach, orange while inside; the
 // walk back out never re-draws the mouth behind (no southbound entry). ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // Threading runs near the middle slot, out of strict hug range: holds draw
   // roam (rides stay unit-locked by exit-arms edge cases).
@@ -3378,7 +3379,7 @@ console.log("PASS deep-tunnel");
 // flanking wall in either adjacent cell — the engage gate declines (true
 // 1-wide cells and dead-end mouths still engage) so no red rail forms at
 // the mouth and the mob walks straight through instead of parading ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   for (const s of [1, 2, 3]) {
     resetWorld("over");
@@ -3427,7 +3428,7 @@ console.log("PASS mouth-corner");
 // --- hole-oblique: oblique thin-hole approach. Wedged entries
 // convert to a hole-ward ride or slide free (failed latches deflect instead
 // of freezing); every attracted seed threads the hole ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   let crossed = 0, sawViolet = 0;
   for (let s = 1; s <= 8; s++) {
@@ -3477,7 +3478,7 @@ console.log("PASS hole-oblique");
 // wall — instead of grinding to the 15 s backstop and re-accepting forever,
 // the commit detours via the approach cell (same commit, still violet) and
 // pushes frontal, threading every seed quickly and wall-clean ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   for (let s = 1; s <= 4; s++) {
     resetWorld("over");
@@ -3514,7 +3515,7 @@ console.log("PASS violet-u-detour");
 
 // Shared fence/pool shape (seed-4 village geometry): the pen fence with
 // the pool 2 cells past it, forming a 2-wide slot on the pool side.
-function buildFencePool(animal = "pig") {
+function buildFencePool(animal) {
   resetWorld("over");
   clearEntryClaims();
   setDimension("over");
@@ -3543,7 +3544,7 @@ function buildFencePool(animal = "pig") {
 // destinations, wet en route — see strideTarget), so this rig allows
 // floating (never walls, never sinking) instead of the dry-strict
 // assertClean. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   // Floating is legal here: no wall penetration, no sinking, and any
   // above-ground tick stays near the ground/float band (a rail exit may
@@ -3611,7 +3612,7 @@ console.log("PASS gap-walk");
 // walk there crosses the fence ring — the reachability gate skips them, so
 // the mob never reads violet and never commits, on any seed. Locks the
 // far-side rejection behind the unified rule. ---
-for (const animal of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const animal of KINDS) {
 {
   for (let s = 1; s <= 8; s++) {
     buildFencePool(animal);

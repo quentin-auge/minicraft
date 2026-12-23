@@ -5,6 +5,7 @@
 // pool, and a deep-submerged start rising out. Three-free, node direct,
 // live voxels through assignNav + tickFarmMob (the move-parity rigs pin
 // the plan; this file pins the arrival).
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -21,7 +22,6 @@ const DT = 1 / 60;
 const CAPS = { walk: true, float: true };
 // Every rig below runs for all three farm kinds: heights from the kind
 // spec (H), dry windows from the spec, wet window always WET_STEP = 1.
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 const H_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).h;
 
 function makeMob(kind, x, y, z, { stepUp = null, maxDrop = null, rand = () => 0.5 } = {}) {

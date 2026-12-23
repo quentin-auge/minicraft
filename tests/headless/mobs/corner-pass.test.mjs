@@ -4,6 +4,7 @@
 // rides own their corners), never under violet/smooth/step/soak, never
 // into a peer past the brush budget, never over unsupported void, never
 // through a closed 1-wide.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { AIR, STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -15,7 +16,6 @@ import { outerCornerPass, makeStepOk } from "../../../src/mobs/step.js";
 const DT = 1 / 60;
 // Every rig below runs for all three farm kinds: heights from the kind
 // spec (H), dry windows from the spec, wet window always the global 1.
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 const H_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).h;
 
 function makeMob(kind, x, y, z, yaw, rand = null) {

@@ -2,6 +2,7 @@
 // body — player or mob. Thrown arcs (mega launch, grapple fling, fly exit)
 // are just initial velocities: no arming, no gates. Three-free rig on live
 // voxels, plus pure stepAir drills.
+import { KINDS } from "./kinds.mjs";
 import assert from 'node:assert/strict';
 import { STONE, WATER, MOON } from '../../../src/core/blocks.js';
 import { resetWorld, setDimension, setBlock, registerInfiniteDim } from '../../../src/core/store.js';
@@ -43,7 +44,6 @@ function buildFloor(x0, x1, z0, z1) {
   for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) setBlock(x, 0, z, STONE);
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 
 function makeMob(x, z, yaw = 0, kind = KIND) {

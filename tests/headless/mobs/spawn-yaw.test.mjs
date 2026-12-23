@@ -6,6 +6,7 @@
 // legal requested yaw exactly. Three-stub-bootstrapped (farm.js owns
 // meshes): plain `node` direct via the resolve hook registered before
 // the farm import.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { register } from "node:module";
 await import("../dom-stub.mjs");
@@ -24,7 +25,6 @@ const { LIVESTOCK_SPECS, specCircles } = await import("../../../src/mobs/livesto
 function fill(x0, y0, z0, x1, y1, z1, id) {
   for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) setBlock(x, y, z, id);
 }
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 
 // Every rig below resets the world (here, or in the short-trench rig),
 // so the whole suite runs per kind. The trench geometry is shared; the

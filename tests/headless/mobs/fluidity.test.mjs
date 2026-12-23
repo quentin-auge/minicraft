@@ -14,6 +14,7 @@
 //    (direct clearance arc, or lift-then-go when pressed under an overhang)
 //    with a lift-then-go arc that never cuts into the rim.
 //  - modes: mobMode labels, strongest owner first.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -51,7 +52,6 @@ function pin(mob, target) {
   mob.roam = { mode: "commit", heading: h, target, tgt: target, t: 0, span: 1e9, runT: 0 };
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 for (const KIND of KINDS) {
 
 // --- turn-curve -----------------------------------------------------------

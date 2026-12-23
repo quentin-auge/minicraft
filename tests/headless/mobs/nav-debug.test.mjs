@@ -7,6 +7,7 @@
 // on its liquid surface. Only the unconsumed tail (path.slice(nav.index))
 // draws, so walked cells disappear at the passage.
 // Three-free, `node` direct.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -20,11 +21,11 @@ import {
   navCellKind, navCellSpan, navCellPose, remainingNavCells, eachNavKind, navEntryRefY,
 } from "../../../src/mobs/nav-debug.js";
 
-function makeMob(x, y, z) {
-  const spec = LIVESTOCK_SPECS.pig;
+function makeMob(kind, x, y, z) {
+  const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
-    type: "pig", dim: "over", pos: { x, y, z }, vel: { y: 0 },
+    type: kind, dim: "over", pos: { x, y, z }, vel: { y: 0 },
     hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
     maxDrop: spec.drop ?? 1, alive: true, root: null,
     yaw: 0, yawTarget: 0, target: null, wanderT: 0,
@@ -177,6 +178,7 @@ assert.ok(nextNavCap(NAV_OVERLAY_MIN, NAV_OVERLAY_MIN + 1) > NAV_OVERLAY_MIN, "l
 assert.equal(nextNavCap(4, NAV_OVERLAY_MAX + 1), NAV_OVERLAY_MAX, "capped at max");
 console.log("PASS sizing");
 
+for (const KIND of KINDS) {
 // --- dry flight: cubes exactly on the drops -----------------------------
 {
   resetWorld("over");
@@ -186,7 +188,7 @@ console.log("PASS sizing");
     const h = x <= 0 ? 4 : x === 1 ? 3 : x === 2 ? 2 : 1;
     for (let y = 0; y < h; y++) setBlock(x, y, z, STONE);
   }
-  const mob = makeMob(0.5, 4, 0.5);
+  const mob = makeMob(KIND, 0.5, 4, 0.5);
   const p = planPath(mob, createTarget("block", { x: 6, y: 0, z: 0 }), { capabilities: { walk: true } });
   assert.ok(p, "stair: a path exists");
   assert.equal(p.moves3D, false);
@@ -212,7 +214,7 @@ console.log("PASS dry-flight");
     if (x >= 4 && x <= 8 && z >= 4 && z <= 8) setBlock(x, 1, z, WATER);
     else setBlock(x, 1, z, STONE);
   }
-  const mob = makeMob(2.5, 2, 6.5);
+  const mob = makeMob(KIND, 2.5, 2, 6.5);
   const p = planPath(mob, createTarget("block", { x: 10, y: 1, z: 6 }),
     { capabilities: { walk: true, float: true } });
   assert.ok(p, "pool: a route across the water exists");
@@ -267,7 +269,7 @@ console.log("PASS wet-legs");
     setBlock(x, 1, z, WATER);
     setBlock(x, 2, z, WATER);
   }
-  const mob = makeMob(2.5, 3, 6.5);
+  const mob = makeMob(KIND, 2.5, 3, 6.5);
   const p = planPath(mob, createTarget("block", { x: 12, y: 0, z: 6 }),
     { capabilities: { walk: true, float: true } });
   assert.ok(p, "cliff: a route across the water and off the cliff exists");
@@ -298,7 +300,7 @@ console.log("PASS fall-out");
   for (let x = 3; x <= 12; x++) for (let z = -2; z <= 4; z++) {
     setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE); setBlock(x, 3, z, STONE);
   } // platform top 4 east of x3; west ground top 1: a +3 riser
-  const mob = makeMob(0.5, 1, 1.5);
+  const mob = makeMob(KIND, 0.5, 1, 1.5);
   mob.stepUp = 3; mob.maxDrop = 4;
   const p = planPath(mob, createTarget("block", { x: 8, y: 3, z: 1 }), { capabilities: { walk: true } });
   assert.ok(p, "tall-jump: the +3 riser plans for a stepUp-3 mob");
@@ -306,7 +308,7 @@ console.log("PASS fall-out");
   const take = kinds.findIndex(([k], i) => k === "vol");
   assert.ok(take >= 0, "tall-jump: the takeoff reads vol");
   assert.deepEqual([kinds[take][2].lo, kinds[take][2].hi], [1, 4], "tall-jump: span is the whole riser");
-  const mob2 = makeMob(8.5, 4, 1.5);
+  const mob2 = makeMob(KIND, 8.5, 4, 1.5);
   mob2.stepUp = 3; mob2.maxDrop = 4;
   const p2 = planPath(mob2, createTarget("block", { x: 0, y: 0, z: 1 }), { capabilities: { walk: true } });
   assert.ok(p2, "tall-drop: the −3 fall plans within maxDrop 4");
@@ -328,7 +330,7 @@ console.log("PASS tall-dry");
     if (x === 5) for (let y = 1; y <= 5; y++) setBlock(x, y, z, WATER); // column, surface 6
     if (x >= 6) for (let y = 1; y <= 5; y++) setBlock(x, y, z, STONE); // east bank, top 6
   }
-  const mob = makeMob(2.5, 2, 3.5);
+  const mob = makeMob(KIND, 2.5, 2, 3.5);
   const p = planPath(mob, createTarget("block", { x: 9, y: 5, z: 3 }), { capabilities: { walk: true, float: true } });
   assert.ok(p, "column: a route over the column exists");
   const kinds = kindsOf(p.cells, p.moves3D);
@@ -340,7 +342,7 @@ console.log("PASS tall-dry");
   const exit = kinds.findIndex(([, c], i) => i > 0 && c.wet !== true && kinds.slice(0, i).some(([, pc]) => pc.wet === true) && c.x === 6);
   assert.ok(exit > 0 && kinds[exit][0] === "slab", "column: the shore hop out reads slab");
   // Deep-submerged start: the rise draws from the mob's real feet level.
-  const deep = makeMob(5.5, 2, 3.5);
+  const deep = makeMob(KIND, 5.5, 2, 3.5);
   const p2 = planPath(deep, createTarget("block", { x: 9, y: 5, z: 3 }), { capabilities: { walk: true, float: true } });
   assert.ok(p2 && p2.cells[0].wet, "column: the deep start plans from the ride stance");
   const kinds2 = kindsOf(p2.cells, p2.moves3D, deep.pos.y);
@@ -399,7 +401,7 @@ console.log("PASS terminal-cap-pure");
   assert.equal(wetTerminalCapY(createTarget("block", { x: 5, y: 5, z: 3 }), wetTerm), null,
     "capY: surface-level target (top == surface) never caps");
   // Live plan to the mid-column water block: capped kinds stop at 4.
-  const mob = makeMob(2.5, 2, 3.5);
+  const mob = makeMob(KIND, 2.5, 2, 3.5);
   const p = planPath(mob, waterTarget, { capabilities: { walk: true, float: true } });
   assert.ok(p && p.cells[p.cells.length - 1].wet === true, "capY: the plan ends wet in the column");
   const cap = wetTerminalCapY(waterTarget, p.cells[p.cells.length - 1]);
@@ -442,4 +444,5 @@ console.log("PASS terminal-cap");
 }
 console.log("PASS lidded-cube");
 
+}
 console.log("nav-debug.test.mjs: ALL PASS");

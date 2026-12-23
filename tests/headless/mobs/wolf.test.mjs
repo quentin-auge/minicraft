@@ -4,6 +4,7 @@
 // herded dimension (enterDimHerd: over, verified here on a generated
 // overworld). Three-stub-bootstrapped (farm.js owns the herd),
 // generated voxels: plain `node` direct.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { register } from "node:module";
 await import("../dom-stub.mjs");
@@ -48,7 +49,7 @@ enterDimHerd(scene, "over");
 const counts = {};
 for (const m of listFarmMobs()) if (m.dim === "over") counts[m.type] = (counts[m.type] ?? 0) + 1;
 console.log("herd counts (over, seed 9):", counts);
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   assert.ok(counts[kind] >= 85, `herd: ${kind} scattered ~100 (got ${counts[kind]})`);
   assert.ok(counts[kind] <= 104, `herd: ${kind} never exceeds the pen + scatter budget (got ${counts[kind]})`);
 }

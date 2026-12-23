@@ -18,6 +18,7 @@
 // on turns — refused takes U-turn, never a stranger wall) and only a
 // genuinely continuing 1-wide corridor hands over to the rail.
 // Blue = touch ride (wallFollow).
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { AIR, STONE, LOG, PORTAL, OBSIDIAN } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -47,7 +48,6 @@ function flat(x0, x1, z0, z1) {
   for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) setBlock(x, 0, z, STONE);
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 // Rig walls stay unclimbable for the loop kind: top beyond feet + dry
 // stepUp (pig/cow top 3, the original y1..2 walls; the cat steps 5).

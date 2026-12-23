@@ -2,6 +2,7 @@
 // only), node direct. Covers the shortest path, obstacle detours, the
 // 1-wide corridor shape, the walker's limits (no step up, at most
 // maxDrop down), the no-path refusal, and determinism.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -18,7 +19,6 @@ import { scanStep as scanStepParity, stairDiagonal } from "../../../src/mobs/sta
 const CAPS = { walk: true };
 const FEET = 1;
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 // Unclimbable wall top for the loop kind (floor tops sit at FEET=1):
 // beyond feet + dry stepUp (pig/cow top 3, the original 2-high walls).

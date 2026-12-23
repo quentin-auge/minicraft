@@ -7,6 +7,7 @@
 // rim above the surface refuses, entry drop into water two below the
 // bank refuses, one-below entry still rides).
 // Three-free, node direct, on live voxels through the real planner/mover.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -42,7 +43,7 @@ const dry = (x, y, z) => ({ x, y, z, wet: false, surface: null });
   assert.equal(LIVESTOCK_SPECS.pig.drop, 1, "pig: dry drop stays 1");
   assert.equal(LIVESTOCK_SPECS.cow.stepUp, 1, "cow: dry stepUp stays 1");
   assert.equal(WET_STEP, 1, "wet: the global wet window is 1");
-  for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+  for (const kind of KINDS) {
     assert.equal(wetStepUpOf({ type: kind }), 1, `wet: ${kind} wetStepUpOf is the global 1`);
     assert.equal(wetDropOf({ type: kind }), 1, `wet: ${kind} wetDropOf is the global 1`);
   }

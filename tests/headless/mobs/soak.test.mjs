@@ -3,6 +3,7 @@
 // (overworld, fitting crown) or dries (non-soaked).
 // Give-up stays pending and retries when the world opens; n >= 2 blocks
 // chain onto the cheapest owner tail; a broken base aborts.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { AIR, DIRT, STONE, WATER, LOG, LEAVES } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock, worldRevision } from "../../../src/core/store.js";
@@ -42,7 +43,6 @@ function fresh() {
   resetPines();
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 function makeMob(x, y, z, seed = 1, kind = KIND) {
   const spec = LIVESTOCK_SPECS[kind];

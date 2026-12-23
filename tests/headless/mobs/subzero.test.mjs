@@ -2,6 +2,7 @@
 // platforms below y = 0; in bounded dims the y = 0 floor still rules; in a
 // floorless void they keep falling (design, not a bug). Three-free rigs on
 // live voxels (store + step + mover only — no scene).
+import { KINDS } from "./kinds.mjs";
 import assert from 'node:assert/strict';
 import { STONE } from '../../../src/core/blocks.js';
 import {
@@ -14,8 +15,7 @@ import { clearEntryClaims } from '../../../src/mobs/entry.js';
 
 const DT = 1 / 60;
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
-function makeMob(x, y, z, yaw = 0, kind = "pig") {
+function makeMob(x, y, z, yaw = 0, kind) {
   const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {

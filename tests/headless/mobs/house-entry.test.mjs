@@ -9,6 +9,7 @@
 // Pinned rigs (always latch, never budget-expire): any quit is geometric.
 // The ride is erected with exitMouth at the real door mouth (kind-2 key
 // armed, so freshFromMouth holds exactly like a live thread-through).
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock } from "../../../src/core/store.js";
@@ -27,7 +28,7 @@ function scriptRand(vals) {
   return () => vals[(i++) % vals.length];
 }
 
-function makePinnedMob(x, y, z, yaw, kind = "pig") {
+function makePinnedMob(x, y, z, yaw, kind) {
   const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
@@ -48,7 +49,7 @@ function makePinnedMob(x, y, z, yaw, kind = "pig") {
 
 // Erect the kind-2 threading ride in house 0's 2-wide door, walk it out,
 // and require the ride to hold (blue, laned) well past the jambs.
-function runDoorThread(seed, postTicks, kind = "pig") {
+function runDoorThread(seed, postTicks, kind) {
   resetWorld("over");
   clearEntryClaims();
   setDimension("over");
@@ -91,7 +92,7 @@ function runDoorThread(seed, postTicks, kind = "pig") {
 // The jamb wedge quit ~30 ticks out; the surviving ride holds hundreds
 // (its far later release at a true wall end is ordinary budget-free
 // behavior, not a wedge — so the window stops at +120, past the jamb).
-for (const KIND of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) for (const seed of [99, 100, 21]) {
+for (const KIND of KINDS) for (const seed of [99, 100, 21]) {
   const trace = runDoorThread(seed, 200, KIND);
   for (const dt of [60, 120]) {
     assert.ok(trace[dt].blue, `house-entry ${KIND} seed${seed}: still blue +${dt} (quit)`);

@@ -3,6 +3,7 @@
 // displacement primitives (open roam, wall-follow, 1-wide, 2-wide) do
 // the walking. Rigs: open field, 1-wide L corridor, 2-wide doorway, and
 // the refusal (no path -> the mob keeps walking free).
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -32,7 +33,6 @@ const CAPS = { walk: true };
 // band the mover's plan veto holds: a ride that drifts further ends).
 const PATH_DEV = 0.85;
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 function makeMob(x, y, z, yaw = 0, type = KIND) {
   const spec = LIVESTOCK_SPECS[type];

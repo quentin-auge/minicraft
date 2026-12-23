@@ -5,6 +5,7 @@
 // refuses steps past the brush budget but walks shallow contact through
 // instead of stopping into a re-pick every tick; the separation pass stays
 // as a safety-net backstop. Headless rigs drive the real game tick.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -46,7 +47,6 @@ function mulberry32(a) {
   };
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 // Unclimbable fence top for the loop kind (pig/cow top 3, the original ring).
 const fenceTop = () => Math.max(3, FEET + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1);

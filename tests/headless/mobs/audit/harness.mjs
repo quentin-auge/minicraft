@@ -4,6 +4,7 @@
 // tick: stutter (stop-go hiccups, yaw wobble, back-and-forth jitter, snaps),
 // blocking (stuck, pacing, spinning episodes), collisions (wall and peer
 // penetration), mode transitions (matrix + flaps) and tick cost.
+import { KINDS } from "../kinds.mjs";
 import { registerMobType } from "../../../../src/mobs/registry.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../../src/mobs/livestock.js";
 import {
@@ -19,10 +20,11 @@ import { mobMode } from "../../../../src/mobs/modes.js";
 import { isStepCommit, stepBeforeTakeoff } from "../../../../src/mobs/stairs.js";
 import { onewideGhost } from "../../../../src/mobs/onewide.js";
 
-// Every LIVESTOCK_SPECS kind gets the harness stub registration
-// (capabilities only — makeFarmMob below builds the duck-typed body),
-// so a new farm kind rides the audit rigs with no harness edit.
-for (const kind of Object.keys(LIVESTOCK_SPECS)) {
+// Every eligible kind (the shared KINDS roster, tests/headless/mobs/kinds.mjs)
+// gets the harness stub registration (capabilities only — makeFarmMob
+// below builds the duck-typed body), so a new farm kind rides the
+// audit rigs with no harness edit.
+for (const kind of KINDS) {
   registerMobType({ key: kind, capabilities: { walk: true, float: true, grabbable: true } });
 }
 

@@ -5,6 +5,7 @@
 // the full tick. Plus the merged-quadruped mesh diet.
 // Three-stub-bootstrapped (farm.js owns meshes), real store voxels:
 // plain `node` direct.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { register } from "node:module";
 await import("../dom-stub.mjs");
@@ -80,7 +81,6 @@ for (const [label, mob] of LITE_OK) {
 // InstancedMesh per kind for the whole herd, legs one shared
 // InstancedMesh (4/mob); the debug tint rides setPaintTint (instance
 // color), not paintable meshes.
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 for (const KIND of KINDS) {
   clearFarmMobs();
   const mob = spawnQuadrupedAt(KIND, scene, 0.5, 0.5, 2, rand, "over");

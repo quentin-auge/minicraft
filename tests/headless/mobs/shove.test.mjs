@@ -3,6 +3,7 @@
 // fall — and never stay stuck. Unit exits plus the reported ride: a mob
 // standing on the soil rides the trunk, gets shoved off by the crown,
 // falls back to the ground.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { DIRT, STONE, LOG, LEAVES } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock } from "../../../src/core/store.js";
@@ -32,8 +33,7 @@ function fresh() {
   resetPines();
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
-function makeMob(x, y, z, seed = 1, kind = "pig") {
+function makeMob(x, y, z, seed = 1, kind) {
   const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {

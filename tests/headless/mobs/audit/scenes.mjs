@@ -2,6 +2,7 @@
 // Each scene builds voxels in the "over" store and returns its mobs (plus an
 // optional per-tick driver). Feet stand on top of the floor (floor y = 0 →
 // feet y = 1 unless stated).
+import { KINDS } from "../kinds.mjs";
 import { STONE, GRASS, WATER, LOG, AIR, FLOWER } from "../../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock } from "../../../../src/core/store.js";
 import { aabbIntersectsSolid, hasSupport, groundBelow, NO_EXPIRY } from "../../../../src/mobs/step.js";
@@ -10,6 +11,7 @@ import { worstPairPenAt, SEP_GAP } from "../../../../src/mobs/collide.js";
 import { assignNav, clearNav } from "../../../../src/mobs/nav.js";
 import { createTarget } from "../../../../src/mobs/targets.js";
 import { makeFarmMob, mulberry32 } from "./harness.mjs";
+import { LIVESTOCK_SPECS, specCircles } from "../../../../src/mobs/livestock.js";
 
 function fresh() {
   resetWorld("over");
@@ -30,12 +32,16 @@ function field(x0, z0, x1, z1, floorY = 0, fence = true) {
   for (let z = z0; z <= z1; z++) for (const x of [x0, x1]) fill(x, floorY + 1, z, x, floorY + 2, z, STONE);
 }
 
-// Free standing spot for a body (box + nose along yaw), supported.
+// Free standing spot for a body (box + nose along yaw), supported —
+// judged at the kind's own runtime dims (specCircles), never a
+// hardcoded tallest-body probe.
 function spotOk(kind, x, y, z, yaw, mobs) {
-  if (aabbIntersectsSolid(x, y, z, 0.34, 1.32)) return false;
-  const nx = x + Math.sin(yaw) * 0.8, nz = z + Math.cos(yaw) * 0.8;
-  if (aabbIntersectsSolid(nx, y, nz, 0.3, 1.32)) return false;
-  if (!hasSupport(x, y, z, 0.32)) return false;
+  const c = specCircles(LIVESTOCK_SPECS[kind]);
+  if (aabbIntersectsSolid(x, y, z, c.hw, c.h)) return false;
+  const reach = (c.nose?.along ?? c.hw) + (c.nose?.r ?? c.hw);
+  const nx = x + Math.sin(yaw) * reach * 0.65, nz = z + Math.cos(yaw) * reach * 0.65;
+  if (aabbIntersectsSolid(nx, y, nz, c.hw, c.h)) return false;
+  if (!hasSupport(x, y, z, c.hw)) return false;
   for (const m of mobs) if (Math.hypot(m.pos.x - x, m.pos.z - z) < 1.6 && Math.abs(m.pos.y - y) < 1.2) return false;
   return true;
 }
@@ -49,7 +55,7 @@ function scatter(n, cands, seed, mobs = []) {
     const x = c[0] + 0.2 + rnd() * 0.6, z = c[2] + 0.2 + rnd() * 0.6;
     const y = c[1];
     const yaw = rnd() * Math.PI * 2;
-    const kind = ["pig", "cow", "cat", "wolf"][mobs.length % 3];
+    const kind = KINDS[mobs.length % KINDS.length];
     if (!spotOk(kind, x, y, z, yaw, mobs)) continue;
     mobs.push(makeFarmMob(kind, x, y, z, yaw, seed * 101 + mobs.length));
   }
@@ -105,7 +111,7 @@ export function placeOnShape(cells, ox, oz, n, seed, mobs = []) {
     used.push(i);
     const [x, z] = cells[i], nb = cells[i + 1] ?? cells[i - 1];
     const yaw = Math.atan2(nb[0] - x, nb[1] - z) + (rnd() < 0.5 ? Math.PI : 0);
-    mobs.push(makeFarmMob(["pig", "cow", "cat", "wolf"][mobs.length % 3], ox + x + 0.5, 1, oz + z + 0.5, yaw, seed * 101 + mobs.length));
+    mobs.push(makeFarmMob(KINDS[mobs.length % KINDS.length], ox + x + 0.5, 1, oz + z + 0.5, yaw, seed * 101 + mobs.length));
   }
   return mobs;
 }
@@ -129,7 +135,7 @@ function liddedColumn({ lid = null, pillar = null, pillarTop = 10, n = 16 }) {
     for (let k = 0; k < n; k++) {
       const west = k % 2 === 0;
       const z = -2 + rnd() * 6, x = west ? -3 - rnd() * 7 : 5 + rnd() * 7;
-      mobs.push(makeFarmMob(["pig", "cow", "cat", "wolf"][k % 3], x, 1, z, west ? Math.PI / 2 : -Math.PI / 2, seed * 100 + k));
+      mobs.push(makeFarmMob(KINDS[k % KINDS.length], x, 1, z, west ? Math.PI / 2 : -Math.PI / 2, seed * 100 + k));
       goals.push(goalFor(west));
     }
     let crossings = 0, perchTicks = 0, rimHangTicks = 0, intersectTicks = 0, intersectMax = 0;
@@ -468,7 +474,7 @@ export const SCENES = [
         carveShape(cross(arm), ox, oz);
         for (let k = 0; k < n; k++) {
           const [dx, dz] = arms[k];
-          mobs.push(makeFarmMob(["pig", "cow", "cat", "wolf"][mobs.length % 3], ox + arm * dx + 0.5, 1, oz + arm * dz + 0.5,
+          mobs.push(makeFarmMob(KINDS[mobs.length % KINDS.length], ox + arm * dx + 0.5, 1, oz + arm * dz + 0.5,
             Math.atan2(-dx, -dz), seed * 100 + mobs.length));
         }
       }
@@ -503,7 +509,7 @@ export const SCENES = [
       }
       const spots = [[-5.5, -5.5, Math.PI / 4], [5.5, 5.5, -3 * Math.PI / 4], [-4.5, 3.5, -Math.PI / 4], [3.5, -4.5, 3 * Math.PI / 4], [-0.5, -0.5, Math.PI / 4], [0.5, 0.5, -3 * Math.PI / 4]];
       const mobs = spots.map(([x, z, yaw], i) => {
-        const m = makeFarmMob(["pig", "cow", "cat", "wolf"][i % 3], x, 2, z, yaw, seed * 100 + i);
+        const m = makeFarmMob(KINDS[i % KINDS.length], x, 2, z, yaw, seed * 100 + i);
         m.target = null; m.wanderT = NO_EXPIRY;
         return m;
       });

@@ -6,6 +6,7 @@
 // yaw-hunting) at whatever height the stance fraction landed past the
 // epsilon. The step level reads are stance-quantized now: the same local
 // geometry decides identically at any height.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE, AIR } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -28,8 +29,7 @@ function mulberry32(a) {
   };
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
-function makeMob(x, y, z, yaw, rand, kind = "pig") {
+function makeMob(x, y, z, yaw, rand, kind) {
   const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {

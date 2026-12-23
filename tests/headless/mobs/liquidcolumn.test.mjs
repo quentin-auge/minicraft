@@ -4,6 +4,7 @@
 // and shallow-bank rules stay untouched (see float.test.mjs and
 // transitions.test.mjs): the column only arms on tall liquid standing
 // above the shared entry window.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { AIR, STONE, WATER, LAVA } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock } from "../../../src/core/store.js";
@@ -25,7 +26,6 @@ const DT = 1 / 60;
 // Every rig below runs for all three farm kinds: heights from the kind
 // spec (H), half-widths (HW_OF), dry windows from the spec, wet window
 // always the global 1.
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 const H_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).h;
 const HW_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).hw;
 
@@ -1869,7 +1869,7 @@ for (const kind of KINDS) {
     const goalFor = (east) => ({ x: east ? 13.5 : -2.5, z: 4 + rnd() * 4 });
     for (let k = 0; k < 12; k++) {
       const west = k % 2 === 0;
-      const m = makeMob(k % 3 === 0 ? "cow" : "pig", west ? 0.5 - (k >> 1) * 0.6 : 11.5 + (k >> 1) * 0.6, 1,
+      const m = makeMob(KINDS[k % KINDS.length], west ? 0.5 - (k >> 1) * 0.6 : 11.5 + (k >> 1) * 0.6, 1,
         3 + ((k * 7) % 6), west ? Math.PI / 2 : -Math.PI / 2, { rand: mulberry32(100 + k) });
       m._peerIdx = k;
       list.push(m);

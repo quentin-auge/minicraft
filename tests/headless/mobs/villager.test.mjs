@@ -7,6 +7,7 @@
 // tints, and lite traversal (1-riser climb, baby under a 1-high
 // slab). Three-stub-bootstrapped (farm.js owns meshes), real store
 // voxels: plain `node` direct.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { register } from "node:module";
 await import("../dom-stub.mjs");
@@ -81,7 +82,7 @@ assert.equal(centerHeadroom(24.5, 2, 0.5, 0.98), true, "fit: baby headroom 1-hig
 // the raw scan aliases ceilings as ground, which refused the baby
 // (stepUp 1) every tunnel cell while the cat's stepUp-5 window waved
 // it through. Footing stays legal for the baby at the same spot.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   const s = LIVESTOCK_SPECS[kind];
   const probe = { h: s.h, hw: s.hw, stepUp: s.stepUp ?? 0, maxDrop: s.drop ?? 1, nose: specCircles(s).nose };
   assert.equal(windowGroundAt(probe, 24.5, 0.5, 2), 2, `window: ${kind} reads the tunnel floor, not the slab top`);

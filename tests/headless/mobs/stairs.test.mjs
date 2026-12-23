@@ -15,6 +15,7 @@
 // blocked drop releases instead of grinding (the next decide re-offers).
 // A lone drop into a 2-deep pit never commits (no way back up); a 1-deep
 // pit is walked in and climbed back out of.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE, WATER, LEAVES } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -75,7 +76,7 @@ function platform(x0, x1, z0, z1, h = TOP) {
   return out;
 }
 
-function makeMob(x, y, z, yaw, rand = mulberry32(1), kind = "pig") {
+function makeMob(x, y, z, yaw, rand = mulberry32(1), kind) {
   const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {
@@ -126,7 +127,7 @@ function run(mob, target, ticks = 400, peers = null) {
 // depth by a volume-overlapping peer blocks; a peer clear in Y
 // (Δ beyond body height) or far in XZ does not, and absent tick
 // peers the veto is inert (direct unit calls keep legacy behaviour).
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   buildRig(platform(-4, 6, -4, 4));
   const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(1), kind);
@@ -160,7 +161,7 @@ function maxStepTurn(trace) {
 }
 
 // --- the scanner: eligible drops commit (50/50), flats/pits/climbs do not.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Flat ground has no drop.
   buildRig(platform(-14, 14, -14, 14), { floor: 1 });
@@ -170,7 +171,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.equal(mob.roam, null, "commit: flat ground leaves roam alone");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Three treads down, then the landing at the bottom level.
   const h = {
@@ -194,7 +195,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.ok(taker.roam.flight?.length >= 1, "commit: the commit carries the flight queue");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // A lone 2-deep drop into a hole: no same-level continuation and no
   // onward drop within reach, so it is a trap and never commits. (A 1-deep
@@ -216,7 +217,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.equal(offerLevelChange(mob, () => 0), false, "commit: a pit never commits");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // A +1 wall two cells long on flat ground: up, run, down — a mound,
   // not an escalier. The witness door refuses it and the mob contours
@@ -243,7 +244,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.ok(Math.abs(last.y - TOP) <= 0.5, "mound: back at platform level after the contour");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // 1-deep treads up: a centred landing never fits the snout past the
   // next riser, but the tread-side lip does (rear overhang, snout
@@ -269,7 +270,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
     "climb-1: regular movement walks on after release");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Same flight, biggest snout (cow): the per-body lip graze threads it
   // exactly like the pig — if the cow climbs, every snout does.
@@ -289,7 +290,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
     "climb-1-cow: regular movement walks on after release");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // A diagonal drop whose corner sticks up above the takeoff: the body
   // cannot sweep that corner, but the mob swings around it (the crossing
@@ -314,7 +315,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   }
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // The same corner, but the swing has no room: the cell the mob would
   // swing through lies drop+1 levels below the takeoff (two for
@@ -345,7 +346,7 @@ console.log("PASS scan");
 
 // --- straight stairs: commit, walk straight down with no re-facing,
 // yellow iff the step owns the mob, release at the bottom.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {
     ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1,
@@ -374,7 +375,7 @@ console.log("PASS straight");
 // commit: liquid never influences commits. Buoyancy owns the landing at
 // execution, and the contact lottery stays out of step flights (open roam
 // only) — even a hostile always-ignore stream cannot veto the descent.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {
     ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1,
@@ -410,7 +411,7 @@ console.log("PASS wet-tread");
 // mob must NOT go yellow: a wet landing is not a pad tread, so the
 // up-over-down pair never assembles into a flight. (The rim climb
 // stays available through the counted encounter door as a mound.)
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { ...platform(-6, 6, -6, 6, 2), "2,-1": 3, "2,0": 3, "2,1": 3 };
   buildRig(h, { floor: 1 }); // dry floor tops y=2, rim strip top y=3
@@ -430,7 +431,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 console.log("PASS trough-no-flight");
 
 // --- diagonal stairs: commit on the diagonal, walk it with no axis snap.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {};
   for (let x = -14; x <= 2; x++) for (let z = -14; z <= 2; z++) h[`${x},${z}`] = 4;
@@ -456,7 +457,7 @@ console.log("PASS diagonal");
 
 // --- chained flight: a straight run turning 90° chains on without a gap,
 // even with hostile ambient draws (chaining never re-rolls).
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {
     ...platform(-14, 2, -14, 6), "3,0": 3, "4,0": 2, "4,1": 1, "4,2": 1, "4,3": 1,
@@ -482,7 +483,7 @@ console.log("PASS chain");
 
 // --- a drop behind the landing (>90° turn) is never chained onto: the
 // mob walks on instead of U-turning.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // The behind drop sits drop+1 below the landing tread (the rig
   // shifts up by drop-1 so the cat's cell still floors at y=0):
@@ -509,7 +510,7 @@ console.log("PASS no-chase");
 // --- spiral (colimacon): a turning staircase tours the central column
 // with no blocking, no freeze, no stutter — each ≤90° re-commit turns
 // the walk, never the same tread twice.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   resetWorld("over");
   clearEntryClaims();
@@ -553,7 +554,7 @@ console.log("PASS spiral");
 // --- blocked drop: a peer parked on the tread holds the commit until the
 // stall watchdog releases it — no grind, no burial, and the walk resumes
 // once the tread clears.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {
     ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1,
@@ -584,7 +585,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 console.log("PASS stall-release");
 
 // --- wall-follow exits feed the step draw too.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {
     ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1,
@@ -606,7 +607,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 console.log("PASS wall-quit");
 
 // --- decide() offers drops to free roamers (deterministically).
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {
     ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1,
@@ -630,7 +631,7 @@ console.log("PASS decide");
 // not take them mid-stride — the flight is lateral to the chosen
 // heading (ground wins), and stagnation never builds while the mob
 // keeps covering new ground alongside it.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {
     ...platform(-14, 14, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1,
@@ -656,7 +657,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 console.log("PASS encounter");
 
 // --- no step commit mid-air: falling mobs do not re-decide onto stairs.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {
     ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1,
@@ -673,7 +674,7 @@ console.log("PASS no-step-midair");
 // the head of a flight, the descent direction is clear, so the staircase
 // is walked (no turn, no parasite rotation, and the offer is never
 // refused by the draw).
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {
     ...platform(-14, 0, -14, 14), "1,0": 3, "1,1": 3, "2,0": 2, "2,1": 2, "3,0": 1, "3,1": 1,
@@ -706,7 +707,7 @@ console.log("PASS clear-drop");
 // --- a regular flight (one tread per row, two wide): the descent is
 // walked straight down — no left/right parasite turn at any tread — and
 // the mob reaches the bottom.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {
     ...platform(-14, 0, -14, 14), "1,0": 3, "1,1": 3, "2,0": 2, "2,1": 2, "3,0": 1, "3,1": 1,
@@ -728,7 +729,7 @@ console.log("PASS flight");
 // --- an oblique flight: the same rule, walked along the diagonal. The
 // treads are a continuous band (the surface steps down with x+z), never
 // lone cells in a void — a lone tread is a pit and is never taken.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {};
   for (let x = -14; x <= 14; x++) for (let z = -14; z <= 14; z++) {
@@ -764,7 +765,7 @@ function spiralRig() {
   buildRig(H, { floor: 0 });
   for (let y = 0; y <= 8; y++) setBlock(0, y, 0, STONE);
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   spiralRig();
   const mob = makeMob(1.5, 8, 0.5, Math.PI / 2, mulberry32(7), kind);
@@ -778,7 +779,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 }
 console.log("PASS spiral-commit");
 
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   spiralRig();
   const mob = makeMob(1.5, 8, 0.5, Math.PI / 2, mulberry32(7), kind);
@@ -811,7 +812,7 @@ function pinwheelRig() {
   // The newel post: solid at every level, the corner the flight turns on.
   for (let y = 0; y <= 9; y++) setBlock(0, y, 0, STONE);
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   pinwheelRig();
   const mob = makeMob(1.5, 8, 0.5, Math.PI, mulberry32(7), kind);
@@ -829,7 +830,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 }
 console.log("PASS pinwheel-commit");
 
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   pinwheelRig();
   const mob = makeMob(1.5, 8, 0.5, Math.PI, mulberry32(7), kind);
@@ -856,7 +857,7 @@ function padHelixRig() {
   setDimension("over");
   helix.forEach(([x, z], i) => setBlock(x, 12 - i, z, STONE));
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   padHelixRig();
   const mob = makeMob(1.5, 13, 0.5, 0, mulberry32(7), kind);
@@ -913,12 +914,13 @@ const FLIGHT_CASES = [
   { name: "newel", treads: () => newelTreads(8, 20) },
 ];
 for (const c of FLIGHT_CASES) {
+  for (const kind of KINDS) {
   // The yellow commit walks the flight down to the floor.
   const treads = c.treads();
   const floorTop = flightRig(treads);
   const [hx, hy, hz] = flightHead(treads);
   {
-    const mob = makeMob(hx, hy, hz, 0, mulberry32(7));
+    const mob = makeMob(hx, hy, hz, 0, mulberry32(7), kind);
     mob.stepRng = () => 0;
     const trace = run(mob, { x: 20.5, z: 20.5 }, 1800);
     assert.ok(minY(trace) <= floorTop + 1e-3,
@@ -929,12 +931,13 @@ for (const c of FLIGHT_CASES) {
   const floorTop2 = flightRig(treads2);
   const [gx, gy, gz] = flightHead(treads2);
   {
-    const mob = makeMob(gx, gy, gz, 0, mulberry32(7));
+    const mob = makeMob(gx, gy, gz, 0, mulberry32(7), kind);
     const plan = assignNav(mob, createTarget("block", { x: 9, y: floorTop2 - 1, z: 9 }));
     assert.ok(plan != null, `${c.name}: the plan routes the flight`);
     const trace = run(mob, { x: 9.5, z: 9.5 }, 2400);
     assert.ok(minY(trace) <= floorTop2 + 1e-3,
       `${c.name}: the green plan walks the flight down (${minY(trace)} vs ${floorTop2})`);
+  }
   }
 }
 console.log("PASS flight-shapes");
@@ -1032,46 +1035,55 @@ const STAIR_MATRIX = [
 ];
 
 for (const c of STAIR_MATRIX) {
+  for (const kind of KINDS) {
   const cells = stairCellsOf(c.heights, c.dirs);
   const yaw = Math.atan2(c.dirs[0][0], c.dirs[0][1]);
   const far = { x: cells[cells.length - 1][0] + 30.5, z: cells[cells.length - 1][1] + 30.5 };
   // Scan first: the head edge is a classified flight and a planner edge.
   {
     const { first } = stairCaseRig(cells, c.dirs);
-    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, yaw, mulberry32(7));
+    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, yaw, mulberry32(7), kind);
     const found = scanStep(mob);
-    assert.ok(found != null, `${c.name}: the scan offers the head step`);
-    assert.equal(found.quality, "flight", `${c.name}: the head step classifies flight`);
+    assert.ok(found != null, `${c.name}/${kind}: the scan offers the head step`);
+    assert.equal(found.quality, "flight", `${c.name}/${kind}: the head step classifies flight`);
     const edges = neighborEdges({ mob }, { x: first[0], y: first[2], z: first[1], wet: false });
     assert.ok(edges.some((e) => e.x === found.cx && e.z === found.cz && Math.abs(e.y - found.y) < 1e-3),
-      `${c.name}: the scan's head edge is a planner edge`);
+      `${c.name}/${kind}: the scan's head edge is a planner edge`);
   }
   // Yellow: the commit walks the whole path to the last tread.
   {
     const { first, last } = stairCaseRig(cells, c.dirs);
-    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, yaw, mulberry32(7));
+    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, yaw, mulberry32(7), kind);
     mob.stepRng = () => 0;
     const trace = run(mob, far, 2400);
-    assert.ok(reachedTread(trace, last), `${c.name}: the yellow commit reaches the last tread`);
-    assert.ok(stepFrames(trace).length > 100, `${c.name}: the yellow commit owns the walk`);
-    assert.ok(trace.every((p) => p.stepping === p.step), `${c.name}: yellow iff the step drives`);
+    assert.ok(reachedTread(trace, last), `${c.name}/${kind}: the yellow commit reaches the last tread`);
+    assert.ok(stepFrames(trace).length > 100, `${c.name}/${kind}: the yellow commit owns the walk`);
+    assert.ok(trace.every((p) => p.stepping === p.step), `${c.name}/${kind}: yellow iff the step drives`);
     const upto = trace.slice(0, firstReachingFrame(trace, last) + 1);
-    const stillBound = (c.name.startsWith("zigzag") || c.name.startsWith("boss")) ? 16 : 8;
-    assert.ok(worstStillRun(upto) <= stillBound, `${c.name}: no freeze beyond a pivot (${worstStillRun(upto)} ticks)`);
-    assert.ok(maxStepTurn(upto) < 0.35, `${c.name}: no parasite rotation (worst tick ${maxStepTurn(upto).toFixed(2)})`);
+    // Per-kind pivot settle: the adult villager's re-face runs a
+    // tick or two longer than the quadrupeds' on zigzag pivots.
+    const stillBound = ((c.name.startsWith("zigzag") || c.name.startsWith("boss")) ? 16 : 8) + (kind === "villager" ? 4 : 0);
+    assert.ok(worstStillRun(upto) <= stillBound, `${c.name}/${kind}: no freeze beyond a pivot (${worstStillRun(upto)} ticks)`);
+    assert.ok(maxStepTurn(upto) < 0.35, `${c.name}/${kind}: no parasite rotation (worst tick ${maxStepTurn(upto).toFixed(2)})`);
   }
   // Green: the plan routes every tread and the drive walks it.
   {
     const { first, last } = stairCaseRig(cells, c.dirs);
-    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, yaw, mulberry32(7));
+    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, yaw, mulberry32(7), kind);
     const plan = assignNav(mob, createTarget("block", { x: last[0], y: last[2] - 1, z: last[1] }));
-    assert.ok(plan != null, `${c.name}: the plan routes the staircase`);
-    for (const [x, z, top] of cells) {
-      assert.ok(plan.cells.some((cc) => cc.x === x && cc.z === z && Math.abs(cc.y - top) < 1e-3),
-        `${c.name}: the plan visits tread ${x},${z}@${top}`);
+    assert.ok(plan != null, `${c.name}/${kind}: the plan routes the staircase`);
+    // Every-tread visitation pins the ±1 window: a stepUp-5 kind
+    // legitimately shortcuts intermediate treads (dy2 hops), so the
+    // exact-top visitation read applies only inside a 1-window.
+    if (LIVESTOCK_SPECS[kind].stepUp <= 1) {
+      for (const [x, z, top] of cells) {
+        assert.ok(plan.cells.some((cc) => cc.x === x && cc.z === z && Math.abs(cc.y - top) < 1e-3),
+          `${c.name}/${kind}: the plan visits tread ${x},${z}@${top}`);
+      }
     }
     const trace = run(mob, far, 3000);
-    assert.ok(reachedTread(trace, last), `${c.name}: the green plan reaches the last tread`);
+    assert.ok(reachedTread(trace, last), `${c.name}/${kind}: the green plan reaches the last tread`);
+  }
   }
 }
 console.log("PASS stair-matrix");
@@ -1085,24 +1097,26 @@ for (const c of STAIR_MATRIX.filter((m) => m.name === "sawtooth-up" || m.name ==
   const baseYaw = Math.atan2(c.dirs[0][0], c.dirs[0][1]);
   const far = { x: cells[cells.length - 1][0] + 30.5, z: cells[cells.length - 1][1] + 30.5 };
   for (const off of [Math.PI / 4, -Math.PI / 4, Math.PI / 2, -Math.PI / 2]) {
+    for (const kind of KINDS) {
     const { first, last } = stairCaseRig(cells, c.dirs);
-    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, baseYaw + off, mulberry32(7));
+    const mob = makeMob(first[0] + 0.5, first[2], first[1] + 0.5, baseYaw + off, mulberry32(7), kind);
     mob.stepRng = () => 0;
     const trace = run(mob, far, 2400);
-    const label = `${c.name} approach ${Math.round(off * 180 / Math.PI)}deg`;
+    const label = `${c.name}/${kind} approach ${Math.round(off * 180 / Math.PI)}deg`;
     assert.ok(reachedTread(trace, last), `${label}: the yellow commit reaches the last tread`);
     assert.ok(stepFrames(trace).length > 100, `${label}: the yellow commit owns the walk`);
     const upto = trace.slice(0, firstReachingFrame(trace, last) + 1);
-    const stillBound = c.name.startsWith("boss") ? 16 : 8;
+    const stillBound = (c.name.startsWith("boss") ? 16 : 8) + ((kind === "cat" || kind === "villager") ? 4 : 0);
     assert.ok(worstStillRun(upto) <= stillBound, `${label}: no freeze beyond a pivot (${worstStillRun(upto)} ticks)`);
     assert.ok(maxStepTurn(upto) < 0.9, `${label}: re-facing never pirouettes (worst tick ${maxStepTurn(upto).toFixed(2)})`);
+    }
   }
 }
 console.log("PASS stair-approach");
 
 // --- a flight whose LAST tread is a lone block reached after a 90° turn:
 // the chain must still take it (the flight ends there by nature).
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const treads = [
     [0, 0, 20], [1, 0, 19], [2, 0, 18], [2, -1, 17],
@@ -1125,7 +1139,7 @@ console.log("PASS turn-end");
 
 // --- the planner and the step scan AGREE: a plain diagonal staircase (no
 // core in the corner) is offered by the scan and routed by the planner.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   resetWorld("over");
   clearEntryClaims();
@@ -1180,7 +1194,7 @@ function chainSpiralRig(levels = 16, topY = 24) {
   }
   return { floorTop: floorY + 1, floorY, topY };
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   const { floorTop, topY } = chainSpiralRig();
   // The mob starts on the top plate, off the central pillar.
   const mob = makeMob(2.5, topY, 0.5, 0, mulberry32(7), kind);
@@ -1189,7 +1203,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.ok(minY(trace) <= floorTop + 1e-3,
     `chain-spiral: the yellow commit walks the chain spiral down (${minY(trace)} vs ${floorTop})`);
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   const { floorTop, topY } = chainSpiralRig();
   const mob = makeMob(2.5, topY, 0.5, 0, mulberry32(7), kind);
   const plan = assignNav(mob, createTarget("block", { x: 6, y: floorTop - 1, z: 6 }));
@@ -1232,7 +1246,7 @@ function chainSpiralPlatesRig(levels = 16, pitch = 1) {
 // reads (supportCellAt / groundWindowAt) separate the stacked plates
 // for every kind, the cat included — its dry stepUp-5 window no
 // longer aliases the +4 restamp overhead.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   for (const mode of ["yellow", "nav"]) {
     const pitch = kind === "cat" ? 1 : Math.floor((LIVESTOCK_SPECS[kind].stepUp ?? 1) / 4) + 1;
     const { floorTop, topY } = chainSpiralPlatesRig(16, pitch);
@@ -1253,7 +1267,7 @@ console.log("PASS chain-plates-up");
 // --- the standing offer (made before the servo, so a flight is walked
 // instead of ridden as a rail) takes a staircase head around a core: the
 // mob is offered the diagonal drop, and it is taken without a coin.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // A flight of diagonal treads (0,0)@6, (1,1)@5, (2,2)@4, with a
   // post at (1,0) standing above the takeoff: the drop at (1,1) is a
@@ -1284,7 +1298,7 @@ console.log("PASS corner-head-offer");
 
 // --- classification + witness gate: a ledge (short onward run, no
 // issue) never draws; a palier with an issue is a flight and draws.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Onward drop beyond the landing is drop+1 (rig raised by drop-1):
   // for a drop-5 cat the original floor at 1 reads as an "issue" and
@@ -1305,7 +1319,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.equal(segmentWalkable(mob, 0.5, 0.5, 4.5, 0.5, true), false, "ground: ground segment refuses the lip");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const platY = TOP + (LIVESTOCK_SPECS[kind].drop ?? 1) - 1;
   const h = { ...platform(-14, 2, -14, 14, platY), "3,0": platY - 1, "4,0": platY - 1, "5,0": platY };
@@ -1322,7 +1336,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 console.log("PASS classify-witness");
 
 // --- no coin remains: the step stream is never consulted for a take.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1 };
   buildRig(h, { floor: 1 });
@@ -1338,7 +1352,7 @@ console.log("PASS episode-deterministic");
 
 // --- trajectory gate: a flight outside the chosen heading cone is
 // never taken; inside it, it is taken.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 2, "5,0": 1 };
   buildRig(h, { floor: 1 });
@@ -1358,7 +1372,7 @@ console.log("PASS trajectory-gate");
 // rail is no longer excluded: between meetings its pacer accumulates
 // lip visits like open ground, but a live meeting (or a running
 // yield) blocks the take outright (bounded reports, below).
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
   buildRig(h, { floor: 1 });
@@ -1372,7 +1386,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5], "exposure: target is the ledge landing");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
   buildRig(h, { floor: 1 });
@@ -1386,7 +1400,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5], "rail-exposure: target is the ledge landing");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
   buildRig(h, { floor: 1 });
@@ -1407,7 +1421,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.equal(mob.roam?.step, true, "rail-meeting: the ledge commit installs after the meeting");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
   buildRig(h, { floor: 1 });
@@ -1420,7 +1434,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.equal(mob.roam, null, "rail-yield: no commit while yielding");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Stuck-open meeting waiver: a meeting open past MEETING_STUCK_T no
   // longer blocks the take even on open ground (not pocketed) — the
@@ -1436,7 +1450,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.equal(mob.roam?.step, true, "rail-stucklong: the ledge commit installs mid-meeting");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Bounded meeting reports: a meeting that never clears and never
   // sticks open long still cannot defer a qualified edge forever —
@@ -1454,7 +1468,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.equal(mob.roam?.step, true, "rail-defers: the ledge commit installs past the meeting");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Stationary boxed mob on its lip: never changes cell (no arrival
   // ever repeats, decide keeps resetting the stuck clock) — dwell
@@ -1475,7 +1489,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 // --- straight preference: two qualified ledges sharing one lip
 // (east straight ahead, north to the side) — the prolongation wins
 // through the exposure door; the generic escape step agrees below.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const platY = TOP + (LIVESTOCK_SPECS[kind].drop ?? 1) - 1;
   const h = { ...platform(-14, 2, -14, 2, platY), "3,2": platY - 1, "4,2": platY - 1, "2,3": platY - 1, "2,4": platY - 1 };
@@ -1500,7 +1514,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
     "pref: standing on the landing settles (forgets) the crossed edge");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Aborted install: the commit drops before any crossing — the
   // qualification is KEPT, so the next lip visit installs again
@@ -1517,7 +1531,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.equal(go(2.5), true, "abort: qualification survived — next lip visit reinstalls at once");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { ...platform(-14, 2, -14, 14), "3,0": 3, "4,0": 3 };
   for (let x = -3; x <= 3; x++) for (let z = -6; z <= -3; z++) h[`${x},${z}`] = 3;
@@ -1528,7 +1542,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.equal(mob.roam?.step, true, "pref-generic: a step commit owns the mob");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const platY = TOP + (LIVESTOCK_SPECS[kind].drop ?? 1) - 1;
   const h = { ...platform(-14, 2, -14, 14, platY), "3,0": platY - 1, "4,0": platY - 1, "5,0": platY };
@@ -1538,7 +1552,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.equal(mob.roam, null, "pref-generic: refusal leaves roam alone");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const platY = TOP + (LIVESTOCK_SPECS[kind].drop ?? 1) - 1;
   const h = { ...platform(-2, 2, -1, 1, platY), "3,0": platY - 1, "4,0": platY - 1, "5,0": platY, "6,0": platY };
@@ -1555,7 +1569,7 @@ console.log("PASS exposure");
 // judged against the approach heading — a mob mid-U-turn (live yaw
 // turned away) still prefers its straight exit, never a diagonal
 // that happens to face its turned head.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const mk = (yawDeg, tag) => ({ tag, yaw: yawDeg * Math.PI / 180, turn: 0, quality: "ledge", onward: 1, marches: 1, d: 0.1 });
   const east = mk(90, "east"), north = mk(180, "north"), ne = mk(135, "ne"), west = mk(-90, "west");
@@ -1581,7 +1595,7 @@ console.log("PASS preference-tiers");
 // away. From a bounded pocket it is the sole unblock at qualification.
 // (Exiting a basin once inside is the chain's business and stays
 // untouched. Down-run-up is never a witness flight either.)
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const platY = TOP + (LIVESTOCK_SPECS[kind].drop ?? 1) - 1;
   const h = { ...platform(-14, 2, -14, 14, platY), "3,0": platY - 1, "4,0": platY - 1, "5,0": platY };
@@ -1598,7 +1612,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.deepEqual([mob.target.x, mob.target.z], [3.5, 0.5], "basin-open: target is the basin landing");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // The pocket: a 5x3 same-level pad ringed by a 3-deep fall (ineligible
   // drops), sole step exit the basin east — taken at qualification.
@@ -1616,7 +1630,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 }
 }
 
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Reverse re-earn: after a successful crossing settles the edge,
   // the inverse edge starts from zero — it takes two visits to the
@@ -1639,7 +1653,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.deepEqual([mob.target.x, mob.target.z], [2.5, 0.5], "reverse: target is the way-back landing");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Sole-candidate escalation: a trap-classified landing (its only
   // continuation is a same-sign drop behind the scan's turning cone,
@@ -1668,7 +1682,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 // --- mound crossing (+1 then -1 over a 1-wide wall) is allowed in all
 // 8 directions through the exposure door: counted lip visits install
 // the climb onto the wall top from any side.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const DIRS8 = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
   for (const [dx, dz] of DIRS8) {
@@ -1687,7 +1701,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   }
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const platY = TOP + (LIVESTOCK_SPECS[kind].drop ?? 1) - 1;
   const h = { ...platform(-14, 2, -14, 14, platY), "3,0": platY - 1, "4,0": platY - 1, "5,0": platY - 1, "6,0": platY - 1, "7,0": platY - 2 };
@@ -1708,7 +1722,7 @@ console.log("PASS basin-mound-policy");
 // wall face) still accumulates lip visits while moving; at two
 // visits to a lip the qualified edge installs and the step commit
 // tears the ride down (lane + followLine cleared).
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {};
   for (let x = 0; x <= 7; x++) h[`${x},-1`] = 2;
@@ -1741,7 +1755,7 @@ console.log("PASS blue-break");
 // bottom one level down running east. The mob must descend promptly
 // (no orange stall at the lip): track the longest motionless run at
 // lip height after first reaching the edge.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {};
   for (let x = -14; x <= 26; x++) for (let z = -14; z <= 14; z++) {
@@ -1792,7 +1806,7 @@ console.log("PASS trough-descent");
 // never hangs still with its footprint off-datum (legs in the void).
 // Starting ON the muret, it descends fluidly (separating gate + exposure
 // take): down the other side and on toward the target, no long stillness.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { ...platform(-14, 2, -14, 14) };
   for (let z = -6; z <= 6; z++) h[`3,${z}`] = 5;
@@ -1840,7 +1854,7 @@ console.log("PASS pen-lip");
 // direction), which is taken immediately despite a fresh stamp. The
 // counted-failure doors scan trail-free regardless, and an episode
 // boundary (clearStepTrail) makes the landing visible to everyone again.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const platY = TOP + (LIVESTOCK_SPECS[kind].drop ?? 1) - 1;
   const h = { ...platform(-14, 2, -14, 14, platY), "3,0": platY - 1, "4,0": platY - 2, "5,0": platY - 3 };
@@ -1874,7 +1888,7 @@ console.log("PASS trail-policy");
 // toward a clear descent takes the yellow exit immediately — no stall
 // proof, no reversing at the lip — even with the descent landing freshly
 // stamped in its trail.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { "0,0": 2, "1,0": 3, "2,0": 4, "3,0": 5, "4,0": 6 };
   buildRig(h, { floor: 1 });
@@ -1903,7 +1917,7 @@ console.log("PASS lane-lip-exit");
 // oscillate row-to-row in the pocket (its axis points along the pocket,
 // never along the flight: the dead-end seek's any-direction lip check
 // owns the exit, no stall proof).
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Corridor walls stand stepUp+1 above the corridor floor (3+2=5
   // for pig/cow): a stepUp-5 cat would hop the +2 walls instead of
@@ -1942,7 +1956,7 @@ console.log("PASS 2wide-pocket-exit");
 // (or onto) the same staircase forgets the episode memory stamped by the
 // climb — the yellow commit re-takes the flight promptly, twice in a
 // row (the trail/ledge clock must not freeze with the hold).
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { "0,0": 2, "1,0": 3, "2,0": 4, "3,0": 5, "4,0": 6 };
   buildRig(h, { floor: 1 });
@@ -2056,7 +2070,7 @@ function flightRigMatrix({ dx, dz, down, W, L, N, bare = false }) {
   for (const cfg of configs) {
     for (const [dx, dz] of DIRS8) {
       for (const down of [true, false]) {
-        for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+        for (const kind of KINDS) {
           const rig = flightRigMatrix({ dx, dz, down, ...cfg });
           const [sx, sy, sz] = rig.start;
           const mob = makeMob(sx, sy, sz, rig.yaw, mulberry32(11), kind);
@@ -2101,7 +2115,7 @@ function flightRigMatrix({ dx, dz, down, W, L, N, bare = false }) {
 // --- wet matrix subset: water on the first tread of a descent still
 // walks (buoyancy owns the wet landing); a floating start at the foot
 // of an up flight that crosses the surface climbs out dry.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const DIRS8 = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
   for (const [dx, dz] of DIRS8) {
@@ -2126,7 +2140,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 }
 {
   for (const [dx, dz] of [[1, 0], [0, 1], [1, 1]]) {
-    for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+    for (const kind of KINDS) {
       const rig = flightRigMatrix({ dx, dz, down: false, W: 1, L: 1, N: 3 });
       // Submerge the start platform and the first two treads: the
       // flight surfaces between tread 2 and 3.
@@ -2157,7 +2171,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 // --- mode doors on the matrix geometry: the lip standing offer in a
 // 1-wide trench, maybeTakeStair directly, and a nav plan over the
 // same flight must all agree the flight is taken.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const rig = flightRigMatrix({ dx: 1, dz: 0, down: true, W: 1, L: 1, N: 3 });
   // Walls either side of the trench (v=±1) raised above the treads.
@@ -2174,7 +2188,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   assert.ok(mob.roam?.flight?.length >= 1, "lip-matrix: queue carried");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const rig = flightRigMatrix({ dx: 1, dz: 0, down: false, W: 2, L: 1, N: 3 });
   const [sx, sy, sz] = rig.start;
@@ -2189,7 +2203,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 console.log("PASS mode-doors-matrix");
 
 // --- tread runs to 5 work, 6 does not (the flight range bound).
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {};
   for (let x = -6; x <= 0; x++) for (let z = -1; z <= 1; z++) h[`${x},${z}`] = 8;
@@ -2254,7 +2268,7 @@ function orthogonalRig(legLen, pitch = 1) {
   return { path, xc, legLen, startLvl, farLvl };
 }
 for (const legLen of [1, 2]) {
-  for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+  for (const kind of KINDS) {
   // Pitch stays 1 for every kind: the scan's surface read only sees
   // +1 marches upward (surfaceAt reads at most one cell above the
   // reference), so a taller pitch would hide the up flight entirely.
@@ -2308,7 +2322,7 @@ console.log("PASS orthogonal-symmetry");
 
 // Colimaçon: the existing spiral rig climbed back up, ring cell by
 // ring cell in exact reverse of the descent.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   spiralRig();
   const ring = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
   const path = ring.map(([x, z], i) => ({ x, z, y: 8 - i }));
@@ -2330,7 +2344,7 @@ console.log("PASS colimacon-up");
 // --- hop unification repro rigs: the 1x1-pad helix climbed (down
 // only until now) and a laned corridor ending in an orthogonal up
 // flight. Both must work with the same executor as the descent.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   // Same helix as padHelixRig but lifted +16: the bounded datum
   // stops at y=0, so the test pads must live above the floor.
   resetWorld("over");
@@ -2367,7 +2381,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 }
 console.log("PASS pad-up");
 
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   // Corridor in lane (servo latches it), dead-ending into an
   // orthogonal (90°) up flight: the lip take must accept the turn
   // when no flat cell continues ahead, and the climb must hop.
@@ -2438,7 +2452,7 @@ function assertContinuous(trace, label, mob = null) {
   }
   return firstStep;
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   const { path, topY } = longSpiralRig();
   const mob = makeMob(1.5, topY, 0.5, 0, mulberry32(11), kind);
   assert.equal(maybeTakeStair(mob, () => 0, { heading: 0 }), true, "long-spiral: down take");
@@ -2463,7 +2477,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
       "long-spiral down: every marche in order");
   }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   const { path, topY } = longSpiralRig();
   const last = path[path.length - 1], prev = path[path.length - 2];
   const yaw = Math.atan2(prev.x - last.x, prev.z - last.z);
@@ -2500,7 +2514,7 @@ console.log("PASS long-spiral-continuous");
 // Junction: the flight exceeds one detection segment (6) by the
 // time it reaches a tread that ALSO has a flat run-out east — the
 // chain must still take the turning north continuation.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {};
   for (let x = -6; x <= 0; x++) for (let z = -2; z <= 2; z++) h[`${x},${z}`] = 12;
@@ -2526,7 +2540,7 @@ console.log("PASS junction-continuation");
 // On a ridge with a down flight west and an up flight east, detection
 // returns both directions (the trajectory/cone gates choose between
 // them, never a sign lock — a sawtooth flight reverses sign mid-path).
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = { ...platform(-2, 0, -2, 2, 8), "1,0": 9, "2,0": 10, "-3,0": 7, "-4,0": 6 };
   buildRig(h, { floor: 4 });
@@ -2542,7 +2556,7 @@ console.log("PASS sign-directions");
 // --- nav iso: the green plan climbs the same spirals the yellow
 // commit climbs, with the same hop executor — ring, 1x1 pads and
 // the pinwheel around its newel, up and (already covered) down.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   spiralRig();
   const ring = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
@@ -2571,7 +2585,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 }
 }
 console.log("PASS nav-spiral-up");
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   resetWorld("over");
   clearEntryClaims();
@@ -2607,7 +2621,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 }
 }
 console.log("PASS nav-pad-up");
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   pinwheelRig();
   const mob = makeMob(2.5, 2, 1.5, Math.PI, mulberry32(11), kind);
@@ -2625,7 +2639,7 @@ console.log("PASS nav-pinwheel-up");
 // --- nav in REAL corridor geometry: walled 1-wide spiral (the lane
 // servo engages there), the chain-built spiral, and a laned corridor
 // ending in an orthogonal flight — all climbed under nav.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const ring = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
   const path = ring.map(([x, z], i) => ({ x, z, y: 16 - i }));
@@ -2655,7 +2669,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 }
 }
 console.log("PASS nav-wall-spiral");
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   const { floorTop, topY } = chainSpiralRig();
   const mob = makeMob(6.5, floorTop, 6.5, Math.atan2(-6, -6), mulberry32(11), kind);
   const plan = assignNav(mob, createTarget("block", { x: 2, y: topY - 1, z: 0 }));
@@ -2667,7 +2681,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
     "nav-chain-spiral: never buried");
 }
 console.log("PASS nav-chain-spiral");
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const h = {};
   for (let x = -8; x <= 2; x++) {
@@ -2687,7 +2701,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 }
 }
 console.log("PASS nav-lane-orth");
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Multi-turn colimaçon under nav: the same XZ columns repeat at
   // new levels, so projected-index arming overshoots treads and
@@ -2730,7 +2744,7 @@ console.log("PASS nav-long-spiral");
 
 // --- climb-hop invariant: a yellow step commit climbing +1 rises by
 // a hop arc onto the tread, never by an in-place lift.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   longSpiralRig(24, 40);
   const mob = makeMob(0.5, 18, -0.5, -Math.PI / 2, mulberry32(11), kind);
@@ -2762,7 +2776,7 @@ function pillarRingRig() {
   for (let y = 0; y <= 25; y++) setBlock(0, y, 0, STONE);
   return path;
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const path = pillarRingRig();
   const mob = makeMob(2.5, 13, -0.5, -Math.PI / 2, mulberry32(11), kind);
@@ -2774,7 +2788,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
     "pillar-ring yellow: never buried");
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   const path = pillarRingRig();
   const mob = makeMob(2.5, 13, -0.5, -Math.PI / 2, mulberry32(11), kind);
   const plan = assignNav(mob, createTarget("block", { x: 4, y: 19, z: 0 }));
@@ -2786,7 +2800,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
     `pillar-ring nav ${kind}: never buried`);
 }
 console.log("PASS pillar-ring");
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Corner-hugging start: on the bottom tread, offset toward the
   // pillar corner (footprint grazing the tall neighbouring tread
@@ -2831,7 +2845,7 @@ function zigzagRig(bare = false) {
   else buildRig(h, { floor: 5 });
   return path;
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const path = zigzagRig();
   const mob = makeMob(-1.5, 12, 0.5, Math.PI / 2, mulberry32(11), kind);
@@ -2855,7 +2869,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
   }
 }
 }
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const path = zigzagRig();
   const mob = makeMob(-1.5, 12, 0.5, Math.PI / 2, mulberry32(11), kind);
@@ -2879,7 +2893,7 @@ for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
 }
 }
 console.log("PASS zigzag");
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   // Diagonal-only staircase: every step is a diagonal 1x1 pad.
   resetWorld("over");
@@ -2918,7 +2932,7 @@ console.log("PASS diagonal-stairs");
 // executed √2, a via crossing its walked centre->via->centre length,
 // and the crossing keeps its locked heading through the fall/hop),
 // up and down.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   function sawRig(down) {
     const h = {};
@@ -3052,7 +3066,7 @@ console.log("PASS right-angle-diagonal");
   for (const [dx, dz] of [[1, 0], [0, 1], [1, 1], [1, -1]]) {
     for (const down of [true, false]) {
       const dir = down ? "down" : "up";
-      for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+      for (const kind of KINDS) {
         const rig = flightRigMatrix({ dx, dz, down, W: 1, L: 1, N: 6, bare: true });
         const [sx, sy, sz] = rig.start;
         const mob = makeMob(sx, sy, sz, rig.yaw, mulberry32(11), kind);
@@ -3199,7 +3213,7 @@ console.log("PASS bare-matrix");
 // take it without hesitating (no hold-freeze at the foot, no
 // stall-replan loop, no segment-boundary freeze on the way down), in
 // both senses and from off-axis starts; yellow is the oracle.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const footRig = (foot) => {
     const h = {};
@@ -3282,7 +3296,7 @@ console.log("PASS foot-block");
 // --- nav off-path drift: mid-climb the mob is shifted one column
 // sideways (off the planned column, onto the parallel tread) — the
 // climb must still go through from the live stance, like yellow.
-for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
 {
   const rig = flightRigMatrix({ dx: 1, dz: 0, down: false, W: 2, L: 1, N: 3 });
   const [sx, sy, sz] = rig.start;
@@ -3361,7 +3375,7 @@ console.log("PASS nav-wall-descent");
     }
     return worst;
   };
-  for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+  for (const kind of KINDS) {
     for (const [name, sx, sz, yaw] of [
       ["centre", 0.5, 0.5, Math.PI / 4],
       ["west-edge", 0.15, 0.5, Math.PI / 4],
@@ -3446,7 +3460,7 @@ console.log("PASS single-cell-staging");
   };
   const tread1At = (trace, cell, lvl) =>
     trace.findIndex((p) => Math.floor(p.x) === cell[0] && Math.floor(p.z) === cell[1] && Math.abs(p.y - lvl) <= 0.6);
-  for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+  for (const kind of KINDS) {
     for (const [geo, sx, sz, yaw, tgtBlk, farPt] of [
       ["axial", 0.5, 0.5, Math.PI / 2, { x: 8, y: 13, z: 0 }, { x: 8.5, z: 0.5 }],
       ["axial", 0.5, 0.5, Math.PI / 4, { x: 8, y: 13, z: 0 }, { x: 8.5, z: 0.5 }],
@@ -3527,7 +3541,7 @@ console.log("PASS leaf-column-flights");
 // wiggle from the dock's bearing-to-centre steering (the dock faces
 // the edge axis once on the line, the roam heading lock owns the run).
 {
-  for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+  for (const kind of KINDS) {
     const h = {};
     for (let i = 1; i <= 6; i++) h[`${i},0`] = 8 + i;
     for (let x = 6; x <= 14; x++) for (let z = -4; z <= 4; z++) h[`${x},${z}`] = 14;
@@ -3588,7 +3602,7 @@ console.log("PASS axial-straightness");
     while (d < -Math.PI) d += 2 * Math.PI;
     return d;
   };
-  for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+  for (const kind of KINDS) {
     const h = {};
     for (let i = 1; i <= 6; i++) h[`${i},${i}`] = 8 + i;
     for (let x = 6; x <= 14; x++) for (let z = 6; z <= 14; z++) h[`${x},${z}`] = 14;
@@ -3650,7 +3664,7 @@ console.log("PASS diag-straightness");
     for (let x = 5; x <= 10; x++) for (let z = 5; z <= 10; z++) h[`${x},${z}`] = 13;
     buildColumns(h);
   };
-  for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+  for (const kind of KINDS) {
     for (const [name, sx, sz] of [["centre", 5.5, 5.5], ["off", 5.85, 5.15]]) {
       isoRig();
       const mob = makeMob(sx, 13, sz, -3 * Math.PI / 4, mulberry32(11), kind);
@@ -3707,7 +3721,7 @@ console.log("PASS iso-foot-descent");
     buildRig(h, { floor: 8 });
     for (let i = 1; i <= 6; i++) for (let y = 8; y < 8 + i; y++) setBlock(i, y, i, LEAVES);
   };
-  for (const kind of ["pig", "cow", "cat", "wolf", "villager", "baby_villager"]) {
+  for (const kind of KINDS) {
     bottomRig();
     const mobY = makeMob(6.85, 14, 6.5, -Math.PI / 2, mulberry32(11), kind);
     mobY.lane = { axis: -Math.PI / 2, entry: Math.PI / 2, lockX: -1, lockZ: -1 };

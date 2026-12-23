@@ -4,6 +4,7 @@
 // in a column plans from the true ride level, and the datum dry window
 // (+stepUp / −maxDrop) refuses beyond-window steps. Three-free, node
 // direct, on live voxels through the real planner.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -17,7 +18,6 @@ import { liquidColumnSurfaceAt } from "../../../src/mobs/liquidcolumn.js";
 import { navCellPose } from "../../../src/mobs/nav-debug.js";
 
 const FLOAT_CAPS = { walk: true, float: true };
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 
 function makeMob(x, y, z, kind = KIND) {

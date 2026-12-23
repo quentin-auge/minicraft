@@ -3,6 +3,7 @@
 // at full stride, re-centering the moment the peer is behind. The REAL
 // mover (mover.js) on REAL voxels (store.js), headless (mob.root is null),
 // driven like production (planGroup + mob grid + live entry scans).
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -58,7 +59,6 @@ function buildPath(cells, extraWalls = []) {
   }
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 function makeMob(x, z, yaw, seed, idx, kind = KIND) {
   const spec = LIVESTOCK_SPECS[kind];

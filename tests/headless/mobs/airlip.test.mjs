@@ -1,6 +1,7 @@
 // Elevated 1-wide deck ending in an open lip: the head must stay over
 // support like it stays out of the wall. A walled elevated end is the
 // control (nose guard owns it); an open corner guards the turn path.
+import { KINDS } from "./kinds.mjs";
 import assert from 'node:assert/strict';
 import { STONE } from '../../../src/core/blocks.js';
 import { resetWorld, setDimension, setBlock } from '../../../src/core/store.js';
@@ -12,7 +13,6 @@ import { clearEntryClaims } from '../../../src/mobs/entry.js';
 
 const DT = 1 / 60;
 const FLOOR = 3; // deck top: two blocks of air beneath (void below)
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 
 function buildDeck(cells, wallPastEnd = false) {
   resetWorld('over'); setDimension('over'); clearEntryClaims();
@@ -26,7 +26,7 @@ function buildDeck(cells, wallPastEnd = false) {
   }
 }
 
-function makeMob(x, z, yaw, target, kind = "pig") {
+function makeMob(x, z, yaw, target, kind) {
   const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return { type: kind, dim: 'over', pos: { x, y: FLOOR, z }, vel: { y: 0 },

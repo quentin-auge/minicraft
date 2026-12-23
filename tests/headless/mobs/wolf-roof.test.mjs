@@ -8,6 +8,7 @@
 // lip allowance — pig/cow (front already ≤ cap) are bit-identical.
 // This rig pins parity: pig, cow and wolf all climb ground -> apex and
 // tier-A edge -> apex on the centred face. Real mover, real voxels.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -65,7 +66,7 @@ function climb(kind, sx, sy, sz, seed = 7) {
   return { reached, maxY, mob };
 }
 
-for (const kind of ["pig", "cow", "wolf", "villager", "baby_villager"]) {
+for (const kind of KINDS) {
   const g = climb(kind, 3.5, 1, -1.5);
   assert.ok(g.reached, `roof ${kind}: ground face climbs to the apex (y=${g.mob.pos.y.toFixed(2)} @ ${g.mob.pos.x.toFixed(2)},${g.mob.pos.z.toFixed(2)})`);
   const a = climb(kind, 3.5, 2, 0.5);

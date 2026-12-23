@@ -4,6 +4,7 @@
 // an adversarial slope. placeVillage runs on injected voxel maps (no
 // overworld, no scene); terrain fill is simulated by pre-filling stone to
 // the stub heights, like the overworld fill does.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { AIR, STONE, LOG, BLOCK_INFO } from "../../../src/core/blocks.js";
 import { village, computeLayout, placeVillage } from "../../../src/world/village.js";
@@ -12,7 +13,6 @@ import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 // No mob is driven here (pure placement policy); the per-kind geometry
 // the doorway must admit is parameterized from each spec instead: the
 // 2-wide door must fit 2*hw across and ceil(h) cells of headroom.
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 
 // Adversarial slope across any village site (±3 over a house footprint).
 const slopeHeight = (x, z) => 14 + Math.floor(x / 3) + Math.floor(z / 4);

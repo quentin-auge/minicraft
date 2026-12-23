@@ -1,6 +1,7 @@
 // Pure corridor-policy tests: no voxels, no store, scripted open sets.
 // Entry detection (findEntries) is pure here; the kinematic proof (real
 // mover + real voxels, attraction draws, cooldowns) is mob-paths.test.mjs.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import {
   normYaw, yawDiff, snapCardinal, oppositeYaw, dirVec,
@@ -14,7 +15,6 @@ import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 // every section but the point-probe one under it is body-dims-free by
 // construction. That probe reads the flank points at ±hw, so it runs
 // per kind with hw from the spec.
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 
 const N = 0, E = Math.PI / 2, S = Math.PI, W = -Math.PI / 2;
 

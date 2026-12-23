@@ -3,6 +3,7 @@
 // browser pen has, at a non-trivial altitude. A soaked dirt inside must
 // still assign, walk, dwell and dry (this is the browser scenario that
 // reported silence).
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { AIR, DIRT, STONE, WATER, GRASS, LOG, FLOWER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock } from "../../../src/core/store.js";
@@ -11,7 +12,6 @@ import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 // (farm.js registers pig/cow at load; headless has no three, so the rig
 // registers the same shape through the three-free registry instead).
 import { registerMobType } from "../../../src/mobs/registry.js";
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 for (const kind of KINDS) registerMobType({ key: kind, capabilities: { walk: true, float: true, grabbable: true } });
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
 import { NO_EXPIRY } from "../../../src/mobs/step.js";
@@ -35,7 +35,7 @@ function mulberry32(a) {
   };
 }
 
-function makeMob(x, y, z, seed = 1, kind = "pig") {
+function makeMob(x, y, z, seed = 1, kind) {
   const spec = LIVESTOCK_SPECS[kind];
   const shape = specCircles(spec);
   return {

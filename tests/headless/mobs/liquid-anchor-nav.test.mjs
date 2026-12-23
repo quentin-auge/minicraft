@@ -3,6 +3,7 @@
 // the bottom), allowed again with the swim capability, and untouched
 // when unanchored (legacy) or when the goal stance is dry. A
 // surface-anchored target floats as always. Node direct, three-free.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -10,7 +11,6 @@ import { planPath } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 
 setDimension("over");
 // Bed top y=2 (block y1), water y2..5, surface 6, over x5..8.

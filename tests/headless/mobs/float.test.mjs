@@ -3,6 +3,7 @@
 // buoyancy stays universal (1/3 submerged); steering and exits are gated
 // by the float capability. The green planner routes float-capable mobs
 // through water via the float-walk strategy.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { AIR, STONE, WATER, LAVA } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock, getBlock } from "../../../src/core/store.js";
@@ -109,7 +110,6 @@ function buildHighPool() {
 const SURFACE = 2;
 // Every rig below runs for all three farm kinds: heights from the kind
 // spec (H), dry windows from the spec, wet window always the global 1.
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 const H_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).h;
 
 function makeMob(kind, x, y, z, yaw, { floatCapable = true, rand = () => 0.5, pinWallRide = false } = {}) {

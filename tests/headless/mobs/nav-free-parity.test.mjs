@@ -15,6 +15,7 @@
 //    stance actually reaches it — and a latched nav drives there too.
 //
 // Three-free, node direct, live voxels.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE, WATER, isLiquid } from "../../../src/core/blocks.js";
 import { resetWorld, setDimension, setBlock, getBlock } from "../../../src/core/store.js";
@@ -33,7 +34,6 @@ import { clearEntryClaims } from "../../../src/mobs/entry.js";
 
 const DT = 1 / 60;
 const CAPS = { walk: true, float: true };
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 
 function rng(seed) {

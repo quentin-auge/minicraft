@@ -5,6 +5,7 @@
 // hops only ever land in the violet target cell, and pool exits whose far
 // side stands a bank top one above draw through the shore-depth reader
 // (wet mouth row, dry bank depth). Walk, float and float+jump alike.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { AIR, STONE, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -16,7 +17,6 @@ const DT = 1 / 60;
 const FEET = 1.01;
 // Every rig below runs for all three farm kinds: heights from the kind
 // spec (H), dry windows from the spec, wet window always the global 1.
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 const H_OF = (kind) => specCircles(LIVESTOCK_SPECS[kind]).h;
 
 function mulberry32(a) {

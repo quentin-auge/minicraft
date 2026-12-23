@@ -15,6 +15,7 @@
 //  - nav-end: a plan wedged beside its goal (snout facing another wall)
 //    arrives instead of pressing forever; nav-unstick routes around the
 //    blocked cell, then gives the plan up.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE, WATER, AIR } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -46,7 +47,6 @@ function fill(x0, y0, z0, x1, y1, z1, id) {
   for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) setBlock(x, y, z, id);
 }
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 for (const KIND of KINDS) {
 
 // --- corner-no-stride ---------------------------------------------------

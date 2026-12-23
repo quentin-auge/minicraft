@@ -3,6 +3,7 @@
 // a shortcut is taken when it beats the remaining route by the margin, a
 // proven-dead target gives up, and unrelated edits cost nothing. Three-
 // free (the store only), node direct, driven through navTick.
+import { KINDS } from "./kinds.mjs";
 import assert from "node:assert/strict";
 import { STONE, AIR, WATER } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
@@ -13,7 +14,6 @@ import { createTarget } from "../../../src/mobs/targets.js";
 const CAPS = { walk: true };
 const DT = 1 / 60;
 
-const KINDS = ["pig", "cow", "cat", "wolf", "villager", "baby_villager"];
 let KIND = "pig";
 // Unclimbable wall top for the loop kind: beyond feet (1) + dry stepUp.
 const wallTop = () => Math.max(3, 1 + (LIVESTOCK_SPECS[KIND].stepUp ?? 0) + 1);
