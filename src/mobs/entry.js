@@ -593,7 +593,8 @@ function closePassage(mob, p) {
 // Systematic crossing note: geometry-only 2-wide detection, independent of
 // any violet commit. A mob standing in live 2-wide geometry with no passage
 // opens one outright (no approach walk, no draw — it is already inside), so
-// every threading reads orange and closes with cooldown at the leave, even
+// every threading reads orange and closes with cooldown at the leave (step
+// commits never open one — passageTick gates the call), even
 // lane owners (the servo keeps the lane, only the lifecycle is noted) and
 // oblique walkers the head-on capture misses. Lifecycle-only: the mob keeps
 // its own line (never hijacked onto a crossing commit), the note only owns
@@ -641,17 +642,20 @@ export function noteCrossing(mob) {
 // Every close arms the cooldown, so a walk-out never re-draws the mouth
 // behind. Runs in the mover tick right after entryTick.
 export function passageTick(mob, dt, supported, floating, rand = Math.random, pickTarget) {
+  const stepping = isStepCommit(mob);
   // Systematic note first: any threading without a passage (lane owners,
   // oblique walkers, capture misses) opens one — cooldown-gated, so a mob
-  // walking out of its just-left mouth never re-threads orange.
-  if (mob.passage == null && mob.roam?.entry !== true) noteCrossing(mob);
+  // walking out of its just-left mouth never re-threads orange. Never
+  // mid-step: a note opened there would only freeze orange over the climb
+  // and arm a phantom cooldown at its close.
+  if (!stepping && mob.passage == null && mob.roam?.entry !== true) noteCrossing(mob);
   const p = mob.passage;
   if (p == null || p.kind !== 2 || mob.roam?.entry === true) return;
   // A step commit owns a stepped descent/ascent through the geometry:
-  // the crossing machinery never overwrites it (no exit draw, no
-  // crossing install while the flight drives — the lifecycle resumes
-  // and closes normally once the commit drops).
-  if (isStepCommit(mob)) return;
+  // the crossing machinery never draws or installs over it (the draw
+  // sites below gate on `stepping`), but the lifecycle still closes
+  // underneath it — timeout, lip flight, mouth leave — so no passage
+  // record can freeze orange over a whole climb.
   p.t = (p.t ?? 0) + dt;
   if (p.t > ENTRY_TIMEOUT) {
     closePassage(mob, p);
@@ -692,7 +696,7 @@ export function passageTick(mob, dt, supported, floating, rand = Math.random, pi
     // walking in on the current commit. Lane owners keep their ride (never
     // yanked by a draw).
     if (p.held || needsCommit) {
-      if (!p.held) {
+      if (!p.held && !stepping) {
         exitMouth(mob, axis, dt, supported, floating, rand, pickTarget, null, { kind: 2 });
       }
       closePassage(mob, p);
@@ -705,7 +709,7 @@ export function passageTick(mob, dt, supported, floating, rand = Math.random, pi
     // would miss a centered body), so the draw runs close unconditionally.
     // Lane owners keep their ride (never yanked by a draw). The thread
     // paints orange over any ride until the leave.
-    if (!mob.lane) {
+    if (!mob.lane && !stepping) {
       exitMouth(mob, axis, dt, supported, floating, rand, pickTarget, null, { kind: 2, noSlide: true });
     }
     return;
@@ -715,6 +719,9 @@ export function passageTick(mob, dt, supported, floating, rand = Math.random, pi
   // interior matching the predicate must not hijack the wanderer onto a
   // crossing commit) — the note only owns orange + the leave cooldown.
   if (p.systematic === true) return;
+  // A step commit drives its own line: no crossing install over it (the
+  // lifecycle above still closes the passage at leave/timeout).
+  if (stepping) return;
   if (needsCommit && !installCrossing(mob, axis, rand)) {
     // Nothing beyond arrival range walks (the end wall is at the nose):
     // close plus cooldown, no draw. The nose-blocked walk still latches

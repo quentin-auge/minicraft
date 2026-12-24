@@ -18,6 +18,7 @@ import { planGroup } from "../../../src/mobs/forecast.js";
 import { peerYOverlap } from "../../../src/mobs/collide.js";
 import { buildMobGrid } from "../../../src/mobs/grid.js";
 import { clearEntryClaims } from "../../../src/mobs/entry.js";
+import { ownerOf } from "../../../src/mobs/arbiter.js";
 import { normYaw } from "../../../src/mobs/corridor.js";
 import { NO_EXPIRY, strideTarget, aabbIntersectsSolid } from "../../../src/mobs/step.js";
 
@@ -873,6 +874,14 @@ for (KIND of KINDS) {
     ...base(), inPassage: true,
     passage: { kind: 2, axis: 0, key: "k", t: 0, held: true, systematic: true },
   }), 0, "systematic geometry note holds no tier");
+  // Label split: geometry-only passage evidence yields to a step commit
+  // (yellow), a commit-bearing crossing keeps orange over the climb.
+  const sysNote = { kind: 2, axis: 0, key: "k", t: 0, held: true, systematic: true };
+  const commitPassage = { kind: 2, axis: 0, key: "k", t: 0, held: true };
+  assert.equal(ownerOf({ ...base(), passage: sysNote }), "passage", "systematic note alone reads orange");
+  assert.equal(ownerOf({ ...base(), passage: sysNote, roam: { step: true } }), "step", "step commit outranks a systematic note");
+  assert.equal(ownerOf({ ...base(), inPassage: true, roam: { step: true } }), "step", "step commit outranks the derived flag");
+  assert.equal(ownerOf({ ...base(), passage: commitPassage, roam: { step: true } }), "passage", "commit passage keeps orange over a step");
   assert.equal(exitFresh1({ ...base(), entryCoolT: 999, entryCoolKey: "over|1:3,4" }), true, "exitFresh1 reads 1-wide keys");
   assert.equal(exitFresh1({ ...base(), entryCoolT: 999, entryCoolKey: "over|2:3,4" }), false, "exitFresh1 ignores 2-wide keys");
   assert.equal(exitFresh1({ ...base(), entryCoolT: 0, entryCoolKey: "over|1:3,4" }), false, "exitFresh1 lapses with the timer");

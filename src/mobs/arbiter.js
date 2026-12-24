@@ -26,8 +26,10 @@
 //                to commit-bearing crossings only.
 //
 // Semantics kept deliberately split where the old code conflated them:
-//   - passage LABEL: any live 2-wide geometry reads orange (commit-
-//     bearing passage, systematic note, or the derived inPassage flag).
+//   - passage LABEL: a commit-bearing passage always reads orange; a
+//     systematic note or the derived inPassage flag reads orange too —
+//     unless a step commit owns the mob, where geometry-only evidence
+//     yields the label (yellow) to the climb in progress.
 //   - passage INTENT (passageCommit): only a crossing that owns the mob
 //     (violet arrival or head-on capture) blocks draws and ranks JAUNE.
 //     A systematic note (noteCrossing) is geometry-only: it never
@@ -78,13 +80,15 @@ export const OWNER_SPECS = [
   },
   { key: "entry", category: "engaged", rank: 2, ownsLevel: true, blocksStep: true, test: (m) => m.roam?.entry === true },
   // Orange over any ride: commit-bearing passage, systematic note, or
-  // the derived geometry flag (a ride still inside after a close).
-  // Rank/level/step-blocking narrow to the intent, never the note.
+  // the derived geometry flag (a ride still inside after a close) — but a
+  // step commit outranks the geometry-only evidence (note/derived flag),
+  // never a commit-bearing crossing. Rank/level/step-blocking narrow to
+  // the intent, never the note.
   {
     key: "passage", category: "engaged", rank: 4, ownsLevel: true,
     rankWhen: (m) => passageCommit(m) || (m.inPassage === true && m.passage == null) || freshKey(m, "|2:"),
     blocksStepWhen: (m) => passageCommit(m),
-    test: (m) => passageHeld(m) || !!m.inPassage,
+    test: (m) => passageCommit(m) || (!isStepIntent(m) && (passageHeld(m) || !!m.inPassage)),
   },
   {
     key: "step", category: "engaged", rank: 3, ownsLevel: true, test: (m) => isStepIntent(m),

@@ -10,7 +10,7 @@ import { setDimension, resetWorld, setBlock, getBlock } from "../../../src/core/
 import { LIVESTOCK_SPECS, specCircles, floatTargetY } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob, aabbIntersectsSolid, segmentWalkable, freshFromMouth } from "../../../src/mobs/mover.js";
 import { strideTarget, liquidSurface, makeCellFree, makeCellSolid, hasSupport, HOP_GRAZE } from "../../../src/mobs/step.js";
-import { entryTick, pickEntryTarget, clearEntryClaims } from "../../../src/mobs/entry.js";
+import { entryTick, passageTick, pickEntryTarget, clearEntryClaims } from "../../../src/mobs/entry.js";
 import { exitMouth, ARRIVE_D } from "../../../src/mobs/roam.js";
 import { ENTRY_SCAN_T, ENTRY_COOL_T, LEAVE_FRESH_T, findEntries, normYaw } from "../../../src/mobs/corridor.js";
 import { NO_EXPIRY } from "../../../src/mobs/step.js";
@@ -2965,6 +2965,24 @@ for (const animal of KINDS) {
       assert.ok(!purple, `systematic-orange ride seed${s}: never violet`);
       assertClean(trace, `systematic-orange ride seed${s}`);
     }
+    // Stepping mobs: no note opens mid-climb, and a held passage still
+    // closes underneath the step (leave, timeout) instead of freezing
+    // orange over the whole climb.
+    setupDoor();
+    const stepMob = makeTestMob(animal, 0.5, FEET, 3.5, 0);
+    stepMob.target = { x: 0.5, z: 9 };
+    stepMob.roam = { step: true, mode: "commit", target: stepMob.target, tgt: stepMob.target };
+    passageTick(stepMob, DT, true, false, mulberry32(1), () => stepMob.target);
+    assert.equal(stepMob.passage, null, "stepping mob in the mouth opens no note");
+    stepMob.passage = { kind: 2, axis: 0, key: "over|2:0,3|1,3", t: 0, held: true, systematic: true };
+    stepMob.pos.z = 0.5;
+    passageTick(stepMob, DT, true, false, mulberry32(1), () => stepMob.target);
+    assert.equal(stepMob.passage, null, "held passage closes at the leave under a step");
+    assert.equal(stepMob.entryCoolKey, "over|2:0,3|1,3", "leave under step arms the exact cooldown");
+    assert.ok(stepMob.entryCoolT > 0, "leave under step arms the cooldown timer");
+    stepMob.passage = { kind: 2, axis: 0, key: "over|2:0,3|1,3", t: 999, held: true, systematic: true };
+    passageTick(stepMob, DT, true, false, mulberry32(1), () => stepMob.target);
+    assert.equal(stepMob.passage, null, "passage timeout fires under a step");
   } finally {
     Math.random = realRandom;
   }

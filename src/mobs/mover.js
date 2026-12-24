@@ -5772,7 +5772,8 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // wall-following inside 2-wide geometry with none (nose-blocked or
   // timed-out close, same-mouth-cooldown re-entry: the lifecycle is gone
   // but the body is still in the mouth). Paint ranks orange over any ride,
-  // so the thread shows orange until the leave.
+  // so the thread shows orange until the leave — geometry-only evidence
+  // never outranks a step commit (arbiter.js), which keeps its yellow.
   mob.wallFollow = mob.followLine?.touch === true && mob.lane != null;
   mob.oneWide = mob.lane != null && mob.followLine?.touch !== true;
   const cellFree = makeCellFree(mob), cellSolid = makeCellSolid(mob);
