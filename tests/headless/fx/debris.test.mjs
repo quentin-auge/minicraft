@@ -9,11 +9,12 @@ import {
   DEBRIS_SPEC, DEBRIS_UP, CARVE_REF_SPEED, carveRecedeVel, carveLifeScale,
   resetDebrisFrame, takeDebrisBudget, takeCarveBudget,
   CARVE_BURST,
-  vividLinear, tintFor, faceTints,
+  vividLinear, tintFor, faceTints, debrisSlotColors,
   planDebris, recordBreak, drainBreaks, clearBreaks,
 } from "../../../src/fx/debris.js";
 import { srgbToLinear, DEBRIS_TINT } from "../../../src/core/blocks.js";
 import { flowerPetalColors, noteFlowerPlace, FLOWER_VARIANT_COUNT } from "../../../src/world/flowers.js";
+import { glowVariantAt, glowVariantColor, noteGlowstonePlace } from "../../../src/world/glowstone.js";
 
 const STONE = 3, TNT = 10, MOON = 19, GLOWSTONE = 20, FLOWER = 11;
 const near = (a, b) => Math.abs(a - b) < 1e-9;
@@ -248,6 +249,18 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.deepEqual(tintFor(MOON, [0.1, 0.2, 0.3]), [0.1, 0.2, 0.3].map((c) => srgbToLinear(c) * 0.9), "overrides keep the unlit floor");
   const moon = tintFor(MOON);
   assert.ok(moon[0] < 0.64 && moon[0] > 0.3, "moon reads its muted palette through the 0.9 floor");
+  // No glowstone carve-out: without an override it lifts like every other id.
+  assert.deepEqual(
+    tintFor(GLOWSTONE, null, () => [0.5, 0.3, 0.2]),
+    vividLinear([0.5, 0.3, 0.2].map((c) => srgbToLinear(c) * 0.9), 1.2, 1.12),
+    "glowstone without override runs the vivid lift",
+  );
+  // Per-cell looks: one rule for every break path, read before the clear.
+  noteFlowerPlace(7, 5, 5);
+  assert.deepEqual(debrisSlotColors(FLOWER, 7, 5, 5), { color: null, colors: flowerPetalColors(7, 5, 5) }, "a bloom throws its petal hues");
+  noteGlowstonePlace(8, 5, 5);
+  assert.deepEqual(debrisSlotColors(GLOWSTONE, 8, 5, 5), { color: glowVariantColor(glowVariantAt(8, 5, 5)), colors: null }, "a stone throws its variant hue");
+  assert.deepEqual(debrisSlotColors(STONE, 9, 5, 5), { color: null, colors: null }, "ordinary blocks carry no override");
   const faces = Array.from({ length: 500 }, () => ({ id: STONE }));
   assert.equal(faceTints(faces).length, 384, "per-slot tints cap too");
   assert.deepEqual(faceTints([{ id: null }]), [null], "null ids stay parallel");

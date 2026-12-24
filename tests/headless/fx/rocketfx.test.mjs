@@ -695,6 +695,7 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(BLOCK_DEBRIS_UNLIT.has(20), "glowstone debris skips the shade");
   assert.ok(!BLOCK_DEBRIS_UNLIT.has(3), "stone debris keeps its shaded relief");
   assert.deepEqual(BLOCK_DEBRIS_COLORS[3], [0.55, 0.55, 0.55], "stone reads gray");
+  assert.deepEqual(BLOCK_DEBRIS_COLORS[4], [0.87, 0.81, 0.56], "sand reads its pale texture, not brown");
   assert.deepEqual(BLOCK_DEBRIS_COLORS[10], [0.82, 0.26, 0.20], "tnt reads a vivid red");
   for (const [id, rgb] of Object.entries(BLOCK_DEBRIS_COLORS)) {
     assert.ok(rgb.length === 3 && rgb.every((v) => v >= 0 && v <= 1), `color ${id} is a unit rgb triple`);
@@ -703,7 +704,8 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
   assert.ok(main.includes("o.follow = true"), "the carve flush pins the cubes to the vessel frame");
   assert.ok(main.includes("o.bias = carveRecedeVel(rv)"), "the flush passes the fixed local recede");
   assert.ok(main.includes("o.lifeScale = carveLifeScale(rv)"), "the flush scales the life with the vessel speed");
-  assert.ok(main.includes("o.measure = averageBlockColor"), "the flush measures the texels through the shared reader");
+  assert.ok(main.includes("measure: averageBlockColor"), "every flush lot measures the texels through the shared reader");
+  assert.ok(!main.includes("cause === \"carve\") {\n      o.measure"), "no cause keeps a private measure");
   assert.ok(!main.includes("rocketflymul"), "no rocket multiplier param survives");
   assert.ok(!main.includes("setRocketMul"), "no rocket multiplier wiring survives");
   assert.ok(!main.includes("cycleDebrisGain"), "no brightness cursor wiring survives");

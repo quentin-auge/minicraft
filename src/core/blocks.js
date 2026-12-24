@@ -96,34 +96,38 @@ export function srgbToLinear(c) {
   return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
 
-// Debris tint per block id (floats 0..1, matching the shipped textures):
-// the carve debris samples the destroyed wall instead of reading gray.
-// Liquids never carve, so they need no entry — absent ids fall back to gray.
+// Debris tint per block id (floats 0..1): the fallback palette, mirroring
+// the measured average of each block's shipped textures (multi-texture
+// blocks average their faces, overlays included). In the browser the
+// measured texel wins for these ids; this table is the no-DOM/headless
+// fallback, the registry-first palette (body rocks, TNT likes, portal),
+// and the gray-free default for per-slot overrides. Liquids never carve,
+// so they need no entry — absent ids fall back to gray.
 export const BLOCK_DEBRIS_COLORS = {
-  [GRASS]: [0.42, 0.69, 0.30],
+  [GRASS]: [0.47, 0.49, 0.26],
   [DIRT]: [0.54, 0.35, 0.21],
   [STONE]: [0.55, 0.55, 0.55],
-  [SAND]: [0.56, 0.42, 0.24],
-  [LOG]: [0.42, 0.29, 0.18],
+  [SAND]: [0.87, 0.81, 0.56],
+  [LOG]: [0.47, 0.33, 0.20],
   [LEAVES]: [0.18, 0.49, 0.20],
-  [PLANKS]: [0.73, 0.54, 0.31],
-  [GLASS]: [0.80, 0.90, 0.95],
+  [PLANKS]: [0.67, 0.50, 0.29],
+  [GLASS]: [0.76, 0.91, 1.00],
   [TNT]: [0.82, 0.26, 0.20],
   [MEGA_TNT]: [0.18, 0.40, 0.85],
   [ULTRA_TNT]: [0.14, 0.14, 0.20],
   [FLOWER]: [1.0, 0.82, 0.25],
   [PORTAL]: [0.42, 0.12, 0.72],
-  [ENDSTONE]: [0.90, 0.91, 0.93],
+  [ENDSTONE]: [0.59, 0.59, 0.62],
   [CLOUD]: [1.0, 1.0, 1.0],
-  [OBSIDIAN]: [0.06, 0.09, 0.16],
-  [NETHERRACK]: [0.45, 0.20, 0.15],
-  [SOULSAND]: [0.35, 0.25, 0.18],
+  [OBSIDIAN]: [0.11, 0.06, 0.09],
+  [NETHERRACK]: [0.20, 0.20, 0.22],
+  [SOULSAND]: [0.32, 0.32, 0.36],
   [MOON]: [0.64, 0.65, 0.67],
-  [GLOWSTONE]: [1.0, 0.85, 0.40],
-  [HULL]: [0.90, 0.90, 0.92],
-  [HULL_ACCENT]: [0.87, 0.42, 0.14],
-  [THRUSTER]: [0.17, 0.18, 0.21],
-  [PAD]: [0.50, 0.50, 0.55],
+  [GLOWSTONE]: [1.0, 0.90, 0.24],
+  [HULL]: [0.84, 0.85, 0.88],
+  [HULL_ACCENT]: [0.78, 0.37, 0.14],
+  [THRUSTER]: [0.15, 0.16, 0.19],
+  [PAD]: [0.28, 0.27, 0.24],
   [PLANET_ROCKS[0]]: [0.20, 0.50, 0.29],
   [PLANET_ROCKS[1]]: [0.59, 0.20, 0.23],
   [PLANET_ROCKS[2]]: [0.25, 0.43, 0.78],

@@ -30,10 +30,10 @@ import {
 } from "../player/physics.js";
 import { isUp, isDown, isLeft, isRight, isSprint, isConfirm } from "../player/keys.js";
 import { FLY, flyOn } from "../player/fly.js";
-import { clearGlowstoneAt, noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt, glowVariantColor } from "../world/glowstone.js";
+import { clearGlowstoneAt, noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt } from "../world/glowstone.js";
 import { MOON_MIN_Y, MOON_SURFACE_Y, markMoonDirty } from "../world/moon.js";
 import { spaceSpeedMul, spaceFactorFromDist, landingDistBox, descentBrake, SPACE_BUFFER } from "../world/spacezone.js";
-import { clearFlowerAt, noteFlowerPlace, noteFlowerPlaceShared, flowerVariantAt, flowerAngleAt, flowerPetalColors } from "../world/flowers.js";
+import { clearFlowerAt, noteFlowerPlace, noteFlowerPlaceShared, flowerVariantAt, flowerAngleAt } from "../world/flowers.js";
 import { FLOWER_GEOS, flightFlowerMat } from "../render/flowers.js";
 import { clearReactionAt } from "../world/reactions.js";
 import { clearTNTBox, detonateVesselTnts, setTntKnockbackMuted } from "../fx/tnt.js";
@@ -47,7 +47,7 @@ import { ORDERS } from "../render/orders.js";
 import { exposedFaces, speedFactor, countdownFactor, fxScale, CARVE_TUNE, CARVE_IMPACT_VARIANT_DEFAULT } from "../fx/rocketfx.js";
 import { playFx } from "../fx/rocketimpact.js";
 import { setDebrisVesselBox, shiftFollowDebris } from "../fx/particles.js";
-import { recordBreak, setCarveFlowScale } from "../fx/debris.js";
+import { recordBreak, debrisSlotColors, setCarveFlowScale } from "../fx/debris.js";
 import { REACTOR_SETUP, mergeReactors } from "./reactors.js";
 import { dimTntTiersUnlocked, dimFloorY } from "../world/dimensions.js";
 import { isTntTierUnlocked } from "../world/tntunlock.js";
@@ -1282,10 +1282,9 @@ function snapshot(shipCells) {
           if (isCellProtected(x, y, z)) continue;
           if (keepFrames.has(key(x, y, z))) continue;
           if (carvePolicy(id) === "detonate") { upTnt.push([x, y, z]); continue; }
-          const glowSrgb = id === GLOWSTONE ? glowVariantColor(glowVariantAt(x, y, z)) : null;
-          const bloomHues = id === FLOWER ? flowerPetalColors(x, y, z) : null;
+          const slot = debrisSlotColors(id, x, y, z);
           clearVesselCell(x, y, z, id);
-          upCleared.push([x, y, z, id, glowSrgb, bloomHues]);
+          upCleared.push([x, y, z, id, slot.color, slot.colors]);
         }
     for (const c of upCleared) cleared.push(c);
     // The column torn open above the hull at liftoff: its walls burst too.
@@ -1924,12 +1923,11 @@ function carveBoxAt(o, b) {
         // Obstacle TNT is second-click behavior: skip the clear, collect
         // for post-pass detonation (a fuse would die with the block).
         if (carvePolicy(id) === "detonate") { tntHits.push([x, y, z]); continue; }
-        // Read a stone's own color before the clear drops its variant map.
-        const glowSrgb = id === GLOWSTONE ? glowVariantColor(glowVariantAt(x, y, z)) : null;
-        // A bloom carries its petal hues — same read-before-clear.
-        const bloomHues = id === FLOWER ? flowerPetalColors(x, y, z) : null;
+        // Per-cell look (bloom hues, glowstone variant) — read before the
+        // clear drops the cell's variant state, like every break path.
+        const slot = debrisSlotColors(id, x, y, z);
         clearVesselCell(x, y, z, id);
-        cleared.push([x, y, z, id, glowSrgb, bloomHues]);
+        cleared.push([x, y, z, id, slot.color, slot.colors]);
         if (--budget <= 0) { rvel.set(0, 0, 0); exhausted = true; break outer; }
       }
   if (!cleared.length && !tntHits.length) return { cleared, exhausted };

@@ -75,24 +75,29 @@ const mesher = readFileSync(fileURLToPath(new URL("../../../src/render/mesher.js
 }
 }
 
-// --- blooms throw their petal hues, read before the variant drops --------
+// --- per-cell looks: blooms/glowstones read before the variant drops ------
 {
   const flowers = readFileSync(fileURLToPath(new URL("../../../src/world/flowers.js", import.meta.url)), "utf8");
   assert.ok(flowers.includes("export function flowerPetalColors(x, y, z)"), "the petal hues are readable per bloom");
   assert.ok(flowers.includes("FLOWER_PETAL_COLORS"), "the palette mirrors the render variants");
+  const debris = readFileSync(fileURLToPath(new URL("../../../src/fx/debris.js", import.meta.url)), "utf8");
+  assert.ok(debris.includes("export function debrisSlotColors(id, x, y, z)"), "the slot-color rule lives in debris");
+  assert.ok(debris.includes("flowerPetalColors(x, y, z)"), "blooms throw their petal hues through the rule");
+  assert.ok(debris.includes("glowVariantColor(glowVariantAt(x, y, z))"), "glowstones throw their variant hue through the rule");
   const edit = readFileSync(fileURLToPath(new URL("../../../src/player/edit.js", import.meta.url)), "utf8");
-  assert.ok(edit.includes("const flowerColors = bid === FLOWER ? flowerPetalColors(x, y, z) : null;"), "hand breaks read the hues before the variant drops");
-  assert.ok(edit.includes('recordBreak(x, y, z, bid, { colors: flowerColors });'), "hand breaks record the bloom hues");
+  assert.ok(edit.includes("const slot = debrisSlotColors(bid, x, y, z);"), "hand breaks read the look before the variant drops");
+  assert.ok(edit.includes('recordBreak(x, y, z, bid, { color: slot.color, colors: slot.colors });'), "hand breaks record the cell's look");
   const tnt = readFileSync(fileURLToPath(new URL("../../../src/fx/tnt.js", import.meta.url)), "utf8");
-  assert.ok(tnt.includes("const flowerColors = id === FLOWER ? flowerPetalColors(x, y, z) : null;"), "band clears read the hues before the variant drops");
-  assert.ok(tnt.includes("const flowerColors = bid === FLOWER ? flowerPetalColors(x, y, z) : null;"), "pool consumes read the hues before the variant drops");
+  assert.ok(tnt.includes("const slot = debrisSlotColors(id, x, y, z);"), "band clears read the look before the variant drops");
+  assert.ok(tnt.includes("const slot = debrisSlotColors(bid, x, y, z);"), "pool consumes read the look before the variant drops");
+  assert.ok(tnt.includes("color: slot.color, colors: slot.colors, cause: \"blast\""), "blast slots forward the look");
   const rocket = readFileSync(fileURLToPath(new URL("../../../src/vehicles/rocket.js", import.meta.url)), "utf8");
-  assert.ok(rocket.includes("const bloomHues = id === FLOWER ? flowerPetalColors(x, y, z) : null;"), "carve reads the hues before the clear");
+  assert.ok(rocket.includes("const slot = debrisSlotColors(id, x, y, z);"), "carve reads the look before the clear");
   assert.ok(rocket.includes("f.colors = hues;"), "carve faces reattach the full hue set");
   assert.ok(rocket.includes("colors: f.colors ?? null"), "carve slots forward the hue set");
   const pines = readFileSync(fileURLToPath(new URL("../../../src/world/pines.js", import.meta.url)), "utf8");
-  assert.ok(pines.includes("const bloomHues = old === FLOWER ? flowerPetalColors(x, y, z) : null;"), "growth overwrites read the hues before the clear");
-  console.log("PASS debris-blooms");
+  assert.ok(pines.includes("const slot = debrisSlotColors(old, x, y, z);"), "growth overwrites read the look before the clear");
+  console.log("PASS debris-slot-colors");
 }
 
 // --- hand tick cap + even spread: a trickle everywhere, never gaps -------

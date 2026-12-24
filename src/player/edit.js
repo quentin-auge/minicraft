@@ -14,8 +14,8 @@ import { igniteTNT, isLitTNT, detonateNow, noteTntPlaced, kindOfBlock, trackMega
 import { planetBodyAtPlaced, activeBodySeed, rayBodyHit, bodyReady, bodySurfaceCell, noteBodyInteract, CELESTIAL_FADE_Y } from "../world/planets.js";
 import { refreshBlocks, isChunkBuilt, queueCelestialChunks } from "../render/mesher.js";
 import { noteGlowstonePlace, noteGlowstonePlaceShared, glowVariantAt } from "../world/glowstone.js";
-import { noteFlowerPlace, flowerPetalColors } from "../world/flowers.js";
-import { recordBreak } from "../fx/debris.js";
+import { noteFlowerPlace } from "../world/flowers.js";
+import { recordBreak, debrisSlotColors } from "../fx/debris.js";
 import { armReaction } from "../world/reactions.js";
 import { clearCellState } from "../world/clearcell.js";
 import { dressNoteBreak } from "../world/dress.js";
@@ -251,14 +251,14 @@ export function breakBlockAt(x, y, z, opts) {
   // A broken pine cell trims its garlands (overlay-only: the dress pass
   // rebuilds from the dirty flag, no remesh needed here).
   dressNoteBreak(dim, x, y, z, bid);
-  // A bloom carries its petal hues — read before the clear below drops the
-  // variant, so the debris throws the flower's own colors.
-  const flowerColors = bid === FLOWER ? flowerPetalColors(x, y, z) : null;
+  // Per-cell look (bloom hues, glowstone variant) — read before the clear
+  // below drops the variant, so the debris throws the cell's own colors.
+  const slot = debrisSlotColors(bid, x, y, z);
   clearCellState(x, y, z, bid);
-  // The break really happened: journal the cell (with the bloom's hues when
-  // it had any) for the frame's single debris flush. TNT detonate/ignite
+  // The break really happened: journal the cell (with its own look when it
+  // had one) for the frame's single debris flush. TNT detonate/ignite
   // paths return above — the blast records its own cells, unlit fuses none.
-  recordBreak(x, y, z, bid, { colors: flowerColors });
+  recordBreak(x, y, z, bid, { color: slot.color, colors: slot.colors });
   setBlock(x, y, z, AIR);
   if (y >= MOON_MIN_Y) markMoonDirty();
   // Breaking a body cell counts as interacting with it (same LOD keep rule

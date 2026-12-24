@@ -12,9 +12,11 @@
 // Plain xyz cells center on the voxel middle.
 import { CARVE_TUNE } from "../fx/rocketfx.js";
 import {
-  BLOCK_DEBRIS_COLORS, BODY_ROCK_IDS, DEBRIS_TINT, GLOWSTONE,
+  BLOCK_DEBRIS_COLORS, BODY_ROCK_IDS, DEBRIS_TINT, FLOWER, GLOWSTONE,
   debrisUsesRegistry, debrisIsUnlit, srgbToLinear,
 } from "../core/blocks.js";
+import { flowerPetalColors } from "../world/flowers.js";
+import { glowVariantAt, glowVariantColor } from "../world/glowstone.js";
 
 // Lift a linear tint's saturation and brightness: keep the hue, pull the
 // channels away from the luminance, then scale.
@@ -27,13 +29,12 @@ export function vividLinear(rgb, sat, gain) {
   ];
 }
 
-// One wall color in linear working space. Body rocks and the registry-first
-// dark families read their authored palette (a controlled moon white-grey,
-// a planet's own muted hue, a vivid TNT/portal); everything else reads the
-// measured texel first (via the injected `measure`, browser only) with the
-// registry as fallback. A per-slot override (a glowstone's own variant)
-// wins outright and skips the tint lift — its authored bright triple is
-// already saturated. Null without an id and no override (gray fallback
+// One wall color in linear working space, by priority: a per-slot override
+// (`debrisSlotColors`) wins outright and skips the tint lift — its authored
+// triple is already saturated; registry-first families (body rocks, TNT
+// likes, portal) read their authored palette; everything else reads the
+// measured texel (via the injected `measure`, browser only) with the
+// registry as fallback. Null without an id and no override (gray fallback
 // downstream). `measure` stays injected so this module never touches the
 // DOM/textures: headless callers pass null and read the registry.
 export function tintFor(id, srgbOverride = null, measure = null) {
@@ -43,9 +44,20 @@ export function tintFor(id, srgbOverride = null, measure = null) {
   // Self-lit families sit on their emissive floor (0.9, like their materials).
   const m = debrisIsUnlit(id) ? 0.9 : 1;
   const rgb = [srgbToLinear(c[0]) * m, srgbToLinear(c[1]) * m, srgbToLinear(c[2]) * m];
-  if (srgbOverride || id === GLOWSTONE) return rgb;
+  if (srgbOverride) return rgb;
   const rule = BODY_ROCK_IDS.has(id) ? DEBRIS_TINT.body : DEBRIS_TINT.normal;
   return vividLinear(rgb, rule.sat, rule.gain);
+}
+
+// The one read-before-clear rule for per-cell looks: a bloom throws its
+// petal hues, a glowstone its own variant's bright triple. Every break
+// path (hand, blast, carve, pine) reads this before clearing the cell's
+// variant state and journals the result on the slot; ordinary blocks
+// carry no override and resolve through measurement/registry instead.
+export function debrisSlotColors(id, x, y, z) {
+  if (id === FLOWER) return { color: null, colors: flowerPetalColors(x, y, z) };
+  if (id === GLOWSTONE) return { color: glowVariantColor(glowVariantAt(x, y, z)), colors: null };
+  return { color: null, colors: null };
 }
 
 // Per-slot tints for the debris: a slot's own color override (glowstone

@@ -1670,21 +1670,21 @@ let simTime = 0;
 // One debris flush per sim frame: drain every cause's journal and emit each
 // lot with its own shaping — hand breaks throw back along the aim axis, pine
 // overwrites puff upward, carve faces gush off the wall at their true face
-// centers with the measured texel colors and ride the vessel frame at a
-// fixed local recede, so the same 60 b/s look reads at any flight speed —
-// blasts spread uniformly.
+// centers and ride the vessel frame at a fixed local recede, so the same
+// 60 b/s look reads at any flight speed — blasts spread uniformly. Every
+// lot measures its texels through the shared reader, so a block throws the
+// same wall color however it broke; the registry only fills in headless.
 function flushBreaks() {
   const lots = drainBreaks();
   if (!lots) return;
   for (const lot of lots) {
-    const o = { cause: lot.cause, total: lot.total };
+    const o = { cause: lot.cause, total: lot.total, measure: averageBlockColor };
     if (lot.cause === "break") {
       camera.getWorldDirection(_debrisAxis);
       o.axis = [_debrisAxis.x, _debrisAxis.y, _debrisAxis.z];
     } else if (lot.cause === "pine") {
       o.bias = [0, 6, 0];
     } else if (lot.cause === "carve") {
-      o.measure = averageBlockColor;
       const rv = rocketVelocity();
       o.bias = carveRecedeVel(rv);
       o.lifeScale = carveLifeScale(rv);

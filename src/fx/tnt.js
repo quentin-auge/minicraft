@@ -17,7 +17,7 @@
 // After every blast, face-or-edge-connected liquid groups left with no solid
 // face- or edge-neighbor are purged back to air through an injected callback
 // (set via onLiquidPurge), so blasts never strand floating remnants.
-import { AIR, TNT, MEGA_TNT, ULTRA_TNT, FLOWER, GLOWSTONE, isLiquid, isTntLike } from "../core/blocks.js";
+import { AIR, TNT, MEGA_TNT, ULTRA_TNT, GLOWSTONE, isLiquid, isTntLike } from "../core/blocks.js";
 import { WORLD_RADIUS, topAt, dimInfinite, dimBound, dim, getBlock, setBlock, isCellProtected, colOcc, colTopIdx, chunkHasVoxels, frameBudgetScale } from "../core/store.js";
 import { dimUltra } from "../world/dimensions.js";
 import { ULTRA_MARGIN, ULTRA_Y_LO, ultraVolumeFor, volumeContains, boundingR, bodyBall, footprintCols, bandDrainMode, ULTRA_BAND1_HI, ULTRA_BAND2_HI } from "../world/ultravol.js";
@@ -33,8 +33,7 @@ import { pos, vel, setOnGround, addPlayerKnockback } from "../player/physics.js"
 import { computeMegaLaunch, megaFlyShove } from "../core/launch.js";
 import { flyOn } from "../player/fly.js";
 import { spawnBurst, spawnBurstBatch, spawnFlash, spawnFlashBatch, spawnFireballBatch, sharedFlashGeo, initBandShell, updateBandShell, hideBandShell, spawnDense, denseCount, noteDenseSpawn, resetDenseFx, flushDense } from "./particles.js";
-import { recordBreak } from "./debris.js";
-import { flowerPetalColors } from "../world/flowers.js";
+import { recordBreak, debrisSlotColors } from "./debris.js";
 import { PALETTES } from "./palettes.js";
 import { clearCellState } from "../world/clearcell.js";
 import { dressNoteBreak } from "../world/dress.js";
@@ -2234,12 +2233,12 @@ function clearCell(x, y, z, touched) {
   // A carved pine cell trims its garlands (overlay-only: no remesh needed,
   // the dress pass rebuilds from the dirty flag).
   dressNoteBreak(dim, x, y, z, id);
-  // A bloom carries its petal hues — read before the clear below drops the
-  // variant, so the debris throws the flower's own colors.
-  const flowerColors = id === FLOWER ? flowerPetalColors(x, y, z) : null;
+  // Per-cell look (bloom hues, glowstone variant) — read before the clear
+  // below drops the variant, so the debris throws the cell's own colors.
+  const slot = debrisSlotColors(id, x, y, z);
   clearCellState(x, y, z, id, clearTntCell);
   setBlock(x, y, z, AIR);
-  recordBreak(x, y, z, id, { colors: flowerColors, cause: "blast" });
+  recordBreak(x, y, z, id, { color: slot.color, colors: slot.colors, cause: "blast" });
   if (y >= MOON_MIN_Y) noteMoonDirty(); // deferred across band wipes (see explodeBand)
   if (touched) touched.push([x, y, z]);
   return true;
@@ -2794,9 +2793,9 @@ function carvePoolCellContents(x, y, z, kind, touched, pool) {
   // reverting to the default green.
   if (setBlock(x, y, z, AIR)) {
     dressNoteBreak(dim, x, y, z, bid);
-    const flowerColors = bid === FLOWER ? flowerPetalColors(x, y, z) : null;
+    const slot = debrisSlotColors(bid, x, y, z);
     clearCellState(x, y, z, bid, clearTntCell);
-    recordBreak(x, y, z, bid, { colors: flowerColors, cause: "blast" });
+    recordBreak(x, y, z, bid, { color: slot.color, colors: slot.colors, cause: "blast" });
     touched.push([x, y, z]);
   }
 }
