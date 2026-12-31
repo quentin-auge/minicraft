@@ -1661,13 +1661,15 @@ function nextMarch(nav, mob, fl) {
   // for a touchdown that needs the stance, deadlocking until the
   // replan net fires). On a weaving plan the projection can land on
   // a corner between cells: walk outward from the centre along the
-  // axis to the first point whose ground is the next level.
+  // axis to the first point whose ground is the next level, and still is
+  // a half-body further on: the corner of a turning tread carries nobody.
+  const carries = (x, z) => windowGroundAt(mob, x, z, want) === want;
   let point = null, pointAlong = 0;
   for (let d = 0; d <= 0.6 && !point; d += 0.1) {
     for (const a of d === 0 ? [cellAlong] : [cellAlong - d, cellAlong + d]) {
       if (a <= fl.marchAlong + 0.3) continue;
       const px = fl.ref.x + dirX * a, pz = fl.ref.z + dirZ * a;
-      if (windowGroundAt(mob, px, pz, want) === want) { point = { x: px, z: pz }; pointAlong = a; break; }
+      if (carries(px, pz) && carries(px + dirX * mob.hw, pz + dirZ * mob.hw)) { point = { x: px, z: pz }; pointAlong = a; break; }
     }
   }
   if (!point) return null;

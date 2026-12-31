@@ -16,6 +16,7 @@ import { planGroup } from "../../../src/mobs/forecast.js";
 import { entryTick, clearEntryClaims } from "../../../src/mobs/entry.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { normYaw } from "../../../src/mobs/corridor.js";
+import { makeFarmMob, farmTick } from "./audit/harness.mjs";
 
 function mulberry32(a) {
   return function () {
@@ -936,6 +937,43 @@ for (const [gx, gz, label] of [[8, 8, "diag"], [8, 0, "zigzag"]]) {
   assert.ok(maxDev <= PATH_DEV, `checker-${label}: stays on the path (dev ${maxDev.toFixed(2)} > ${PATH_DEV})`);
   assertClean(mob, `checker-${label}`);
   console.log(`PASS checker-${label} fidelity (dev ${maxDev.toFixed(2)}, ${ticks} ticks)`);
+}
+
+// A spiral over the void, three shapes, both rotations, up and down: the plan
+// may cut across by any drop the kind may take, and lands on its cells only.
+for (const [shape, ring] of Object.entries({
+  tight: [[0, 0], [1, 0], [1, 1], [0, 1]],
+  post: [[0, 0], [1, 0], [2, 0], [2, 1], [2, 2], [1, 2], [0, 2], [0, 1]],
+  wide: [[0, 0], [1, 0], [2, 0], [3, 0], [3, 1], [3, 2], [3, 3], [2, 3], [1, 3], [0, 3], [0, 2], [0, 1]],
+})) for (const down of [true, false]) {
+  for (let rot = 0; rot < 4; rot++) for (const n of [12, 16]) for (const mirror of [false, true]) for (const seed of [1, 2]) {
+    const tag = `spiral-${shape} ${KIND} ${down ? "down" : "up"} rot ${rot} n ${n} ${mirror} #${seed}`;
+    resetWorld("over"); setDimension("over");
+    const treads = Array.from({ length: n }, (_, i) => {
+      const [a, b] = ring[(i + rot * 2) % ring.length], [x, z] = mirror ? [b, a] : [a, b];
+      setBlock(x, 40 + i, z, STONE);
+      return { x, y: 41 + i, z };
+    });
+    if (down) treads.reverse();
+    const from = treads[0], to = treads[n - 1];
+    const m = makeFarmMob(KIND, from.x + 0.5, from.y, from.z + 0.5, seed, seed * 7);
+    const plan = assignNav(m, createTarget("block", { x: to.x, y: to.y - 1, z: to.z }));
+    assert.ok(plan, `${tag}: plannable`);
+    let level = from.y, t = 0;
+    for (; m.nav && t < 30 * 60; t++) {
+      farmTick([m], DT);
+      assert.ok(m.pos.y > 40.5, `${tag}: never falls off`);
+      const y = Math.round(m.pos.y);
+      if (y === level || m.hop || !hasSupport(m.pos.x, m.pos.y, m.pos.z, m.hw)) continue;
+      assert.ok(level - y <= m.maxDrop, `${tag}: a legal drop (${level} to ${y})`);
+      level = y;
+    }
+    assert.ok(!m.nav, `${tag}: ends its plan`);
+    // The plan may end above the last tread, mid-drop: let it land.
+    for (let k = 0; k < 60 && !hasSupport(m.pos.x, m.pos.y, m.pos.z, m.hw); k++) farmTick([m], DT);
+    assert.ok(Math.abs(m.pos.y - to.y) < 0.5, `${tag}: arrives (${m.pos.y.toFixed(1)}, ${t} ticks)`);
+  }
+  console.log(`PASS spiral-${shape} ${down ? "down" : "up"}`);
 }
 
 console.log("nav-exec.test.mjs: ALL PASS");
