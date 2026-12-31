@@ -48,7 +48,7 @@ console.log("PASS body-measure");
 
 // The boxes the player sees.
 const BOXES = {
-  pig: [2, 2], cow: [2, 2], cat: [1, 1], villager: [1, 2], baby_villager: [1, 1],
+  pig: [2, 2], cow: [2, 2], wolf: [2, 1], cat: [1, 1], villager: [1, 2], baby_villager: [1, 1],
 };
 for (const [kind, box] of Object.entries(BOXES)) {
   assert.deepEqual(specCircles(LIVESTOCK_SPECS[kind]).box, box, `${kind}: whole-cell box`);

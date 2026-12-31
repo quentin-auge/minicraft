@@ -94,7 +94,8 @@ export const LIVESTOCK_SPECS = {
       { body: 0xf5f0e6, light: 0xc9c5bd, nose: 0xd98a94, snout: 0xc9c5bd, eye: 0x111111 },
     ],
   },
-  // Master's wolf, body plan as data: hw/h are his AABB (0.30/0.90), parts
+  // Master's wolf, body plan as data at master's size (scaled down below,
+  // _wolfS): hw/h are his AABB (0.30/0.90), parts
   // straight from makeWolfMesh. Same farm capabilities and dry windows as
   // pig/cow (walk + float + grabbable, drop/stepUp 1) — NOT master's
   // jumping kind: the collar master keeps hidden (WOLF_SHOW_COLLAR=false)
@@ -143,7 +144,18 @@ function scaleBoxPart(p, s) {
   const at = Array.isArray(p.at?.[0])
     ? p.at.map((a) => a.map((v) => v * s))
     : p.at.map((v) => v * s);
-  return { ...p, size: p.size.map((v) => v * s), at };
+  return { ...p, at, ...(p.size ? { size: p.size.map((v) => v * s) } : {}),
+    ...(p.parts ? { parts: p.parts.map((q) => scaleBoxPart(q, s)) } : {}) };
+}
+// Uniformly scale every drawn part of a plan (tail anchor and parts too).
+const PART_KEYS = ["body", "head", "snout", "nostrils", "horns", "ears", "eyes", "legs", "tail", "spots", "extras"];
+function scalePlan(spec, s) {
+  const out = { ...spec };
+  for (const k of PART_KEYS) {
+    if (!spec[k]) continue;
+    out[k] = Array.isArray(spec[k]) ? spec[k].map((p) => scaleBoxPart(p, s)) : scaleBoxPart(spec[k], s);
+  }
+  return out;
 }
 function villagerSpec(label, hw, h) {
   const robe = (body, dark) => ({
@@ -179,6 +191,13 @@ for (const k of ["body", "head", "eyes", "legs"]) _villagerBaby[k] = scaleBoxPar
 _villagerBaby.extras = _villagerAdult.extras.map((e) => scaleBoxPart(e, _babyS));
 LIVESTOCK_SPECS.villager = _villagerAdult;
 LIVESTOCK_SPECS.baby_villager = _villagerBaby;
+// The wolf is master's plan scaled down so its ear crown (1.24) fits under
+// one block like the cat's (0.98): a 2x1 body, tail to snout.
+const _wolfS = 0.98 / 1.24;
+LIVESTOCK_SPECS.wolf = {
+  ...scalePlan(LIVESTOCK_SPECS.wolf, _wolfS),
+  hw: LIVESTOCK_SPECS.wolf.hw * _wolfS, h: LIVESTOCK_SPECS.wolf.h * _wolfS,
+};
 
 // Wet step window (normative, global): liquid entry/exit steps cap at
 // 1 for EVERY mob — banks only, never a wet multi-hop. The per-kind

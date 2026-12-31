@@ -39,16 +39,19 @@ assert.deepEqual(
 );
 assert.ok(wolfSpec.spawn && wolfSpec.footprint, "registry: wolf has spawn hook + footprint");
 // Footprint height is the visual top (specCircles), as for every farm
-// kind: the ears crown at 1.24, above master's nominal AABB h 0.90.
-assert.deepEqual(wolfSpec.footprint(), { hw: 0.30, h: 1.24 }, "registry: wolf footprint is master's hw + visual top");
-assert.equal(specCircles(LIVESTOCK_SPECS.wolf).h, 1.24, "spec: derived top is the ear crown");
+// kind: master's plan (ears crown 1.24, hw 0.30) scaled so the crown
+// fits under one block, like the cat.
+const WOLF_S = 0.98 / 1.24;
+const foot = wolfSpec.footprint();
+assert.ok(Math.abs(foot.h - 0.98) < 1e-9 && Math.abs(foot.hw - 0.30 * WOLF_S) < 1e-9, `registry: wolf footprint is the scaled plan (${JSON.stringify(foot)})`);
+assert.deepEqual(specCircles(LIVESTOCK_SPECS.wolf).box, [2, 1], "spec: the wolf is a 2x1 body");
 assert.ok(spawnCatalog().some((e) => e.key === "wolf" && e.label === "Wolf"), "menu B: Wolf is catalogued");
 assert.deepEqual([...createSpawnSelection().keys].sort(), ["baby_villager", "cat", "cow", "pig", "villager", "wolf"], "menu B: wolf joins the default selection");
 
 // Spec parity with pig/cow dry windows (not the cat's 5, not master's jump).
 assert.deepEqual(
-  { drop: LIVESTOCK_SPECS.wolf.drop, stepUp: LIVESTOCK_SPECS.wolf.stepUp, hw: LIVESTOCK_SPECS.wolf.hw },
-  { drop: 1, stepUp: 1, hw: 0.30 },
+  { drop: LIVESTOCK_SPECS.wolf.drop, stepUp: LIVESTOCK_SPECS.wolf.stepUp },
+  { drop: 1, stepUp: 1 },
   "spec: wolf steps like pig/cow",
 );
 assert.equal(LIVESTOCK_SPECS.wolf.colors.body, 0xc8cdd2, "spec: master's grey fur");
