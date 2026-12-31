@@ -9,7 +9,7 @@ import * as THREE from "three";
 import { registerMobType, registerMobSource, createMob } from "./registry.js";
 import {
   LIVESTOCK_SPECS, PIG_COUNT, COW_COUNT, setFarmSeed, pickPenSpawns,
-  specCircles, specColors, pickRobe, classifyColumn, pickScatterSpawns, scatterRand,
+  specCircles, drawnParts, specColors, pickRobe, classifyColumn, pickScatterSpawns, scatterRand,
   resolveCoatColor, paintRole,
 } from "./livestock.js";
 import {
@@ -48,7 +48,7 @@ let activeDim = "over";
 const mobs = new Set();
 
 let boxGeo = null;
-const INK_COLOR = 0x111111, HORN_COLOR = 0xd8d0c6; // eyes + nostrils share the ink
+const FIXED_COLORS = { ink: 0x111111, eye: 0x111111, horn: 0xd8d0c6 }; // kind-independent part colours
 // One shared vertex-color material for every merged static part, instanced
 // per kind (draw-call diet: ~17 meshes/mob became 0 — bodies, tails and
 // legs all instance into shared herd meshes).
@@ -133,51 +133,11 @@ export function quadGeometryFor(kind, which, robe = 0, tintHex = null) {
   // Roles come from the anatomical slot via the normative PAINT_ROLES
   // table — specs carry no coat fields.
   const paint = (hex, slot) => resolveCoatColor(tintHex, paintRole(slot), hex, col.body);
-  let parts;
-  if (which === "static") {
-    // Every part is optional data: kinds without a snout/eyes/ears (the
-    // biped villagers) simply omit the field. Head color/slot default to
-    // the coat (quadruped fur); a kind may point them elsewhere (the
-    // villager's fixed skin head), the ears.color precedent.
-    parts = [
-      { ...spec.body, color: paint(col.body, "body") },
-      ...(spec.spots ?? []).map((sp) => ({ ...sp, color: paint(col.spot, "marking") })),
-      ...(spec.head ? [{ ...spec.head, color: paint(col[spec.head.color ?? "body"], spec.head.slot ?? "head") }] : []),
-      ...(spec.snout ? [{ ...spec.snout, color: paint(col.snout, spec.snout.slot ?? "snout") }] : []),
-      ...(spec.nostrils?.at ?? []).map((at) => ({ size: spec.nostrils.size, at, color: paint(INK_COLOR, "nose") })),
-      ...(spec.horns?.at ?? []).map((at) => ({ size: spec.horns.size, at, color: paint(HORN_COLOR, "horns") })),
-      ...(spec.ears?.at ?? []).map((at) => ({ size: spec.ears.size, at, color: paint(col[spec.ears.color] ?? col.body, "ears") })),
-      ...(spec.eyes?.at ?? []).map((at) => ({ size: spec.eyes.size, at, color: paint(col.eye ?? INK_COLOR, "eyes") })),
-      // Generic extra parts (cat belly/nose, wolf belly/nose, villager
-      // neck/nose/arms): color is a key into the kind's (robe) color
-      // map, at single or per-instance list; the slot is the entry's
-      // `slot` field when it carries one (a nose piece, the cat's
-      // coat-exact markings), else marking. `faces` and `rotX` ride
-      // along when present (flush shells, leaned arms).
-      ...(spec.extras ?? []).flatMap((e) => {
-        const ats = Array.isArray(e.at[0]) ? e.at : [e.at];
-        return ats.map((at) => ({ size: e.size, at, color: paint(col[e.color] ?? col.body, e.slot ?? "marking"), ...(e.faces ? { faces: e.faces } : {}), ...(e.rotX ? { rotX: e.rotX } : {}) }));
-      }),
-    ];
-  } else if (!spec.tail) {
-    parts = [];
-  } else if (spec.tail.kind === "upright") {
-    parts = spec.tail.parts.map((tp) => ({ ...tp, color: paint(col[tp.color] ?? col.body, tp.slot ?? "tail") }));
-  } else if (spec.tail.kind === "coil") {
-    parts = [];
-    for (let ti = 0; ti < spec.tail.segs; ti++) {
-      const ta = ti * 2.4;
-      parts.push({
-        size: [0.08, 0.08, 0.08], color: paint(col.body, "tail"),
-        at: [Math.cos(ta) * 0.045, Math.sin(ta) * 0.045, -0.02 - ti * 0.055],
-      });
-    }
-  } else {
-    parts = [
-      { size: [0.09, 0.55, 0.09], at: [0, -0.27, -0.03], color: paint(col.body, "tail") },
-      { size: [0.13, 0.13, 0.13], at: [0, -0.58, -0.03], color: paint(col.leg ?? col.body, "tail") },
-    ];
-  }
+  // The one list of drawn boxes (livestock.js drawnParts, also what
+  // specCircles measures); only the colours are resolved here.
+  const parts = drawnParts(spec, which).map((p) => ({
+    ...p, color: paint(col[p.color] ?? FIXED_COLORS[p.color] ?? col.body, p.slot),
+  }));
   geo = mergedBoxes(parts);
   quadGeomCache.set(key, geo);
   return geo;
@@ -556,7 +516,7 @@ function makeFarmMob(kind, { x, z, y, dim, yaw, rand = Math.random }) {
   sceneRef.add(root);
   const mob = {
     type: kind, dim, pos: root.position, vel: new THREE.Vector3(),
-    hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
+    hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail, box: shape.box,
     grabR: shape.grabR, grabH: shape.grabH,
     grabSide: shape.grabSide, grabFront: shape.grabFront, grabBack: shape.grabBack,
     maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0,

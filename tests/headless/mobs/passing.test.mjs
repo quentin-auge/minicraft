@@ -167,7 +167,11 @@ function runScenario(cells, spawns, maxTicks, stop, onTick = null, extraWalls = 
     }
     separateFarmMobs(list, grid);
     if (onTick) onTick(list, t, R);
-    if (settle < 0 && stop(list, t)) { R.crossed = true; settle = 100; }
+    if (settle < 0 && stop(list, t)) {
+      R.crossed = true; settle = 100;
+      // Order is read here, at the crossing: past it the mobs wander free.
+      R.atCross = list.map((m) => ({ x: m.pos.x, z: m.pos.z }));
+    }
     if (settle >= 0 && --settle < 0) { R.ticks = t; break; }
     R.ticks = t;
   }
@@ -434,7 +438,7 @@ for (KIND of KINDS) {
      { x: 4.5, z: 2.5, yaw: -Math.PI / 2, seed: 22, goal: { x: 0.5, z: -6 } },
      { x: 6.5, z: 2.5, yaw: -Math.PI / 2, seed: 23, goal: { x: 0.5, z: -6 } }],
     1200, (list) => list[0].pos.x > 3.5 && list[2].pos.z < 0.5);
-  const [A1, A2, B1, B2] = r.final;
+  const [A1, A2, B1, B2] = r.atCross;
   console.log(`passing-files-corner: crossed ${r.crossed}@${r.ticks} maxPen ${r.maxPen.toFixed(3)} bothStalledWorst ${r.bothStalledWorst} passTicks ${r.passTicks} pre@${r.preAt} touch@${r.touchAt} maxJump ${r.maxJump.toFixed(3)} staleOff ${r.staleOff} wallDeep ${r.wallDeep}`);
   assert.ok(r.crossed, "opposed files must walk through the corner");
   // The leaders' apex is the tight-L T-bone (one head across the other's

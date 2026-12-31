@@ -1706,7 +1706,8 @@ floor(-60, -60, 60, 60);
 wet(0, 1, 0);
 for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
   if (Math.max(Math.abs(x), Math.abs(z)) !== 2) continue;
-  setBlock(x, 1, z, STONE); setBlock(x, 2, z, STONE);
+  // Sealed for this kind: one above what it can climb (the cat steps 5).
+  for (let y = 1; y <= LIVESTOCK_SPECS[KIND].stepUp + 1; y++) setBlock(x, y, z, STONE);
 }
 const rp = makeMob(10.5, 1, 0.5, 809);
 let rpFailsAt = -1;

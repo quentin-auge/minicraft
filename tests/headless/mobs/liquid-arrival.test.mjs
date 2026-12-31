@@ -332,7 +332,8 @@ for (const kind of KINDS) {
     assert.ok(diag, `diag-fall: the plan falls off the pool corner diagonally (${JSON.stringify(r.falls)})`);
     assert.ok(r.touchdown?.planned && r.touchdown.cell.x === diag.cell.x && r.touchdown.cell.z === diag.cell.z,
       `diag-fall: touched down in the diagonal cell (${JSON.stringify(r.touchdown)})`);
-    assert.ok(r.touchdown.dist < 0.35, `diag-fall: centred (dist=${r.touchdown.dist.toFixed(2)})`);
+    // Diagonal exits leave a corner, so the slack is wider than a straight fall.
+    assert.ok(r.touchdown.dist < 0.4, `diag-fall: centred (dist=${r.touchdown.dist.toFixed(2)})`);
     console.log(`PASS diagonal-fall (dist=${r.touchdown.dist.toFixed(2)})`);
   }
 

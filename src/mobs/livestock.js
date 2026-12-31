@@ -248,47 +248,87 @@ export function paintRole(slot) {
   return role;
 }
 
-// Body circles derived from the visual spec: core half-width plus nose
-// and tail circles placed along the body axis (so the mover and the
-// separation pass cover the protruding head and tail without widening
-// the flanks), and the top of the highest part (so headroom covers
-// heads and horns, not just the body box). Also derives the grab box: the
-// full visual footprint (head/snout/horns/tail/sides) as a yaw-independent
-// radius, so the slightest ray intersection latches — no margin, exact
-// extents. Physics keeps the tight hw/h; only picking reads grabR/grabH.
+// The drawn body, one list: every box of a kind with its anatomical slot
+// and colour key. The mesh builder (farm.js) bakes exactly these boxes and
+// specCircles measures exactly these boxes, so what is drawn and what the
+// body measures can never disagree. "tail" boxes are relative to the tail
+// anchor (`spec.tail.at`), like the instanced tail mesh.
+export function drawnParts(spec, which) {
+  if (which === "tail") {
+    const t = spec.tail;
+    if (!t) return [];
+    if (t.kind === "upright") return t.parts.map((p) => ({ slot: "tail", ...p }));
+    if (t.kind === "coil") {
+      return Array.from({ length: t.segs }, (_, i) => ({
+        slot: "tail", color: "body", size: [0.08, 0.08, 0.08],
+        at: [Math.cos(i * 2.4) * 0.045, Math.sin(i * 2.4) * 0.045, -0.02 - i * 0.055],
+      }));
+    }
+    return [
+      { slot: "tail", color: "body", size: [0.09, 0.55, 0.09], at: [0, -0.27, -0.03] },
+      { slot: "tail", color: "leg", size: [0.13, 0.13, 0.13], at: [0, -0.58, -0.03] },
+    ];
+  }
+  // Every part is optional data (the biped villagers carry no snout or
+  // ears). One spec entry may stand at several places (`at` list).
+  const out = [];
+  const add = (part, slot, color) => {
+    if (!part) return;
+    for (const at of Array.isArray(part.at[0]) ? part.at : [part.at]) out.push({ slot, color, ...part, at });
+  };
+  add(spec.body, "body", "body");
+  for (const p of spec.spots ?? []) add(p, "marking", "spot");
+  add(spec.head, "head", "body");
+  add(spec.snout, "snout", "snout");
+  add(spec.nostrils, "nose", "ink");
+  add(spec.horns, "horns", "horn");
+  add(spec.ears, "ears", "body");
+  add(spec.eyes, "eyes", "eye");
+  for (const p of spec.extras ?? []) add(p, "marking", "body");
+  return out;
+}
+
+// Exact extents of a list of drawn boxes, tilt (`rotX`) included.
+function partsExtent(parts, origin = [0, 0, 0]) {
+  const e = { front: -Infinity, back: Infinity, side: 0, top: -Infinity };
+  for (const { size, at, rotX = 0 } of parts) {
+    const c = Math.abs(Math.cos(rotX)), n = Math.abs(Math.sin(rotX));
+    const hy = (size[1] * c + size[2] * n) / 2, hz = (size[2] * c + size[1] * n) / 2;
+    e.front = Math.max(e.front, origin[2] + at[2] + hz);
+    e.back = Math.min(e.back, origin[2] + at[2] - hz);
+    e.side = Math.max(e.side, Math.abs(origin[0] + at[0]) + size[0] / 2);
+    e.top = Math.max(e.top, origin[1] + at[1] + hy);
+  }
+  return e;
+}
+
+// Body shape measured on the drawn parts (legs included), never estimated:
+// - nose and tail circles along the body axis, so the mover and the
+//   separation pass cover the head and the tail without widening the flanks;
+// - `h`, the top of the highest part, so headroom covers heads and horns;
+// - the grab box, the full visual footprint (physics keeps the tight hw/h);
+// - `length`, tail tip to snout tip, and `box`, the whole cells the body
+//   fits in ([length, height]) — the size every step eligibility reads.
 // Pure and headless-testable.
-const CIRCLE_PARTS = ["body", "head", "snout", "eyes", "nostrils", "horns", "legs", "spots", "ears", "extras"];
-// Rearward slack for the tail group origin: exact for backward tails
-// (pig coil), a conservative overestimate for hanging ones (cow strand)
-// — stopping earlier near walls behind is always the safe direction.
-const TAIL_BACK_EXTRA = 0.3;
+const wholeCells = (v) => Math.max(1, Math.ceil(v - 1e-6));
 export function specCircles(spec) {
   const hw = spec.hw ?? 0.3;
-  let top = spec.h ?? 1, front = hw, back = -hw, side = hw, noseW = 0;
-  for (const k of CIRCLE_PARTS) {
-    const raw = spec[k];
-    if (!raw) continue;
-    // `extras` is a part list; every other key is a single part.
-    for (const p of Array.isArray(raw) ? raw : [raw]) {
-      if (!p?.size || !p?.at) continue;
-      const ats = Array.isArray(p.at[0]) ? p.at : [p.at];
-      for (const a of ats) {
-        front = Math.max(front, a[2] + p.size[2] / 2);
-        back = Math.min(back, a[2] - p.size[2] / 2);
-        side = Math.max(side, Math.abs(a[0]) + p.size[0] / 2);
-        top = Math.max(top, a[1] + p.size[1] / 2);
-        if (k === "head" || k === "snout") noseW = Math.max(noseW, p.size[0] / 2);
-      }
-    }
-  }
-  if (spec.tail?.at) back = Math.min(back, spec.tail.at[2] - TAIL_BACK_EXTRA);
+  const body = drawnParts(spec, "static");
+  const legs = (spec.legs?.at ?? []).map((at) => ({ size: spec.legs.size, at }));
+  const all = [partsExtent([...body, ...legs]), partsExtent(drawnParts(spec, "tail"), spec.tail?.at)];
+  const front = Math.max(hw, ...all.map((e) => e.front));
+  const back = Math.min(-hw, ...all.map((e) => e.back));
+  const side = Math.max(hw, ...all.map((e) => e.side));
+  const top = Math.max(spec.h ?? 1, ...all.map((e) => e.top));
+  const noseW = Math.max(spec.head?.size[0] ?? 0, spec.snout?.size[0] ?? 0) / 2;
   const noseR = Math.min(hw, noseW || hw);
   const tailR = Math.min(hw * 0.7, 0.22);
-  // Axial extents for the oriented pick box (flanks = torso, front = head):
-  // the ray is tested in the mob's yaw frame, so flanks stay tight while
-  // the head still latches head-on. No margin, exact visual extents.
-  const grabR = Math.max(front, -back, side);
-  return { hw, h: top, grabR, grabH: top, grabSide: side, grabFront: front, grabBack: -back, nose: { along: front - noseR, r: noseR }, tail: { along: back + tailR, r: tailR } };
+  const length = front - back;
+  return {
+    hw, h: top, length, box: [wholeCells(length), wholeCells(top)],
+    grabR: Math.max(front, -back, side), grabH: top, grabSide: side, grabFront: front, grabBack: -back,
+    nose: { along: front - noseR, r: noseR }, tail: { along: back + tailR, r: tailR },
+  };
 }
 
 // World seed for deterministic pen draws. Movements wander freely; only the
