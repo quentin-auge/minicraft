@@ -41,6 +41,7 @@
 // head-on at a 2-wide with no commit is captured outright (captureTwoWide,
 // deterministic backstop after a refused or empty violet scan): the passage
 // opens with no approach walk.
+import { comingOut, crowding } from "./encounter.js";
 import { ENTRY_P, ENTRY_SCAN_T, ENTRY_TIMEOUT, ENTRY_COOL_T, ENTRY_STALL_T, CARDINALS, findEntries, dirVec, snapCardinal, normYaw, isTwoWideMouth, mouthPairCells, mouthKey, mouthCellKey } from "./corridor.js";
 import { makeCellFree, makeCellSolid, makeCellSolidTall, dropLane, NO_EXPIRY, segmentWalkable, mobFloatDrive, commitStanceCellY, datumCellAt, levelFreeAt, levelBankAt, levelSolidAt, effStepUp, makeStepOk, aabbIntersectsSolid, SOFT_NOSE_GRACE, lipGraze } from "./step.js";
 import { roamSpan, ARRIVE_D, SPAN_MAX, exitMouth, ALIGN_T } from "./roam.js";
@@ -432,6 +433,10 @@ export function entryTick(mob, dt, rand = Math.random, ctx = {}) {
     const near = segmentWalkable(mob, mob.pos.x, mob.pos.z, slot.x, slot.z) ||
       segmentWalkable(mob, mob.pos.x, mob.pos.z, e.x - ax, e.z - az);
     if (!near) continue;
+    // Somebody is coming out of it, or a crowd stands before it: another one.
+    const here = { x: mob.pos.x, y: cur, z: mob.pos.z }, in0 = { x: slot.x, y: cur, z: slot.z };
+    if (comingOut(mob, mob._tickPeers, [here, in0, { x: slot.x + ax * 5, y: cur, z: slot.z + az * 5 }])) continue;
+    if (!mob.nav && crowding(mob, Math.atan2(slot.x - mob.pos.x, slot.z - mob.pos.z)) > 1) continue;
     pick = e; pickKey = key; target = slot; sax = ax; saz = az;
     break;
   }

@@ -92,21 +92,15 @@ for (const KIND of KINDS) {
     if (t % 30 === 0) holdProgress(held);
     assert.equal(progressTick(held, DT), null, "ledger: holds re-anchor");
   }
-  const busy = { pos: { x: 0, y: 1, z: 0 }, _turnAway: 1 };
-  for (let t = 0; t < 120; t++) assert.equal(progressTick(busy, DT), null, "ledger: a running maneuver defers");
-  busy._turnAway = 0;
-  assert.equal(progressTick(busy, DT), "stuck", "ledger: trips the tick the maneuver ends");
-  // A maneuver flag that never ends (stale detour, endless turn-away) holds
-  // the trip off DEFER_MAX at most.
-  const stale = { pos: { x: 0, y: 1, z: 0 }, _turnAway: 1e9 };
+  const busy = { pos: { x: 0, y: 1, z: 0 }, hop: {} };
+  for (let t = 0; t < 120; t++) assert.equal(progressTick(busy, DT), null, "ledger: a hop defers");
+  busy.hop = null;
+  assert.equal(progressTick(busy, DT), "stuck", "ledger: trips the tick the hop ends");
+  const stale = { pos: { x: 0, y: 1, z: 0 }, hop: {} };
   let st = null, sAt = -1;
   for (let t = 0; t < 600 && !st; t++) { st = progressTick(stale, DT); if (st) sAt = t; }
-  assert.equal(st, "stuck", "ledger: a never-ending maneuver still trips");
+  assert.equal(st, "stuck", "ledger: a hop that never ends still trips");
   assert.ok(Math.abs((sAt + 1) * DT - DEFER_MAX) < 2 * DT, `ledger: trips at DEFER_MAX (t=${((sAt + 1) * DT).toFixed(2)})`);
-  const staleDetour = { pos: { x: 0, y: 1, z: 0 }, _detour: true, roam: { mode: "commit", entry: true } };
-  let sd = null, sdAt = -1;
-  for (let t = 0; t < 600 && !sd; t++) { sd = progressTick(staleDetour, DT); if (sd) sdAt = t; }
-  assert.ok(Math.abs((sdAt + 1) * DT - UNSTICK_T) < 2 * DT, "ledger: a stale detour flag under an entry commit never defers");
   // Circling in place (a wall ride looping a tiny trough): radius 0.4 m,
   // one lap per second — leaves the small disc, never the pacing disc.
   const orbiter = { pos: { x: 0.4, y: 1, z: 0 }, yaw: 0 };

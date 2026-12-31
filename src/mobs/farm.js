@@ -13,16 +13,16 @@ import {
   resolveCoatColor, paintRole,
 } from "./livestock.js";
 import {
-  FARM_WALK, PICK_COMFORT,
+  FARM_WALK, pickStride,
   tickFarmMob, separateFarmMobs, mobBlockedAt, applyLegPose,
 } from "./mover.js";
-import { passesFar } from "./crossing.js";
+import { comingOutFar, noteFar, passesFar } from "./encounter.js";
 import { planGroup } from "./forecast.js";
 import { flushDynamicNavs, clearNav } from "./nav.js";
 import { releaseSoakToPending } from "./soak.js";
-import { buildMobGrid } from "./grid.js";
+import { buildMobGrid, queryMobGrid } from "./grid.js";
 import {
-  aabbIntersectsSolid, strideTarget, datumSupportAt, resolveSupport, TURN_RATE, SPIN,
+  aabbIntersectsSolid, datumSupportAt, resolveSupport, TURN_RATE, SPIN,
   groundWindowAt, effStepUp, wetDropOf, mobFloatDrive, commitStanceCellY, stepWindowDepth,
   centerHeadroom, liquidSurface,
 } from "./step.js";
@@ -535,28 +535,7 @@ function makeFarmMob(kind, { x, z, y, dim, yaw, rand = Math.random }) {
   return mob;
 }
 
-function pickTarget(mob, rand = Math.random, peers = null, grid = null) {
-  // Single unified path: random stride validated end-to-end (destination
-  // rules plus the whole segment via strideTarget). Pen fence, house walls,
-  // and troughs bound targets emergently — no pen fork: a stride through a
-  // wall simply fails validation, so only walkable targets come back.
-  // Mob-aware picking adds the blocked check: strides ending on another
-  // mob's body (with a comfort margin) are refused exactly like steps into
-  // walls; passing near peers stays legal. Deliberate routing around a
-  // blocker lives in pickDetourTarget (mover), used by the stuck path when
-  // random picks keep failing.
-  if (!peers) return strideTarget(mob, null, rand);
-  // Mob-aware retries: strides ending on another mob's body (with a
-  // comfort margin) are refused exactly like steps into walls; passing
-  // near peers stays legal, only the destination cell is vetoed.
-  const blocked = (x, z) => mobBlockedAt(mob, x, z, mob.pos.y, peers, PICK_COMFORT, grid);
-  for (let t = 0; t < 4; t++) {
-    const s = strideTarget(mob, null, rand);
-    if (!s) return null;
-    if (!blocked(s.x, s.z)) return s;
-  }
-  return strideTarget(mob, null, rand);
-}
+const pickTarget = pickStride;
 
 const sepBuf = [];
 
@@ -849,8 +828,6 @@ function abortEngagedState(mob) {
   mob.followLine = null;
   mob.passage = null;
   mob._onewide = null;
-  mob._detour = null;
-  mob._turnAway = 0;
   mob._planHold = null;
   mob._prevForce = null;
   mob._detachFor = null;
@@ -972,7 +949,7 @@ function discHitsSolid(mob, x, z, baseY) {
 }
 
 // Lite tick: never-freeze kinematics toward the current wander target
-// (validated end-to-end by strideTarget when picked). Blocked steps
+// (validated end-to-end when picked, mover.js pickStride). Blocked steps
 // escalate: level-change hop (front-point groundWindowAt dy ±1) →
 // sidestep ladder → immediate re-pick. Complex latched states never
 // reach here (tickFarmMobs promotes them).
@@ -1017,7 +994,16 @@ function driftTick(mob, dt, rand, peers = null, grid = null) {
     applyLegPose(mob);
     return;
   }
-  if (!mob.target) mob.target = strideTarget(mob, null, rand);
+  noteFar(mob);
+  mob._tickPeers = grid ? queryMobGrid(grid, mob.pos.x, mob.pos.z, 8) : peers;
+  // Somebody in the way stops the mob, never one it passes or walks away from.
+  const nearer = (o, x, z) => Math.hypot(o.pos.x - x, o.pos.z - z) < Math.hypot(o.pos.x - mob.pos.x, o.pos.z - mob.pos.z);
+  const trySpot = (x, z) => (mob._tickPeers?.some((o) => nearer(o, x, z) && !passesFar(mob, o) && mobBlockedAt(mob, x, z, mob.pos.y, [o]))
+    ? null : liteSpotAt(mob, x, z));
+  const stride = () => pickStride(mob, rand, peers, grid);
+  if (!mob.target) mob.target = stride();
+  // Somebody is coming out of the narrow way ahead: go elsewhere.
+  for (let k = 0; k < 4 && comingOutFar(mob, mob._tickPeers); k++) mob.target = stride();
   if (!mob.target) {
     // No legal stride anywhere: scan the ladder around the current
     // heading for any standable spot and walk there; truly enclosed
@@ -1026,8 +1012,7 @@ function driftTick(mob, dt, rand, peers = null, grid = null) {
     for (const off of LADDER_OFFS) {
       const h = mob.yaw + off;
       const tx = mob.pos.x + Math.sin(h) * 0.6, tz = mob.pos.z + Math.cos(h) * 0.6;
-      const sp = liteSpotAt(mob, tx, tz);
-      if (sp && !(peers && mobBlockedAt(mob, tx, tz, mob.pos.y, peers, 0, grid))) {
+      if (trySpot(tx, tz)) {
         mob.target = { x: tx, z: tz };
         moved = true;
         break;
@@ -1042,7 +1027,7 @@ function driftTick(mob, dt, rand, peers = null, grid = null) {
   const dx = mob.target.x - mob.pos.x, dz = mob.target.z - mob.pos.z;
   const dist = Math.hypot(dx, dz);
   if (dist < 0.35) {
-    mob.target = strideTarget(mob, null, rand);
+    mob.target = stride();
     return;
   }
   const wantYaw = Math.atan2(dx, dz);
@@ -1057,10 +1042,6 @@ function driftTick(mob, dt, rand, peers = null, grid = null) {
   }
   const stepLen = Math.min(mob.speed * dt, dist);
   const mainNx = mob.pos.x + (dx / dist) * stepLen, mainNz = mob.pos.z + (dz / dist) * stepLen;
-  const peerBlocked = (x, z) => peers != null &&
-    mobBlockedAt(mob, x, z, mob.pos.y, peers, 0, grid) &&
-    mobBlockedAt(mob, x, z, mob.pos.y, peers.filter((o) => !passesFar(mob, o)), 0);
-  const trySpot = (x, z) => (peerBlocked(x, z) ? null : liteSpotAt(mob, x, z));
   // Detour heading (sidestep in progress): keep sliding along it until
   // the main line clears — re-deciding from scratch every tick would
   // turn-in-place against the ladder heading and freeze at the face.
@@ -1141,7 +1122,7 @@ function driftTick(mob, dt, rand, peers = null, grid = null) {
   }
   // Nothing legal around: re-pick now (next tick walks the new target;
   // this tick turns toward it — never a parked freeze).
-  mob.target = strideTarget(mob, null, rand);
+  mob.target = stride();
   if (mob.target) {
     const nErr = normYaw(Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z) - mob.yaw);
     mob.yaw += Math.max(-maxTurn, Math.min(maxTurn, nErr));

@@ -63,14 +63,8 @@ export function progressTick(mob, dt) {
   if (bx * bx + bz * bz > PACE_R * PACE_R || Math.abs(dy) > UNSTICK_R) {
     p.bx = x; p.bz = z; p.bt = 0; p.bturn = 0;
   } else { p.bt += dt; p.bturn += turned; }
-  // A recovery maneuver already running (peer turn-away, a live stuck
-  // detour commit, a shore hop) owns the moment: the clocks keep counting
-  // and trip the tick it ends if it did not help, but never cancel it
-  // halfway — up to DEFER_MAX: a maneuver that has not moved the body by
-  // then has failed (and a stale flag can never hold the trip off).
-  const maneuver = (mob._turnAway ?? 0) > 0 || mob.hop ||
-    (mob._detour === true && mob.roam?.mode === "commit" && mob.roam.entry !== true && mob.roam.escape !== true);
-  if (maneuver && p.at < DEFER_MAX) return null;
+  // A hop in the air owns the moment, up to DEFER_MAX.
+  if (mob.hop && p.at < DEFER_MAX) return null;
   if (p.at >= UNSTICK_T) return "stuck";
   if (p.bt >= PACE_T) return "pace";
   if (p.bturn >= ORBIT_TURN) return "orbit";
@@ -146,8 +140,7 @@ export function installEscape(mob, esc, ghost = false) {
   dropLane(mob);
   mob.followLine = null; mob.turnHold = 0; mob.noseTurn = null;
   forfeitEntry(mob);
-  mob._detour = false; mob._turnAway = 0; mob._peerHold = false; mob._holdTurn = false;
-  mob._planHold = null; mob._rebase = false; mob._peerStall = 0; mob.servoStall = 0;
+  mob._planHold = null; mob._rebase = false; mob.servoStall = 0;
   mob.stuckT = 0;
   const d = Math.max(ESCAPE_MIN, esc.dist);
   const t = { x: mob.pos.x + Math.sin(esc.heading) * d, z: mob.pos.z + Math.cos(esc.heading) * d };
@@ -187,7 +180,7 @@ export function unstick(mob, trip, ctx) {
   if (!esc && ctx.floating && ctx.hop) {
     for (let i = 0; i < HEADINGS; i++) {
       const h = normYaw(mob.yaw + (i * 2 * Math.PI) / HEADINGS);
-      if (ctx.hop(mob, Math.sin(h), Math.cos(h))) {
+      if (ctx.hop(mob, Math.sin(h), Math.cos(h), repeat)) {
         mob.yaw = h; mob.yawTarget = h;
         return "hop";
       }

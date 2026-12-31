@@ -25,7 +25,7 @@ import { WALL_ALLOW } from "./collide.js";
 import {
   liquidDriftLevelAt, liquidLandingBelow, liquidLiddedRideAt,
   liquidSurfaceTopAt, floatRideTargetY, liquidOverlapAt, bodyClearOfLiquid, liquidExitClear,
-  liquidRideTargetY, liquidLidTargetAt, liquidGrazeHeight, liquidFootprintLidded, liquidBodyFitsAt,
+  liquidLidTargetAt, liquidGrazeHeight, liquidFootprintLidded, liquidBodyFitsAt,
   liquidRideLevelFor,
 } from "./liquidcolumn.js";
 
@@ -84,18 +84,15 @@ const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 // facing read the post-turn yaw exactly like the inline drives did, while
 // probes closing over a pre-turn predicate keep it. Returns {err, dist} —
 // dist 0 covers refused steps and spin-in-place ticks alike.
-// Continuous turn-walk profile (opt-in, `curve: true`): the legacy cos(err)
-// stride below SPIN, then a quadratic fade to zero at TURN_FADE_END instead
-// of the hard cut at SPIN. The cut made every turn past ~70° a halt (36% of
-// the stride to nothing in one tick) and a turn vetoed right at the
-// threshold flickered move/stop every tick; the fade walks a tightening arc
-// into the turn and out of it, and a reversal past ~126° still pivots.
-export const TURN_FADE_END = 2.0;
+// Continuous turn-walk profile (opt-in, `curve: true`): cos(err) of the stride
+// below SPIN, then a linear fade to zero at TURN_FADE_END — the body walks a
+// tightening arc into the turn and out of it; only a near reversal pivots.
+export const TURN_FADE_END = 2.6;
 export function turnWalk(err) {
   if (err < SPIN) return Math.cos(err);
   if (err >= TURN_FADE_END) return 0;
   const k = (TURN_FADE_END - err) / (TURN_FADE_END - SPIN);
-  return Math.cos(SPIN) * k * k;
+  return Math.cos(SPIN) * k;
 }
 
 // Speed governor: one tick never moves a body further than this many
@@ -906,7 +903,7 @@ function hopPose(hp, t) {
 // unit direction (ux, uz): the centre, or — when a riser right behind the
 // tread would swallow the snout — pulled back until the nose rests against
 // it. The feet never leave the cell, so support and stance hold. `side` moves
-// the whole line aside (a crossing, crossing.js).
+// the whole line aside (a crossing, encounter.js).
 export function landingPose(mob, cx, y, cz, ux, uz, side = null) {
   const sx = side?.x ?? 0, sz = side?.z ?? 0, x = cx + 0.5 + sx, z = cz + 0.5 + sz;
   const reach = Math.min(...[[ux, sx], [uz, sz]].map(([u, s]) => (Math.abs(u) > 1e-9 ? (0.49 + s * Math.sign(u)) / Math.abs(u) : Infinity)));

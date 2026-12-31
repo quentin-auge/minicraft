@@ -29,6 +29,7 @@ import { dropAllowed } from "./livestock.js";
 import { canStepDraw } from "./arbiter.js";
 import { probeYOverlap, worstPairPenAt, CROSS_BUDGET } from "./collide.js";
 import { onewideMeetingLive, isOnewideCell, isOnewideSeamEdge, seamPoint, lockSeamPoint, SEAM_LOCK_R } from "./onewide.js";
+import { comingOut, flightRoute } from "./encounter.js";
 import { normYaw } from "./corridor.js";
 
 // How far ahead the mob looks for an eligible drop/jump (cells).
@@ -180,26 +181,10 @@ export function installStepCommit(mob, found, heading, flightCells = null) {
   };
 }
 
-// Landing peer veto (density rule, every install source): a step
-// whose landing pose already penetrates a volume-overlapping peer
-// past the crossing budget is not installed into the crowd — the
-// caller falls to its next candidate (tier order preserved) or
-// defers the take a tick (qualification stays pinned). The probe
-// pose interval is judged against each peer's full commit volume
-// (probeYOverlap), so Δ is read from the step itself and a peer
-// aloft on its own flight counts. Peers come from the tick context
-// (`mob._tickPeers`, stamped by the mover each tick) or an explicit
-// argument; absent peers (direct unit calls) the veto is off.
-//
-// Two exemptions keep the rules that already own those meetings in
-// charge: no veto at all for a closed 1-wide rail member (R8 yields
-// and the path-exiter abort own its landings) or on an ISOLATED
-// tread — no supported same-level neighbour cell, so the step is
-// the mob's sole issue out of a one-cell pad or a 1x1 pit (support
-// is the test: a fit alone would read a void column as standing);
-// and entrant (violet) peers never count as blockers — the
-// path-exiter rule owns them, and an exiter must not wait on it.
-function vetoExemptMob(mob) {
+// May the mob set out on this step: its landing is free, and nobody inside the
+// flight is coming down (or up) it? Never asked of a mob on a lone tread or a
+// closed rail, whose steps are its only way out.
+function soleIssue(mob) {
   if (mob._onewide?.closed) return true;
   const L = commitStanceCellY(mob);
   const cx0 = Math.floor(mob.pos.x), cz0 = Math.floor(mob.pos.z);
@@ -208,9 +193,9 @@ function vetoExemptMob(mob) {
   }
   return true;
 }
-export function landingBlockedByPeer(mob, found, peers = null) {
+export function stepTaken(mob, found, peers = null) {
   const list = peers ?? mob._tickPeers;
-  if (!list?.length || vetoExemptMob(mob)) return false;
+  if (!list?.length || soleIssue(mob)) return false;
   const sx = Math.sin(found.yaw), sz = Math.cos(found.yaw);
   for (const o of list) {
     if (o === mob || !o.alive || o.roam?.entry === true) continue;
@@ -219,7 +204,8 @@ export function landingBlockedByPeer(mob, found, peers = null) {
     const w = worstPairPenAt(found.x, found.z, sx, sz, mob.hw, mob.nose, mob.tail, o, 0, 0);
     if (w && w.pen > CROSS_BUDGET) return true;
   }
-  return false;
+  if (!list.some((o) => o !== mob && Math.hypot(o.pos.x - mob.pos.x, o.pos.z - mob.pos.z) < FLIGHT_MAX_CELLS + 3)) return false;
+  return comingOut(mob, list, flightRoute(mob, found, found.flightCells ?? extendFlight(mob, found).slice(1))) != null;
 }
 
 // Recency ban: ground stood on lately (takeoffs and landings, expiring
@@ -580,12 +566,12 @@ export function maybeTakeStair(mob, rand = Math.random, ctx = {}) {
   // stairs-into-1wide (part brushes 12 → 51).
   const freeFlight = (opts) => {
     const f = detectStairFlight(mob, opts);
-    return f && !landingBlockedByPeer(mob, f, peers) ? f : null;
+    return f && !stepTaken(mob, f, peers) ? f : null;
   };
   let found;
   if (clearOnly) {
     const lip = lipFlight(mob, heading);
-    if (lip && !landingBlockedByPeer(mob, lip, peers)) {
+    if (lip && !stepTaken(mob, lip, peers)) {
       const cells = extendFlight(mob, lip, { ignoreTrail: true });
       found = { ...lip, cells, flightCells: cells.slice(1) };
     }
@@ -773,7 +759,7 @@ export function tryEscapeStep(mob, peers = null) {
   if (meet.live && sameLevelPocket(mob, 32) !== true && !meet.stuckLong) return false;
   const basinAllowed = cands.some((f) => f.quality === "basin") && basinOk(mob, cands);
   const eligible = cands.filter((f) => f.quality !== "basin" || basinAllowed)
-    .filter((f) => !landingBlockedByPeer(mob, f, peers));
+    .filter((f) => !stepTaken(mob, f, peers));
   if (!eligible.length) return false;
   const best = pickEscapeStep(mob, eligible);
   if (!best) return false;
@@ -1056,7 +1042,7 @@ export function tickLedgeExposure(mob, dt = 0, _stuck = false, fairGame = true, 
   // pinned but installs nothing this tick — the next best free edge
   // (tier order unchanged) takes instead, and if none stands free
   // the mob simply waits at the lip for the landing to clear.
-  const freeEligible = eligible.filter((f) => !landingBlockedByPeer(mob, f, peers));
+  const freeEligible = eligible.filter((f) => !stepTaken(mob, f, peers));
   let chosen = pickEscapeStep(mob, freeEligible);
   if (!chosen) {
     // The picker refuses traps by design; an escalated sole trap is
@@ -1181,7 +1167,7 @@ export function chainStepCommit(mob, peers = null) {
   const flight = detectStairFlight(mob, {
     maxTurn: STEP_TURN_MAX, refYaw, ignoreTrail: true, minCells: 1, straightFirst: true,
   });
-  if (flight && !landingBlockedByPeer(mob, flight, peers)) {
+  if (flight && !stepTaken(mob, flight, peers)) {
     // Corner-cycle guard on chain continuations that are NOT the
     // queued treads of a detected flight (those ride unguarded
     // above): a re-detected hop is the loop engine around a seam
@@ -1192,7 +1178,7 @@ export function chainStepCommit(mob, peers = null) {
   }
   // Fallback: a single continuing step (straight first, landing free).
   const cands = scanStepAll(mob, FLIGHT_SCAN, STEP_TURN_MAX, refYaw, { ignoreTrail: true })
-    .filter((s) => !landingBlockedByPeer(mob, s, peers))
+    .filter((s) => !stepTaken(mob, s, peers))
     .sort((a, b) =>
       ((a.turn > STEP_STRAIGHT ? 1 : 0) - (b.turn > STEP_STRAIGHT ? 1 : 0)) ||
       (a.turn - b.turn) || (a.d - b.d));
@@ -1214,11 +1200,23 @@ export function leaveTread(mob, peers = null) {
   if (!tread || DIRS8.some(([dx, dz]) => walksOnFlat(mob, tread.x, tread.z, dx, dz, L))) return false;
   const ahead = mob.roam?.stepYaw ?? mob.yaw;
   const step = scanStepAll(mob, 1, Infinity, ahead, { ignoreTrail: true })
-    .filter((s) => !landingBlockedByPeer(mob, s, peers))
+    .filter((s) => !stepTaken(mob, s, peers))
     .sort((a, b) => (a.turn - b.turn) || (a.stacked - b.stacked))[0];
   if (!step) return false;
   installStepCommit(mob, step, step.yaw);
   if (step.turn > STEP_TURN_MAX) mob.roam.nose = ahead;
+  mob.roam.align = true;
+  return true;
+}
+
+// Back down (or up) the flight the mob just started, toward `from`: the step
+// behind that leads there. False when there is none (it crosses instead).
+export function stepBack(mob, from) {
+  if (!canStepDraw(mob)) return false;
+  const way = Math.atan2(from.x - mob.pos.x, from.z - mob.pos.z);
+  const step = scanStepAll(mob, 1, STEP_TURN_MAX, way, { ignoreTrail: true }).filter((s) => !s.stacked).sort((a, b) => a.turn - b.turn)[0];
+  if (!step) return false;
+  installStepCommit(mob, step, step.yaw);
   mob.roam.align = true;
   return true;
 }
@@ -1250,7 +1248,7 @@ export function stepBeforeTakeoff(mob) {
 
 // May the mob drop its step because `o` is in the way? Only with ground to
 // dodge on, and never for one going the same way: on a staircase it waits for
-// the tread (crossing.js) instead of turning back.
+// the tread (encounter.js) instead of turning back.
 export function mayDropStep(mob, o) {
   if (!stepBeforeTakeoff(mob) || Math.cos(normYaw(o.yaw - mob.roam.stepYaw)) > 0.5) return false;
   const L = commitStanceCellY(mob), tread = standingCell(mob, L);

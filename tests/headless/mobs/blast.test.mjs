@@ -533,8 +533,6 @@ for (KIND of KINDS) {
   m.lane = { axis: 0, entry: Math.PI, lockX: -1, lockZ: -1 };
   m.followLine = { touch: true };
   m.nav = { plan: [] };
-  m._turnAway = 2;
-  m._detour = true;
   m.entryCoolT = 3; m.entryCoolKey = '|1:k';
   launchMobBlast(m, 2, 6, 0);
   assert.ok(m._blast, 'blast-reset: the arc owns the mob');
@@ -545,8 +543,6 @@ for (KIND of KINDS) {
   assert.equal(m.lane, null, 'blast-reset: no lane rides the arc');
   assert.equal(m.followLine, null, 'blast-reset: no stale touch line rides the arc');
   assert.equal(m.nav, null, 'blast-reset: no plan rides the arc');
-  assert.equal(m._turnAway, 0, 'blast-reset: no maneuver rides the arc');
-  assert.equal(m._detour, false, 'blast-reset: no detour rides the arc');
   assert.equal(m.entryCoolT, 0, 'blast-reset: mouth cooldown forgotten at launch');
   console.log('blast-reset: launch forgets the episode ok');
 }

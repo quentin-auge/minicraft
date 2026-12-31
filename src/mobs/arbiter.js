@@ -103,8 +103,6 @@ export const OWNER_SPECS = [
   { key: "nav", category: "engaged", rank: 5, ownsLevel: true, blocksStep: true, test: (m) => !!m.nav },
   { key: "swim", category: "support", rank: 0, test: (m) => !!m._wasFloating },
   { key: "air", category: "support", rank: 0, test: (m) => (m.vel?.y ?? 0) < -0.5 },
-  { key: "turnaway", category: "maneuver", rank: 0, ownsLevel: true, test: (m) => (m._turnAway ?? 0) > 0 },
-  { key: "detour", category: "maneuver", rank: 0, ownsLevel: true, test: (m) => !!m._detour },
   { key: "smooth", category: "engaged", rank: 4, ownsLevel: true, test: (m) => m.roam?.smooth === true },
   {
     // Ordinary roam commit; the escape/ghost/soak sub-flags are

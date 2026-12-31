@@ -6,17 +6,16 @@
 // and lifecycle. Headless rigs drive this module on live voxels.
 import { noseReach, SEP_GAP, CROSS_BUDGET, PASS_OFF, PASS_BUDGET, WALL_ALLOW, worstPairPenAt, peerYOverlap, probeYOverlap } from "./collide.js";
 import { dampFloatEntryVelY } from "../core/floatability.js";
-import { mobXZLimit } from "../world/level.js";
 import { progressTick, holdProgress, unstick } from "./unstick.js";
 import {
   onewidePoseOk, onewideSide, onewideSense, onewidePeers, isOnewidePeer, onewideMeeting,
-  onewideCrossingPeer, onewideOwns, onewideGhost, onewideRailAxis, onewideMeetingLive,
+  onewideCrossingPeer, onewideOwns, onewideRailAxis, onewideMeetingLive,
   seamPoint, seamLocked, lockSeamPoint,
 } from "./onewide.js";
-import { keepSide, peersInWay, stepShift, treadTaken } from "./crossing.js";
+import { keepSide, partingPace, peersInWay, stepShift, treadTaken, withRoom } from "./encounter.js";
 import { FARM_WALK_DIVISOR } from "./livestock.js";
 import {
-  PROBE_DIST, normYaw, yawDiff, stepVec, cellCenter, oppositeWind, snapCardinal, snapWind8, snap8,
+  PROBE_DIST, normYaw, yawDiff, stepVec, cellCenter, oppositeWind, snapCardinal, snapWind8,
   CARDINALS, WINDS8, classifyExits, updateLane, junctionOptions, laneTunneled, segmentTunneled, isTwoWideMouth, mouthKey,
   ENTRY_COOL_T, LEAVE_FRESH_T, mobHeadsToCooledMouth, insideCooledMouth,
 } from "./corridor.js";
@@ -24,8 +23,6 @@ import { entryTick, passageTick } from "./entry.js";
 import { rankOf, passageCommit, holdsProgress, commitOwnsLevel } from "./arbiter.js";
 import { mobStream } from "./rng.js";
 export { separateFarmMobs, sepSpotFree, worstPairPen, PUSH_T, PUSH_CAP } from "./separation.js";
-export { passingActive, passSlideActive } from "./separation.js";
-import { passingActive, passSlideActive, sweepingOffLane } from "./separation.js";
 import { launchMobBlast, tickBlastFlight } from "./blastflight.js";
 export { launchMobBlast, BLAST_FLIGHT_TIMEOUT, BLAST_SUBSTEP } from "./blastflight.js";
 import { mobCanFloat } from "./registry.js";
@@ -34,23 +31,23 @@ import { SOAK_HURRY, soakHurrying } from "./soak.js";
 import { STAR_SPIN, starRidePin, starRevolve } from "../world/dress.js";
 import { navTick, navShadow, navCommit, navPlanAllows, navPathDistance, navCellOnPath, NAV_BAND, NAV_PLAN_DOT, navUnstick, plannedFallLanding, navAheadCell, navEntryCell, navGoalPoint, navCurrentCell } from "./nav.js";
 import { offerLevelChange, isStepCommit, installStepCommit, stepBeforeTakeoff, driveLockedStair, tickLedgeExposure, tryEscapeStep, leaveTread, clearStepTrail, lipFlight, cornerCycleBlocked, STEP_ENCOUNTER_TURN } from "./stairs.js";
-import { stepEdge, stepAhead } from "./stepedge.js";
-import { queryMobGrid, buildMobGrid } from "./grid.js";
+import { standingCell, stepEdge, stepAhead } from "./stepedge.js";
+import { queryMobGrid } from "./grid.js";
 import {
   aabbIntersectsSolid, noseHitsSolid, noseOverDrop, hasSupport,
-  liquidSurface, footingOk, footingOkAt, groundBelow, headroomOk,
+  liquidSurface, footingOkAt, groundBelow,
   makeCellFree, makeCellSolid, makeStepOk, descendOk, turnTo,
   moveClamped, moveVector, driveToward, dropLane, stepVertical,
-  mobFloatDrive, shoreExitTarget, solveHop, landingPose, stepShoreHop, floatLevelAt, floatEntryOkAt, waterSurfaceTopAt, centerHeadroom, commitStanceCellY, datumCellAt, effStepUp, resolveSupport,
+  mobFloatDrive, shoreExitTarget, solveHop, landingPose, stepShoreHop, floatEntryOkAt, waterSurfaceTopAt, centerHeadroom, commitStanceCellY, datumCellAt, effStepUp, resolveSupport,
   SERVO_STEP, VIRTUAL_W, NO_EXPIRY, slideDeflect, segmentWalkable, groundStepOk, TURN_RATE, SERVO_TURN, governStride,
-  outerCornerPass,
+  outerCornerPass, strideTarget,
 } from "./step.js";
 import {
   upkeepFollowLine, roamStep, roamSpan, ARRIVE_D, FOLLOW_COOL,
   latchTouchWall, latchFlankTouch, measureWallTake, cornerTurn,
   sameWallFace, connectedTake, tipOuterCorner, wallGone, wallQuitHeading, wallQuitCommit,
   exitMouth, tryGuidedErect, guidedDock, entryStallLatch, faceIsLiquid,
-  GENTLE_RATE, GENTLE_FRESH_TICKS, INTENT_ALIGN_TOL, FOLLOW_RANGE,
+  GENTLE_RATE, GENTLE_FRESH_TICKS, INTENT_ALIGN_TOL, FOLLOW_RANGE, onward,
 } from "./roam.js";
 import {
   liquidEntryProbe, liquidAimCell, liquidRideTargetY, liquidSolidAhead,
@@ -116,19 +113,6 @@ export const STUCK_T = 0.5;
 // violet sees a red rail exiting a lane one step up exactly as it
 // sees one at its own level.
 export { SEP_GAP, worstPairPenAt };
-// Progress watchdog: a mob shuffling without closing on its target is
-// stuck even when its feet move — slides and separation shoves reset the
-// stillness clock below while the dance goes nowhere. Sample the target
-// distance twice a second: two consecutive samples without meaningful
-// closing escalate exactly like stillness. Suppressed while a maneuver
-// flies (sidesteps legitimately open distance) and without a target.
-export const PROG_T = 0.5;
-export const PROG_MIN = 0.15;
-export const PROG_STRIKES = 4;
-// A committed detour never runs longer than this: long enough to sidestep
-// one blocker — and to hold it instead of re-deciding every half second —
-// but short enough that a stale heading can't drag a mob across the map.
-export const DETOUR_SPAN = 1.5;
 // Step-gate overlap allowance (m): a step whose worst circle-pair
 // penetration stays within this brushes through instead of being refused.
 // Mobs hold committed headings through shallow contact instead of
@@ -143,7 +127,6 @@ export const GATE_ALLOW = 0.05;
 // clearing every residue. Turn maneuvers tolerate a small give past it
 // (see TURN_GIVE) — bounded, never a walk-through.
 export { CROSS_BUDGET };
-export const TURN_GIVE = 0.05;
 // 1-wide passing: two opposed red rails offset lane-relative just before
 // contact (same rotational side each, so opposite world sides) and brush
 // past at full stride, re-centering the moment the peer is behind. PASS_OFF
@@ -155,42 +138,9 @@ export const TURN_GIVE = 0.05;
 // mutually passing pair — its tangential slide would push both back apart
 // and read as a crawl), then clears the residue once the window drops.
 export { PASS_OFF, PASS_BUDGET };
-// Engage range (signed along-track): first nose touch reads ~2.1 m on
-// centers, so the window must open just before that — the offset lands
-// right at contact, never metres early. Hold while abreast, drop past
-// −PASS_BACK (peer behind), with a budget-only tail hold below while
-// circle residue (tails) still brushes.
-export const PASS_HIT = 2.5;
-export const PASS_BACK = 0.4;
 export const PASS_SLIDE = 2.5;
-export const PASS_SETTLE_T = 0.15;
-export const PASS_AGE_MAX = 3.0;
 export { WALL_ALLOW };
-// Anticipation: a predicted meeting arms a pre-window before any yaw
-// reads opposed — around corners the yaws never oppose, so geometry
-// (closing courses on the same flood-connected 1-wide stretch, see
-// anticipateConnected) predicts instead of the instant pose. The
-// pre-window only places the body laterally (the offset ramps below);
-// no budget relaxes until the window itself holds, so a false positive
-// costs a sidle, never a walk-through. PRE_HIT is the crowd census
-// horizon (a converging crowd blocks anticipation before anyone
-// commits); ARM_HIT is deliberately short: the offset ramps fully only
-// once the meeting is committed, keeping the approach choreography (and
-// the junction dance) on legacy rails — an earlier arm would steer
-// bodies into poses the escape machinery was never tuned for. PRE_FULL
-// lands the full offset with room to spare; PRE_LAT stays wide because
-// corner meetings converge far off-axis (the flood fill still gates
-// through-wall pairs, and the lonely-pair census gates crowds).
-export const PRE_HIT = 4.0;
-export const ARM_HIT = 2.5;
-export const PRE_FULL = 1.2;
-export const PRE_LAT = 2.0;
-export const PRE_CREEP = 0.5;
 export const PASS_MIN = 0.12;
-// Wall-hug offset at turns: the reachable wall stop (corridor half −
-// body + voxel grace), held early through junctions instead of a
-// mid-corridor hover — the meeting rounds the bend already separated.
-export const PASS_HUG = 0.28;
 // Maneuver turn give (m): how far past the brush budget a turn-away
 // escape may sweep while unwinding nose-to-nose contact. Broad snouts
 // veto every partial yaw under the strict rule, freezing the escape in
@@ -200,16 +150,6 @@ export const PASS_HUG = 0.28;
 // to spare since bodies keep moving after the pick. The step gate itself
 // stays exact — it refuses only true overlaps.
 export const PICK_COMFORT = 0.3;
-// Peer-grind trip (s): sustained static contact trips this fast — the
-// pair-distance leash (see grindAccrue) restamps every passing brush, so
-// only grinding in place counts, and a quarter second already separates
-// meetings from mayhem. Past the ~0.25 s passing brushes, so brushes
-// never trip even at this speed.
-export const GRIND_T = 0.25;
-// Peer-hold fuse (s): a quiet hold re-polls the escape this often —
-// geometry shifts as the peer maneuvers, so a hold that never re-checks
-// would freeze a meeting the next sidestep could have resolved.
-export const HOLD_FUSE = 0.15;
 // A wedged mob is freed within a tenth of a second: the lane is released
 // and the mob takes another way out. The counter only accrues on an ALIGNED
 // mob that does not advance (a rotation in place is not a wedge), and the
@@ -222,16 +162,16 @@ export const SERVO_STALL_T = 0.1;
 // second, R8 resolves a deadlock) — releasing the lane there would drop the
 // mob out of the one-cell corridor (and churn the rail on the spot).
 function stallReleaseArmed(mob) {
-  return mob.servoStall > SERVO_STALL_T && !passSlideActive(mob) && !mob._yieldHold && !onewideOwns(mob);
+  return mob.servoStall > SERVO_STALL_T && !crossing1(mob) && !onewideOwns(mob);
 }
 // The planned step to hop next: the latched flight's own march (nav.js), else
 // the edge out of the occupied path cell (a
 // straight flat cell may stand between — a long snout meets the riser from
 // one cell back). A rise, or any step walked around a corner; plain descents
-// walk off the edge and fall. Null when the next edge is flat, and undefined
-// off the path.
+// walk off the edge and fall, and only line up here. Null when the next edge
+// is flat, and undefined off the path.
 function planStep(mob) {
-  const hop = (s) => s && (s.dy > 0 || s.via) ? s : null;
+  const hop = (s) => s && (s.dy > 0 || s.via || mob.roam?.lineUp) ? s : null;
   const march = mob.nav?._flight?.march?.step;
   if (march && march.lip.y === commitStanceCellY(mob)) return hop(march);
   const path = mob.nav?.path ?? [];
@@ -295,7 +235,7 @@ function stepDock(mob, dt, floating, peers) {
   if (!s || s.dy === 0 || !(isStepCommit(mob) || mob.nav || (mob.hopCd ?? 0) <= 0)) return;
   const dx = s.cell.x - s.lip.x, dz = s.cell.z - s.lip.z, len = Math.hypot(dx, dz);
   const ux = dx / len, uz = dz / len;
-  // Crossing someone: land on our own side of the tread (crossing.js).
+  // Crossing someone: land on our own side of the tread (encounter.js).
   const side = s.via ? null : stepShift(mob, s.cell);
   const ox = s.cell.x + 0.5 + (side?.x ?? 0) - mob.pos.x, oz = s.cell.z + 0.5 + (side?.z ?? 0) - mob.pos.z;
   const reach = Math.max(len, len / 2 + noseReach(mob)) + 0.1;
@@ -326,6 +266,7 @@ function stepDock(mob, dt, floating, peers) {
     mob._dockFace = face;
     return;
   }
+  if (s.dy < 0 && !s.via) return; // lined up: it walks off the edge
   const land = landingPose(mob, s.cell.x, s.cell.y, s.cell.z, ux, uz, side);
   mob._treadWait = floating ? null : treadTaken(mob, land, ux, uz, peers);
   if (mob._treadWait) { mob._dockFace = face; return; }
@@ -342,16 +283,6 @@ export const DEAD_END_STALL_T = 1.5;
 // A planner heading this far off a plan commit is a bend (a dodge), not
 // the line held.
 const NAV_BEND_MIN = 0.2;
-// Grind-episode window (s): re-grinding the same peer inside this counts
-// the next episode (escalating yield); past it the slate is clean.
-export const GRIND_WINDOW = 4;
-// Turn-away leave: first-episode hop and repeat-episode long yield
-// (distance m, span s). The long yield also doubles the latch cooldown so
-// the yielder does not re-latch straight back into the same meeting.
-export const LEAVE_DIST = 1.6;
-export const LEAVE_SPAN = 0.5;
-export const YIELD_DIST = 2.4;
-export const YIELD_SPAN = 0.9;
 // Prediction horizon: ~3 s at farm stride (~6 m). Long enough to
 // sequence a pen crossing early, short enough that a latched roam heading
 // stays roughly valid.
@@ -458,7 +389,7 @@ export function followSlow(mob, peers, grid = null) {
     const o = list[k];
     // R6: a file follower paces its leader; only a crossing partner is exempt.
     const ow = onewideMeeting(mob, o);
-    if ((ow?.active && (ow.crossing || ow.ghost)) || !followsPace(mob, o)) continue;
+    if ((ow?.active && ow.crossing) || !followsPace(mob, o)) continue;
     // Pace the leader's real advance, not its speed field: a leader stalled
     // mid-U-turn (full stride on paper, zero underfoot) must stop its
     // gate-exempt follower — the file exemption hands tailgating to this
@@ -488,6 +419,9 @@ export function followSlow(mob, peers, grid = null) {
 // spacing another discipline owns (paced file peers, same-direction pairs).
 // Pure: reads positions only.
 const _penNear = [];
+function standsStill(o) {
+  return !((o.speed ?? 1) > 0) || (o._adv ?? 1) < (o.speed ?? 1) * SERVO_STEP * 0.1;
+}
 export function peerPenAt(mob, x, z, sx, sz, y, peers, grid = null, extra = 0, exempt = null) {
   // 3.5 m query covers the 3 m skip below (steps move cm per tick), so the
   // same peers are examined. Null grid = legacy scan.
@@ -497,12 +431,14 @@ export function peerPenAt(mob, x, z, sx, sz, y, peers, grid = null, extra = 0, e
     if (o === mob || !o.alive) continue;
     if (!probeYOverlap(mob, y, o)) continue;
     if (exempt != null && exempt(o)) continue;
-    // R9: a ghosting 1-wide partner is passed through, not collided with.
-    if (onewideGhost(mob, o)) continue;
     const ox = o.pos.x - x, oz = o.pos.z - z;
     if (ox * ox + oz * oz > 3 * 3) continue;
     const w = worstPairPenAt(x, z, sx, sz, mob.hw + extra, mob.nose, mob.tail, o, 0, 0);
-    if (w != null && w.pen > worst) worst = w.pen;
+    if (w == null) continue;
+    // Two mobs on the move brush past each other; nobody leans into one that
+    // stands still (the separation would push back every tick).
+    const pen = w.pen + (standsStill(o) ? CROSS_BUDGET - GATE_ALLOW : 0);
+    if (pen > worst) worst = pen;
   }
   return worst;
 }
@@ -565,6 +501,24 @@ export function mobBlockedAt(mob, x, z, y, peers, extra = 0, grid = null, allow 
   // allow = 0 keeps the exact gate (any touch blocks); a brush budget only
   // ever lets shallower penetrations through.
   return peerPenAt(mob, x, z, Math.sin(mob.yaw), Math.cos(mob.yaw), y, peers, grid, extra, exempt) > allow;
+}
+
+// The random stride behind every wander (farm.js, the audit): validated end to
+// end (strideTarget: a stride through a wall, a fence or a trough simply
+// fails), never ending on somebody (PICK_COMFORT), toward room when others are
+// around.
+export function pickStride(mob, rand = Math.random, peers = null, grid = null) {
+  if (!peers) return strideTarget(mob, null, rand);
+  const good = [];
+  for (let t = 0; t < 4; t++) {
+    const s = strideTarget(mob, null, rand);
+    if (!s) break;
+    if (mobBlockedAt(mob, s.x, s.z, mob.pos.y, peers, PICK_COMFORT, grid)) continue;
+    good.push(s);
+    if (peers.length < 2) break;
+  }
+  const to = (s) => Math.atan2(s.x - mob.pos.x, s.z - mob.pos.z);
+  return onward(mob.yaw, withRoom(mob, good, to), to)[0] ?? strideTarget(mob, null, rand);
 }
 
 // Separating-aware motion gate (drives only — detection above stays
@@ -630,73 +584,6 @@ export function makeTurnGate(mob, peers, grid = null, give = 0) {
   };
 }
 
-// Whether voxel walls stand within snout-sweep range in any direction:
-// nose-aware occupancy at the current spot, faced around the compass —
-// a wall the snout could sweep while turning in place. Near such walls
-// the classic stillness path owns escalation: a progress maneuver fired
-// here only rotates the snout along the rock. Open-field shuffles (peer
-// scrums) read clear and escalate frank pushes.
-function wallNear(mob, supported, floating) {
-  for (let k = 0; k < 8; k++) {
-    const yaw = (k * Math.PI) / 4;
-    if (!makeStepOk(mob, supported, floating, mob.nose.along, yaw)(mob.pos.x, mob.pos.z)) return true;
-  }
-  return false;
-}
-
-// Whether a live peer (not a wall) blocks the nose right now: probe two
-// short steps ahead along the current facing with the crossing budget (a
-// brush that would pass the gate must not count as blocked). Pure: reads
-// positions only.
-export function mobBlocksAhead(mob, peers, grid = null) {
-  const hx = Math.sin(mob.yaw), hz = Math.cos(mob.yaw);
-  for (const d of [0.25, 0.5]) {
-    if (mobBlockedAt(mob, mob.pos.x + hx * d, mob.pos.z + hz * d, mob.pos.y, peers, 0, grid, CROSS_BUDGET)) return true;
-  }
-  return false;
-}
-
-// Detour target that routes around a blocking peer: short goal-relative
-// sidesteps (1–2.4 m) on the 8-wind, narrow first, each validated
-// end-to-end against walls AND other mobs. Short on purpose: a detour only
-// needs to clear one body width — a full 4–10 m stride would drag the mob
-// metres off its line before the next decision. The first valid one wins.
-// Returns {target, heading} or null (caller falls back to a plain re-pick).
-export function pickDetourTarget(mob, rand, peers, grid = null) {
-  if (!peers || !mob.target) return null;
-  const base = snap8(Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z));
-  const blocked = (x, z) => mobBlockedAt(mob, x, z, mob.pos.y, peers, PICK_COMFORT, grid);
-  const P = Math.PI;
-  for (const dh of [0, P / 4, -P / 4, P / 2, -P / 2, (3 * P) / 4, -(3 * P) / 4, P]) {
-    const heading = base + dh;
-    const sx = Math.sin(heading), cz = Math.cos(heading);
-    for (const dist of [1.0, 1.6, 2.4]) {
-      const tx = mob.pos.x + sx * dist, tz = mob.pos.z + cz * dist;
-      let bad = false;
-      const n = Math.max(1, Math.ceil(dist / 0.5));
-      for (let i = 1; i <= n; i++) {
-        const f = i / n;
-        if (blocked(mob.pos.x + (tx - mob.pos.x) * f, mob.pos.z + (tz - mob.pos.z) * f)) {
-          bad = true;
-          break;
-        }
-      }
-      if (bad) continue;
-      // Route validation on purpose: the installed detour sets mob._detour,
-      // and commitOwnsLevel exempts it from the ground gate — the picker
-      // and its drive read the same regime, so a validated detour line
-      // is never refused mid-stride at a lip.
-      if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, tx, tz, false)) continue;
-      // Nose-tip endpoint (see above): no doomed commits the drive
-      // would refuse to finish.
-      const nx = tx + sx * mob.nose.along, nz = tz + cz * mob.nose.along;
-      if (aabbIntersectsSolid(nx, mob.pos.y, nz, mob.nose.r, mob.h)) continue;
-      return { target: { x: tx, z: tz }, heading };
-    }
-  }
-  return null;
-}
-
 // Stride validation (imported from step.js): destination rules plus the
 // whole segment, so fences, house walls, and troughs bound targets
 // emergently — no pen fork.
@@ -705,125 +592,22 @@ export function pickDetourTarget(mob, rand, peers, grid = null) {
 function isRedRail(mob) {
   return mob.lane != null && mob.followLine?.touch !== true;
 }
-// Meeting candidate: a live red rail whose volume overlaps the
-// mob's (its body height, or the span of a step it is executing)
-// and that can move.
-// Every passing scan (engage, anticipate, brush-hold) filters peers
-// through this one rule; mobility and course reads stay per-call.
-// Pure: reads flags and positions only.
-function redPeer(mob, o) {
-  if (o === mob || !o.alive) return false;
-  if (!peerYOverlap(mob, o)) return false;
-  if (!isRedRail(o)) return false;
-  return (o.speed ?? 0) > 0;
-}
-// In-place turn: laned with the yaw far off the lane axis and no real
-// advance (dead-end seek rotation, flip in place, nose-turn expression).
-// Junction blends are excluded — they advance while they swing — so this
-// only reads genuine rotations sur place, whatever the ride kind. Pure:
-// yaw, lane axis and last measured advance only.
-function inPlaceTurn(mob) {
-  if (mob.lane == null) return false;
-  if (Math.abs(normYaw(mob.yaw - mob.lane.axis)) <= 0.6) return false;
-  return (mob._adv ?? 1) < (mob.speed ?? 1) * SERVO_STEP * 0.3;
-}
-// Mid-sweep junction turn: laned, blending through the corner, yaw far
-// off the exit axis. Unlike in-place turns these advance — but the nose
-// still sweeps a metre-wide arc through whoever waits ahead, so waiters
-// yield to them exactly like a rotation sur place (see yieldTurnPeer).
-// Pure: yaw, lane axis and blend state only.
-function midSweepTurn(mob) {
-  if (mob.lane == null) return false;
-  if (!(turnState(mob).t > 0 && turnState(mob).t < 1)) return false;
-  return Math.abs(normYaw(mob.yaw - mob.lane.axis)) > 0.6;
-}
-// Peers a waiter yields to: in-place turners always; mid-sweep blenders
-// only across corridor lines (same-line pairs — files pacing a turning
-// leader, head-on straights — keep their pace/pass discipline instead of
-// accordion-stopping every junction). Pure: reads lanes and yaws only.
-function yieldTurnPeer(mob, o) {
-  if (inPlaceTurn(o)) return true;
-  if (!midSweepTurn(o)) return false;
-  if (mob.lane == null || o.lane == null) return true;
-  const d = yawDiff(mob.lane.axis, o.lane.axis);
-  return d >= 0.3 && d <= Math.PI - 0.3;
-}
-// Sweep-disc hold radius (center to center): the nose sweep reaches about
-// a body length, plus the waiter's own body and a margin — a waiter held
-// here never constrains the rotation, so the turn always completes.
-export const TURN_HOLD_R = 1.5;
-// U-turn yield gate (drives only — detection stays exact): never step
-// into a turning peer's sweep disc while the pair is still clean; inside
-// the disc only separating moves walk (same spirit as peerStepOk). Lets
-// any waiter — railed or lane-less — hold outside the rotation instead
-// of stopping nose-to-brush inside it, where the turn gate would veto
-// the turner forever. Junction blends count like rotations sur place
-// (their nose sweeps the same arc); same-line pairs never trigger (see
-// yieldTurnPeer). Once the pair brushes, the legacy machinery
-// (separating gates + grind escape + stall release) owns the meeting —
-// a 1.5 m exclusion zone per grinder would paralyse a scrum. The
-// turner's own leave/detour paths stay ungated (departure always walks).
-// Pure: reads positions only.
-const _sweepNear = [];
-export function sweepDiscOk(mob, nx, nz, peers, grid = null) {
-  const R2 = TURN_HOLD_R * TURN_HOLD_R;
-  const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
-  const list = grid ? queryMobGrid(grid, nx, nz, 3.5, _sweepNear) : peers;
-  if (!list) return true;
-  for (const o of list) {
-    if (o === mob || !o.alive) continue;
-    if (!peerYOverlap(mob, o)) continue;
-    // A 1-wide partner is held for only while it sweeps (yaw far off its
-    // lane: a U-turn or a lock-turn, advancing or not) — every other
-    // partner move is the crossing itself, which never accordion-stops.
-    if (onewideGhost(mob, o)) continue;
-    if (isOnewidePeer(mob, o) ? !sweepingOffLane(o) : !yieldTurnPeer(mob, o)) continue;
-    const w = worstPairPenAt(nx, nz, msx, msz, mob.hw, mob.nose, mob.tail, o, 0, 0);
-    if (w != null && w.pen > CROSS_BUDGET) continue;
-    const cdx = nx - o.pos.x, cdz = nz - o.pos.z;
-    if (cdx * cdx + cdz * cdz >= R2) continue;
-    const odx = mob.pos.x - o.pos.x, odz = mob.pos.z - o.pos.z;
-    // Inside the disc only separating moves walk; entering it never does.
-    if (odx * odx + odz * odz < R2 &&
-      cdx * cdx + cdz * cdz >= odx * odx + odz * odz - 1e-9) return false;
-    if (odx * odx + odz * odz >= R2) return false;
-  }
-  return true;
-}
-// Yield hold for a turn ahead: a rotating peer in the waiter's track
-// (signed along, narrow lateral) while the pair is still clean — any
-// ride kind on either side. While held the waiter keeps its rail (no
-// stall release) and the turner rotates unconstrained; the post-turn
-// handoff is the ordinary passing (or file) that follows. Junction
-// blends count like rotations sur place; same-line pairs never trigger.
-// Once brushing, the legacy machinery owns the meeting instead. Pure:
-// reads positions only.
-export function turnYieldHold(mob, peers) {
-  if (!peers) return false;
-  const yaw = mob.lane ? mob.lane.axis : mob.yaw;
-  const [ax, az] = stepVec(yaw);
-  const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
-  for (const o of peers) {
-    if (o === mob || !o.alive) continue;
-    if (!peerYOverlap(mob, o)) continue;
-    // A 1-wide partner is held for only while it sweeps (yaw far off its
-    // lane: a U-turn or a lock-turn, advancing or not) — every other
-    // partner move is the crossing itself, which never accordion-stops.
-    if (onewideGhost(mob, o)) continue;
-    if (isOnewidePeer(mob, o) ? !sweepingOffLane(o) : !yieldTurnPeer(mob, o)) continue;
-    const w = worstPairPenAt(mob.pos.x, mob.pos.z, msx, msz,
-      mob.hw, mob.nose, mob.tail, o, 0, 0);
-    if (w != null && w.pen > CROSS_BUDGET) continue;
-    const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
-    const along = dx * ax + dz * az;
-    if (along <= 0 || along > TURN_HOLD_R + 0.5) continue;
-    if (Math.abs(dx * -az + dz * ax) > 0.8) continue;
-    return true;
-  }
-  return false;
+// Is the mob crossing someone in a 1-wide, or still sliding back from it?
+function crossing1(mob) {
+  return (mob._lineOff ?? 0) !== 0 || onewideCrossingPeer(mob) != null;
 }
 function peerBudget(mob) {
-  return passSlideActive(mob) ? PASS_BUDGET : CROSS_BUDGET;
+  return crossing1(mob) ? PASS_BUDGET : CROSS_BUDGET;
+}
+// The 1-wide crossing side step (onewide.js R5), run once per tick by the
+// rail drives: while a crossing is on, the body slides to its side of the
+// lane, as far as the corridor allows; it slides back once the pair is clear.
+// `_lineOff` is that offset, lane-relative, and nothing else writes it.
+function sideStep(mob, dt, supported, floating) {
+  const want = isRedRail(mob) && onewideCrossingPeer(mob)
+    ? onewideSide(mob) * validPassMag(mob, supported, floating, onewideSide(mob), PASS_OFF) : 0;
+  const cur = mob._lineOff ?? 0, rate = PASS_SLIDE * (mob.speed ?? 1) * dt;
+  mob._lineOff = cur + Math.max(-rate, Math.min(rate, want - cur));
 }
 // Voxel grace for passing slides and strides: the offset shoulder may
 // graze the wall face up to WALL_ALLOW deep. Everywhere else the probes
@@ -839,7 +623,7 @@ function wallShrink(mob) {
   // deep); reading the unshrunk body would fake a dead end and flip the
   // lane under the crossing (or wedge a lane-less roam that inherited a
   // stale parallel).
-  if (passSlideActive(mob) || onewidePeers(mob).length || (mob._lineOff ?? 0) !== 0) return WALL_ALLOW;
+  if (crossing1(mob) || onewidePeers(mob).length) return WALL_ALLOW;
   // The graze band itself is ground truth: the ramp can outrun the slide,
   // so the number may clear while the body still grazes — without grace
   // here no probe could ever approve the step out. A body overlapping
@@ -848,195 +632,6 @@ function wallShrink(mob) {
       !aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, Math.max(0.05, mob.hw - WALL_ALLOW), mob.h))
     return WALL_ALLOW;
   return 0;
-}
-// Lonely-pair guard for passing windows (engage and hold): no third red
-// rail near the pair's midpoint that converges with BOTH members. File
-// mates share one member's course, so files never count; scrum
-// bystanders cross both. Yaw-based (not lane-based): lanes flip at
-// junctions while yaws read the live course — and a same-frame read
-// cannot flicker open, since all three yaws are sampled on the same
-// tick. Crowds keep legacy dynamics, lonely pairs own the window.
-// Pure: reads positions and yaws only.
-function lonelyMeeting(mob, o, peers) {
-  const midX = (mob.pos.x + o.pos.x) / 2, midZ = (mob.pos.z + o.pos.z) / 2;
-  for (const q of peers) {
-    if (q === mob || q === o || !q.alive) continue;
-    if (!peerYOverlap(mob, q)) continue;
-    if (!isRedRail(q)) continue;
-    const qdx = q.pos.x - midX, qdz = q.pos.z - midZ;
-    if (qdx * qdx + qdz * qdz > 1.5 * 1.5) continue;
-    if (Math.cos(normYaw(q.yaw - mob.yaw)) >= 0.3) continue;
-    if (Math.cos(normYaw(q.yaw - o.yaw)) >= 0.3) continue;
-    return false;
-  }
-  return true;
-}
-// Head-on scan in the same 1-wide: both on red rails (both sides commit to
-// opposite laterals — blue rides, violet commits, holders and lane-less
-// roamers keep their legacy matrix behavior), both mobile, the peer
-// actually advancing and opposed in yaw (a stalled or parked waiter is
-// paced/held around, never passed through — see the courtesy hold and
-// M5/M8/M9; a mid-blend turner counts as advancing so junctions never
-// flicker the engagement). Engage just before contact (PASS_HIT ahead on
-// the signed along-track), hold while abreast, drop the moment the peer
-// is behind (past −PASS_BACK) — the offset then clears immediately
-// instead of parading a stale parallel. A second brush-band clause
-// engages lonely nose-kiss meetings whose yaws never oppose (T-bones,
-// tight corners): same gates, contact-proven instead of yaw-proven, with
-// the lonely-pair guard above keeping scrums on legacy.
-function passScan(mob, peers) {
-  if (!isRedRail(mob) || !peers) return null;
-  if ((mob.speed ?? 0) <= 0) return null;
-  const [ax, az] = stepVec(mob.lane.axis);
-  let best = null;
-  for (const o of peers) {
-    if (!redPeer(mob, o)) continue;
-    const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
-    const d2 = dx * dx + dz * dz;
-    const along = dx * ax + dz * az;
-    if (along > PASS_HIT || along < -PASS_BACK) continue;
-    const lat = Math.abs(dx * -az + dz * ax);
-    const oa = o._adv;
-    const blending = turnState(o).t > 0 && turnState(o).t < 1;
-    const inTurn = inPlaceTurn(o);
-    const advancing = oa == null || oa >= (o.speed ?? mob.speed) * SERVO_STEP * 0.1;
-    const mobile = blending || inTurn || advancing;
-    const course = Math.cos(normYaw(o.yaw - mob.yaw));
-    if (course <= -0.5) {
-      if (!mobile || lat > 0.6) continue;
-    } else {
-      // Brush band: crossing courses (never files) already in nose
-      // contact, mobile, lonely, and connected — the T-bone meeting the
-      // opposed clause can never see. Same window, same budget, same
-      // drops; the contact is the proof of meeting.
-      if (course >= 0.3 || !mobile || lat > PRE_LAT) continue;
-      const w = worstPairPenAt(mob.pos.x, mob.pos.z,
-        Math.sin(mob.yaw), Math.cos(mob.yaw), mob.hw, mob.nose, mob.tail, o, 0, 0);
-      if (w == null || w.pen <= GATE_ALLOW || w.pen > CROSS_BUDGET) continue;
-      if (!anticipateConnected(mob, o)) continue;
-    }
-    // Lonely pairs only — a meeting with a converging bystander belongs
-    // to legacy, not to the window.
-    if (!lonelyMeeting(mob, o, peers)) continue;
-    if (best != null && d2 >= best.d2) continue;
-    best = { peer: o, d2 };
-  }
-  return best?.peer ?? null;
-}
-// Passing upkeep: hold the window while the meeting lasts, erect the
-// lateral on first sight (lane-relative + side first, so opposed lanes
-// land on opposite world sides with no negotiation; − side fallback,
-// voxel-validated with the passing grace). Deep wedges past the budget or
-// a window older than PASS_AGE_MAX clear it so the legacy stall/grind
-// escape still owns true blockages. A meeting that ends (peer behind or
-// gone) drops the offset immediately and settles back to centre — never a
-// stale parallel. Idempotent per tick.
-// 1-wide sidestep gate (onewide.js R5/R6): the offset belongs to a crossing
-// alone (a file never sidesteps). It rides the approach: up while the pair
-// close, down once swapped and the bodies clear (the meeting itself stays
-// open as the relaxed budget the pair needs).
-function onewideSidestepPeer(mob) {
-  return isRedRail(mob) ? onewideCrossingPeer(mob) : null;
-}
-function upkeepPassing(mob, dt, supported, floating, peers) {
-  if (onewideOwns(mob)) {
-    // R5: the crossing sidestep, one shared lane-relative side.
-    const crossing = onewideSidestepPeer(mob);
-    if (crossing) {
-      mob._passT = 0.3; mob._passPeer = crossing; mob._passAge = 0;
-      mob._passSide = onewideSide(mob);
-      mob._lineOffAxis = mob.lane.axis;
-      return;
-    }
-    if (onewidePeers(mob).length) {
-      mob._passT = 0; mob._passPeer = null; mob._passAge = 0; mob._passPreT = 0;
-    } else {
-      if (mob._passT > 0) dropPassing(mob);
-      mob._passPreT = 0;
-    }
-    return;
-  }
-  if (!isRedRail(mob) || !peers) return;
-  // Anticipation first: a predicted meeting ramps the offset into place
-  // before the scan below ever fires.
-  passAnticipate(mob, dt, peers);
-  const peer = passScan(mob, peers);
-  if (peer) {
-    mob._passT = 0.5;
-    mob._passAge = (mob._passAge ?? 0) + dt;
-    mob._passPeer = peer;
-    if (mob._passAge > PASS_AGE_MAX) { dropPassing(mob, true); return; }
-    const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
-    const w = worstPairPenAt(mob.pos.x, mob.pos.z, msx, msz,
-      mob.hw, mob.nose, mob.tail, peer, 0, 0);
-    // Over-budget hysteresis: a single simultaneous-step overshoot past
-    // the budget is transient (both drives step the same tick) — only a
-    // sustained wedge drops the window, so a passing brush never snaps
-    // the offset home mid-crossing.
-    if (w != null && w.pen > PASS_BUDGET) mob._passOver = (mob._passOver ?? 0) + 1;
-    else mob._passOver = 0;
-    if ((mob._passOver ?? 0) >= 3) { dropPassing(mob, true); return; }
-    if (!mob._lineOff && !mob._passSide) erectPassOffset(mob, supported, floating);
-    return;
-  }
-  // Meeting held open: the peer left the geometric window (crossed
-  // behind, turn yaw flicker) but circles still brush — keep window AND
-  // offset, never re-erect. Window-born only (`_passT`, never a bare
-  // pre-ramped `_lineOff`): a pre-placed offset plus a brush must not
-  // self-ignite a window the scan never engaged — that drags bystanders
-  // into mutual-window equilibria. No yaw read here: bends sweep it, and
-  // files never reach the pen threshold by design, so only real meetings
-  // hold. A held-but-motionless meeting drops fast so the legacy stall
-  // owns true wedges; a lone null tick (circle-pair alternation flicker)
-  // bridges on the fuse instead of ending the meeting.
-  if (mob._passT > 0) {
-    const br = passBrush(mob, peers);
-    if (br) {
-      // A held window that stops moving inside a crowd is a scrum
-      // forming, not a crossing: drop it at once so legacy owns the
-      // wedge. Flowing meetings (and lonely gated creeps like T-bone
-      // mills) keep the window — the drop below only fires on true
-      // stillness inside a crowd, never on a moving crossing.
-      const crowded = !lonelyMeeting(mob, br, peers);
-      const stalled = (mob._adv ?? 1) < (mob.speed ?? 1) * SERVO_STEP * 0.5;
-      if (crowded && stalled) { dropPassing(mob, true); return; }
-      mob._passT = Math.max(mob._passT, 0.2);
-      mob._passNull = 0;
-      mob._passAge = (mob._passAge ?? 0) + dt;
-      mob._passPeer = br;
-      const adv = mob._adv ?? 1;
-      mob._passStill = adv < (mob.speed ?? 1) * SERVO_STEP * 0.1 ? (mob._passStill ?? 0) + dt : 0;
-      // A held-but-motionless meeting drops so the legacy stall owns true
-      // wedges — softly (the offset glides home instead of snapping: the
-      // stall below already holds the drive, so there is no geometry that
-      // needs clearing in one tick).
-      if ((mob._passStill ?? 0) > 0.5) dropPassing(mob);
-      if ((mob._passAge ?? 0) > PASS_AGE_MAX) dropPassing(mob, true);
-      return;
-    }
-    mob._passNull = (mob._passNull ?? 0) + dt;
-    if (mob._passNull > 0.1) dropPassing(mob);
-    else mob._passT = Math.max(mob._passT, 0.2);
-  }
-}
-// Brush hold (window AND offset, never an erection): a red mobile peer
-// within 2.5 m whose circles still overlap past CROSS_BUDGET. No yaw
-// read — bends sweep it mid-blend; files never reach the pen threshold
-// by design, so only real meetings hold. Covers turn flicker and the
-// crossing's tail residue alike.
-function passBrush(mob, peers) {
-  if (!isRedRail(mob) || !peers) return null;
-  if ((mob.speed ?? 0) <= 0) return null;
-  const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
-  for (const o of peers) {
-    if (!redPeer(mob, o)) continue;
-    const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
-    if (dx * dx + dz * dz > 2.5 * 2.5) continue;
-    const w = worstPairPenAt(mob.pos.x, mob.pos.z, msx, msz,
-      mob.hw, mob.nose, mob.tail, o, 0, 0);
-    if (w != null && w.pen > CROSS_BUDGET) return o;
-  }
-  return null;
 }
 // The centre every 1-wide lateral read anchors on: a member's
 // membership cell centre — mid diagonal crossing the body centre rides
@@ -1066,29 +661,6 @@ function passSegmentOk(base, cx0, cz0, latX, latZ, side, mag, ax, az) {
   return true;
 }
 
-// Offset erection for a fresh engagement (the hold path above never
-// erects — it only keeps an existing offset alive). Selects the agreed
-// side (voxel-validated at full reach) and places the first quarter
-// step; the ramp below completes it the same tick when anticipation
-// missed the meeting (the offset must outrun the pile-up), and skips
-// ahead harmlessly when anticipation pre-placed the body.
-function erectPassOffset(mob, supported, floating) {
-  const [ax, az] = stepVec(mob.lane.axis);
-  const latX = -az, latZ = ax;
-  const [cx0, cz0] = memberCentreOf(mob);
-  const base = makeStepOk(mob, supported, floating, 0, mob.lane.axis, 0, WALL_ALLOW);
-  for (const s of [1, -1]) {
-    const off = s * PASS_OFF;
-    const px = cx0 + latX * off, pz = cz0 + latZ * off;
-    if (!base(px, pz)) continue;
-    if (!descendOk(mob, px, pz)) continue;
-    mob._passSide = s;
-  mob._lineOff = off * 0.25;
-  mob._lineOffAxis = mob.lane.axis;
-  return;
-  }
-}
-
 // Voxel validation for a ramp target: the agreed side at the wanted
 // magnitude, stepping down (never into the wall) on refusal.
 function validPassMag(mob, supported, floating, side, want) {
@@ -1110,175 +682,6 @@ function validPassMag(mob, supported, floating, side, want) {
   return 0;
 }
 
-// Progressive offset: the agreed side ramps to its wanted magnitude —
-// creep while anticipating, fast once the window holds, gliding home on
-// the settle tail. The body slides (see centerPull); the value never
-// jumps.
-function applyPassRamp(mob, dt, supported, floating) {
-  // No per-tick clamp against the erection step: when anticipation
-  // missed, the window engages onto a centered body and the offset must
-  // outrun the pile-up (a single gradual step knots — see the melee rig
-  // history). When anticipation placed the body first, the erection is
-  // skipped entirely and every step is gradual.
-  const side = mob._passSide ?? 0;
-  const windowHeld = (mob._passT ?? 0) > 0;
-  const settling = (mob._passSettle ?? 0) > 0;
-  const pre = (mob._passPreT ?? 0) > 0;
-  if (!side) {
-    if (mob._lineOff) { mob._lineOff = 0; mob._passSettle = PASS_SETTLE_T; }
-    return;
-  }
-  // A lapsed pre-window (or a dead window past its settle) decays below
-  // at creep rate with NO settle tail: no budget was ever relaxed, so
-  // there is nothing to settle — arming one here would suppress the
-  // grind escape on every flap in a scrum. The side persists through the
-  // decay so the stale guard below reads it as a live offset lifecycle.
-  let want = 0;
-  if (windowHeld) want = PASS_OFF;
-  else if (pre) {
-    const d = mob._passPreD ?? ARM_HIT;
-    want = PASS_OFF * Math.min(1, Math.max(0, (ARM_HIT - d) / (ARM_HIT - PRE_FULL)));
-    if (mob._passHug === true && d <= PRE_FULL + 0.5) want = Math.max(want, PASS_HUG);
-  }
-  const mag = validPassMag(mob, supported, floating, side, want);
-  const target = side * mag;
-  const rate = (windowHeld || settling ? PASS_SLIDE : PRE_CREEP) * (mob.speed ?? 1) * dt;
-  const cur = mob._lineOff ?? 0;
-  const next = cur + Math.max(-rate, Math.min(rate, target - cur));
-  mob._lineOff = (want === 0 && Math.abs(next) < 1e-4) ? 0 : next;
-  if (!mob._lineOff) mob._passSide = 0;
-}
-
-// Same-stretch check: flood-fill of walkable cells from the mob's feet
-// (depth-limited, body-scale walkability). A peer around an inner corner
-// reads connected even though the straight line between them clips the
-// corner block; a peer behind a wall never does. Pure: reads voxels only.
-function anticipateConnected(mob, o) {
-  const free = makeCellFree(mob);
-  const sx = Math.floor(mob.pos.x), sz = Math.floor(mob.pos.z);
-  const tx = Math.floor(o.pos.x), tz = Math.floor(o.pos.z);
-  if (sx === tx && sz === tz) return true;
-  let frontier = [[sx, sz]];
-  const seen = new Set([sx + "," + sz]);
-  for (let depth = 0; depth < 6 && frontier.length; depth++) {
-    const next = [];
-    for (const [cx, cz] of frontier) {
-      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-        const nx = cx + dx, nz = cz + dz, k = nx + "," + nz;
-        if (seen.has(k)) continue;
-        seen.add(k);
-        if (nx === tx && nz === tz) return true;
-        if (free(nx, nz)) next.push([nx, nz]);
-      }
-    }
-    frontier = next;
-  }
-  return false;
-}
-
-// Meeting anticipation: a converging red pair on the same 1-wide stretch
-// arms a pre-window before contact — the offset ramps into place early,
-// so the contact itself only brushes. Pure closing-course geometry, no
-// yaw opposition required: corner meetings never oppose. Parked/stalled
-// peers never anticipate (paced/held around, never passed through);
-// blending and in-place-turning peers count as converging (transient
-// rotations). Crowded pairs stay legacy: scrums own their machinery.
-// Idempotent per tick.
-function passAnticipate(mob, dt, peers) {
-  mob._passPreT = Math.max(0, (mob._passPreT ?? 0) - dt);
-  if (!isRedRail(mob) || !peers) return;
-  if ((mob.speed ?? 0) <= 0) return;
-  // Yield sustain: while holding for a still-turning peer ahead, keep
-  // the placed offset instead of letting it decay — the post-turn
-  // handoff (scan engage) then finds the body already separated. The
-  // waiter stopped advancing, so without this the closing read lapses
-  // the pre-window mid-yield and the meeting restarts from zero.
-  if ((mob._yieldHold === true) && mob._passSide && mob._passPrePeer != null) {
-    const o = mob._passPrePeer;
-    if (o.alive !== false && peerYOverlap(mob, o) && yieldTurnPeer(mob, o)) {
-      mob._passPreT = 0.5;
-      mob._passPreD = Math.hypot(o.pos.x - mob.pos.x, o.pos.z - mob.pos.z);
-      return;
-    }
-  }
-  const [ax, az] = stepVec(mob.lane.axis);
-  const stride = (mob.speed ?? 1) * SERVO_STEP;
-  const armed = (mob._passPreT ?? 0) > 0 ? mob._passPrePeer : null;
-  // Single peer pass: the lonely-pair census and the candidate pick read
-  // each peer once. The census counts converging courses inside the full
-  // prediction range (no mobility/closing read — over-counting merely
-  // defers to legacy); with two or more convergers anticipation is a
-  // crowd, so the pre-window lapses and legacy owns it. File mates never
-  // count (same direction is pacing, not a meeting), so files and
-  // dead-end followers stay anticipatable.
-  let convergers = 0;
-  let best = null, armedEntry = null;
-  for (const o of peers) {
-    if (!redPeer(mob, o)) continue;
-    const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
-    const d2 = dx * dx + dz * dz;
-    // Converging course by yaw OR by lane: yaws sweep through
-    // same-direction readings mid-turn, so a yaw-only census flickers
-    // open in the middle of a scrum; lanes (where held) do not sweep.
-    const yawConv = Math.cos(normYaw(o.yaw - mob.yaw)) < 0.3;
-    const laneConv = mob.lane != null && o.lane != null &&
-      Math.cos(normYaw(o.lane.axis - mob.lane.axis)) < 0.3;
-    if ((yawConv || laneConv) && d2 <= PRE_HIT * PRE_HIT && ++convergers >= 2) return;
-    // Files and formations never anticipate: same-direction courses own
-    // their pacing, not a passing offset.
-    if (!yawConv && !laneConv) continue;
-    // Arm range is the commit range: the offset ramps fully inside it.
-    if (d2 > ARM_HIT * ARM_HIT) continue;
-    const along = dx * ax + dz * az;
-    if (along < -0.5) continue;
-    // Wide lateral gate: corner meetings converge far off-axis (the
-    // flood-fill connectivity below still gates through-wall pairs).
-    if (Math.abs(dx * -az + dz * ax) > PRE_LAT) continue;
-    const blending = turnState(o).t > 0 && turnState(o).t < 1;
-    const oa = o._adv;
-    if (!blending && !inPlaceTurn(o) && oa != null && oa < (o.speed ?? mob.speed) * SERVO_STEP * 0.1) continue;
-    // Closing courses: each approach projected on its own heading, so a
-    // waiter closing on a rotating turner still reads as converging.
-    const d = Math.sqrt(d2) || 1e-6;
-    const myAppr = (mob._adv ?? 0) * Math.cos(normYaw(Math.atan2(dx, dz) - mob.yaw));
-    const peerAppr = (oa ?? 0) * Math.cos(normYaw(Math.atan2(-dx, -dz) - o.yaw));
-    if (myAppr + peerAppr < stride * 0.15) continue;
-    if (o === armed) armedEntry = { peer: o, d2, d };
-    else if (best == null || d2 < best.d2) best = { peer: o, d2, d };
-  }
-  // Sticky peer: an armed meeting that still holds refreshes instead of
-  // re-picking every tick, so two alternating candidates never flap the
-  // offset side to side. A lapsed arm (candidate gone) simply decays: the
-  // loop above re-arms only onto a fresh candidate below.
-  if (armedEntry) best = armedEntry;
-  if (best == null) return;
-  // Same stretch only: a peer sideways behind a wall is parallel
-  // traffic, never a meeting.
-  if (!anticipateConnected(mob, best.peer)) return;
-  mob._passPreT = 0.5;
-  mob._passPreD = best.d;
-  mob._passPrePeer = best.peer;
-  if (!mob._passSide) mob._passSide = 1;
-  // Turn meeting: hug the wall early; open corridor: hover mid. Blends,
-  // dead-end tips, corners ahead, or a rotating peer all read as turn.
-  const peerBlending = turnState(best.peer).t > 0 && turnState(best.peer).t < 1;
-  mob._passHug = (turnState(mob).t > 0 && turnState(mob).t < 1) || peerBlending ||
-    inPlaceTurn(best.peer) || mob.noseTurn != null || hasTurnAhead(mob, mob.lane.axis);
-}
-// Meeting over: drop the window (the settle tail below glides the body
-// home); the next legacy tick owns whatever is left. Hard drops (true
-// blockages — over-budget wedges, age cap, motionless holds) zero the
-// offset at once so the legacy escape owns clean geometry; soft drops
-// (meeting ended) keep it and let the ramp below glide it home.
-function dropPassing(mob, hard = false) {
-  mob._passT = 0; mob._passAge = 0; mob._passPeer = null;
-  mob._passNull = 0; mob._passStill = 0; mob._passOver = 0;
-  mob._passPreT = 0; mob._passPrePeer = null; mob._passHug = false;
-  if (mob._lineOff) {
-    if (hard) { mob._lineOff = 0; mob._passSide = 0; }
-    mob._passSettle = PASS_SETTLE_T;
-  } else mob._passSide = 0;
-}
 // Permanent 1-path centering: the single lateral pull behind every lane
 // event (engage/junction/lock-turn, dead-end seek) and every cruise tick —
 // so blend arcs exit centered and turns never slide sideways. Same target
@@ -1301,14 +704,8 @@ function centerPull(mob, dt, supported, floating, holdLine, peers = null) {
   const vw = mob.followLine;
   // Passing red rails aim at the offset parallel (cell centre + lateral
   // offset), exactly like sidestepped touch rides aim off their line.
-  if (!vw && mob._lineOff) {
-    const [lax, laz] = stepVec(mob.lane.axis);
-    if ((mob._lineOffAxis ?? mob.lane.axis) === mob.lane.axis) {
-      ccx += -laz * mob._lineOff; ccz += lax * mob._lineOff;
-    }
-  }
-  // Sidestepped rides aim at the offset parallel, not the measured line.
-  const lineT = vw ? vw.line + (mob._lineOff ?? 0) : 0;
+  if (!vw && mob._lineOff) { ccx += -az * mob._lineOff; ccz += ax * mob._lineOff; }
+  const lineT = vw ? vw.line : 0;
   if (vw) {
     const dd = Math.abs(normYaw(vw.axis - mob.lane.axis));
     if (dd < 1e-6 || dd > Math.PI - 1e-6) {
@@ -1521,7 +918,6 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // A turn-away leave flies lane-less open-loop for its span: re-engaging
   // a rail mid-maneuver would kill the away commit the very next tick and
   // ram the peer again at full stride the tick after.
-  if (mob._turnAway > 0 && !mob.lane) return false;
   // An unstick escape flies lane-less for its span too (unstick.js): a
   // rail or touch latch would re-capture the mob into the trap it leaves.
   if (mob._escapeT > 0 && !mob.lane) return false;
@@ -1890,7 +1286,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   }
   const res = turning
     ? { lane: { ...mob.lane, axis: mob.noseTurn.axis, entry: oppositeWind(mob.noseTurn.axis) }, event: "lock-turn" }
-    : updateLane(mob.lane, cx, cz, mob.yaw, sense.opens, sense.walled, jrng, junctionPref);
+    : updateLane(mob.lane, cx, cz, mob.yaw, sense.opens, sense.walled, jrng, junctionPref, (options) => withRoom(mob, options));
   if (!res.lane) { dropLane(mob); return false; }
   mob.lane = res.lane;
   // Engagement needs true flanks: both adjacent lateral cells blocked.
@@ -2003,7 +1399,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
     // leave — the offset clears through the ordinary ramp once the pair
     // parts, and the next tick's hold re-polls the release.
     if (!tunneledFor(res.event, res.lane.axis) && !mob._onewide?.closed &&
-        !passSlideActive(mob) && !(mob._passSide ?? 0)) {
+        !crossing1(mob)) {
       dropLane(mob);
       mob.followLine = null;
       // Hold the next latch off so the exit walks clear of the wall
@@ -2300,7 +1696,7 @@ export function servoTick(mob, dt, supported, floating, rand = Math.random, pick
   // collapses — pinch mode (marker swing + legacy slide) instead.
   if (engagedNow && mob.lane && mob.followLine?.touch === true && !turnState(mob).anchor) {
     const [ax, az] = stepVec(mob.lane.axis);
-    const line = mob.followLine.line + (mob._lineOff ?? 0);
+    const line = mob.followLine.line;
     const pt = ax !== 0
       ? { x: mob.pos.x + ax * ENGAGE_ANCHOR_AHEAD, z: line }
       : { x: line, z: mob.pos.z + az * ENGAGE_ANCHOR_AHEAD };
@@ -3156,18 +2552,6 @@ function floatingBlockedBearing(mob, supported, floating) {
     mob.pos.z + Math.cos(bearing) * (mob.hw + 0.15));
   return blocked ? bearing : null;
 }
-// Shared touch-ride erection behind floating contacts: latch a wall the
-// nose touches and follow it instead of grinding — the ride rounds the
-// solid toward the goal side and the hop validator still owns every
-// exit. Clears the contact so the post-ride redraw is fresh
-// (cooldown-gated). Returns "touch" when erected, null otherwise.
-function erectTouchRide(mob, axis) {
-  mob._transPrev = null;
-  mob._transDecision = null;
-  mob.lane = { axis, entry: oppositeWind(axis), lockX: -1, lockZ: -1 };
-  mob.stuckT = 0;
-  return "touch";
-}
 // Blocked exit bearing for floating movers (see floatingBlockedBearing):
 // latch along the goal when it is nose-blocked, else the legacy yaw-based
 // axis. Dry movers keep the exact legacy axis.
@@ -3193,7 +2577,7 @@ function tryPreLane(mob, dt, supported, floating, sense, rand = Math.random) {
     // A latched plan or maneuver outranks the lottery: the planner already
     // validated the water route (float-walk only plans surface-level
     // exits), so planned contacts walk the legacy line with no draw.
-    const planned = mob.nav != null || mob._detour === true || (mob._turnAway ?? 0) > 0;
+    const planned = mob.nav != null;
     // Deterministic water entry: reachable surface-level water ahead of
     // a dry float-capable mob is walked into (buoyancy is support in
     // step.js); tall walls/columns above the shared window skip this —
@@ -3660,14 +3044,7 @@ function seekDeadEnd(mob, dt, supported, floating, peers = null, rand = Math.ran
   // 1-wide cell, and that is exactly when the seek needs centring —
   // the axisOk probe below refuses any slide into a wall, and a stale
   // flipped follow line still pins the lateral via modulo-π).
-  // A meeting at the dead-end tip still passes: hold the offset window so
-  // the seek brushes past instead of releasing straight into a roam.
-  // The ramp runs once per tick per drive (never in the grind-escape
-  // refresh below, which shares upkeepPassing — a second step per tick
-  // would double the slide speed).
-  upkeepPassing(mob, dt, supported, floating, peers);
-  applyPassRamp(mob, dt, supported, floating);
-  mob._yieldHold = peers != null && turnYieldHold(mob, peers);
+  sideStep(mob, dt, supported, floating); // a meeting at the end still crosses
   const recentered = blueSlideAllowed(mob, peers, floating) ? centerPull(mob, dt, supported, floating, true, peers) : 0;
   // Dead-end seek refuses pit descents (see descendOk): the pit lip is
   // the end of the line — touch it, turn, leave. Peer-gated like every
@@ -3694,8 +3071,8 @@ function seekDeadEnd(mob, dt, supported, floating, peers = null, rand = Math.ran
     return (nx, nz) => {
       const voxelOk = wrapped(nx, nz) && descendOk(mob, nx, nz);
       if (!voxelOk) return false;
-      if (peers && (!peerStepOk(mob, nx, nz, mob.pos.y, peers, null, null, peerBudget(mob)) ||
-        !sweepDiscOk(mob, nx, nz, peers, null))) return false;
+      // Somebody standing in the way is the end of the line too.
+      if (peers && !peerStepOk(mob, nx, nz, mob.pos.y, peers, null, null, peerBudget(mob))) { noseStopped = true; return false; }
       const noseBlocked = noseGate && noseBlockedAt(mob, nx + sgx * stopClear, nz + sgz * stopClear, forward);
       if (noseBlocked) noseStopped = true;
       // Open lip reads as a dead end through the same nose liquid: past the
@@ -3733,13 +3110,6 @@ function seekDeadEnd(mob, dt, supported, floating, peers = null, rand = Math.ran
     mob.followCool = FOLLOW_COOL;
     mob.stuckT = 0;
     return false;
-  }
-  // Wedged seek (a peer hard-blocks the nose): release like a stalled
-  // cruise instead of grinding in place — the roam routes around the
-  // blocker where the rail never could. Strictly additive: without a peer
-  // ahead servoStall passes through untouched (legacy voxel dynamics).
-  if (recentered === 0 && seek.err < SERVO_SPIN && peers && mobBlocksAhead(mob, peers, null)) {
-    mob.servoStall = (mob.servoStall ?? 0) + dt;
   }
   if (stallReleaseArmed(mob)) return releaseStalledLane(mob);
   // Nose contact: keep the flipped lane, rotate in place below (gated: the
@@ -3890,7 +3260,6 @@ function meetingAhead(mob, peers) {
 function blueSlideAllowed(mob, peers, floating = false) {
   if (!pureBlue(mob, floating)) return true;
   if (turnState(mob).pinch) return true;
-  if (mob._lineOff) return true;
   return meetingAhead(mob, peers);
 }
 // Lateral distance from the follow line (pure rides carry no sidestep
@@ -4045,11 +3414,6 @@ function blendTurn(mob, dt, res) {
   }
 }
 
-
-// In-place lane flip (shared by the stall release and the turn-away
-// escape): reverse the lane axis keeping the line, reset the stall
-// clocks. The turn below expresses it (gated); the escape arms its
-// maneuver flag on top.
 // R10 (onewide.js): the unstick answer for a 1-wide member. A member
 // pacing or circling on its own rail is the rail at work (a tight network
 // has no stride elsewhere); a stuck one turns its lane around in place; a
@@ -4079,7 +3443,6 @@ let _flipPeers = null;
 function flipSweepClear(mob) {
   for (const o of _flipPeers ?? []) {
     if (o === mob || !o.alive || !peerYOverlap(mob, o)) continue;
-    if (onewideGhost(mob, o)) continue;
     const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
     if (dx * dx + dz * dz > 9) continue;
     // A body close by and off the lane axis (beside a mouth, in a junction
@@ -4167,320 +3530,6 @@ function releaseStalledLane(mob) {
   }
 }
 
-// Sidestep offset for a peer-stalled wall ride: hold a validated parallel
-// instead of grinding nose-to-nose on one line. The offset lives beside
-// the follow line (never in it: takes re-erect the measured line every
-// tick and would wipe a rebased one) and biases only the lateral slide
-// target — probes, takes, and the virtual wall keep reading the real
-// corridor. The slide converges gradually (no hop); gates let the pair
-// walk past each other abreast. Roles break the mirror grind
-// deterministically: the higher peer index sidesteps, the lower holds its
-// line — no rand, no negotiation, no line-swapping loop (live-peer
-// validation refuses a sidestep back onto the holder). Guided entries keep
-// their claimed slots and mouth exits keep their threading offset; red
-// rails recentre instead. Cleared once no peer holds the line nearby.
-function tryLaneSidestep(mob, supported, floating, peers) {
-  const vw = mob.followLine;
-  if (!vw || vw.touch !== true || vw.noSlide === true) return false;
-  if (guidedActive(mob) || mob.roam?.entry === true) return false;
-  if ((mob._peerIdx ?? 0) % 2 === 0) return false;
-  const [ax, az] = stepVec(mob.lane.axis);
-  const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
-  for (const s of [1, -1]) {
-    const px = mob.pos.x + -az * s * 0.8, pz = mob.pos.z + ax * s * 0.8;
-    // Unwrapped voxel probe: the sidestep leaves the virtual corridor on
-    // purpose, so the complementary wall must not veto it — only real
-    // walls, pits, and live peers gate the escape.
-    const base = makeStepOk(mob, supported, floating, 0, mob.lane.axis, 0, wallShrink(mob));
-    if (!base(px, pz)) continue;
-    if (!descendOk(mob, px, pz)) continue;
-    const pen = peerPenAt(mob, px, pz, msx, msz, mob.pos.y, peers, null);
-    if (pen > CROSS_BUDGET) continue;
-    mob._lineOff = (mob._lineOff ?? 0) + (ax === 0 ? -az : ax) * s * 0.8;
-    mob._lineOffAxis = mob.lane.axis;
-    return true;
-  }
-  return false;
-}
-
-// Grinding-peer scan (shared by the courtesy hold, the grind watch, and
-// the escape): one pass reads the live same-level peers — the deepest
-// current circle-pair penetration (who grinds, how deep) and the closest
-// center distance (the grind-window leash). Never three separate scans.
-const _grindNear = [];
-function grindScan(mob, peers, grid = null) {
-  let best = null, worst = 0, nearest = Infinity;
-  const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
-  const list = grid ? queryMobGrid(grid, mob.pos.x, mob.pos.z, 3.5, _grindNear) : (peers ?? []);
-  for (const o of list) {
-    if (o === mob || !o.alive) continue;
-    if (!peerYOverlap(mob, o)) continue;
-    // A live 1-wide partner is the rules' business (meeting, R9 ghost, R8
-    // yield): no grind escape or courtesy hold drops a member's rail over it.
-    if (isOnewidePeer(mob, o)) continue;
-    const dx = o.pos.x - mob.pos.x, dz = o.pos.z - mob.pos.z;
-    const d2 = dx * dx + dz * dz;
-    const d = Math.sqrt(d2);
-    if (d < nearest) nearest = d;
-    if (d2 > 3 * 3) continue;
-    const w = worstPairPenAt(mob.pos.x, mob.pos.z, msx, msz,
-      mob.hw, mob.nose, mob.tail, o, 0, 0);
-    if (w != null && w.pen > worst) { worst = w.pen; best = o; }
-  }
-  return { peer: best, pen: worst, dist: nearest };
-}
-
-// A validated heading away from the grinder: 8 winds ordered by turn
-// cost from the current yaw (narrowest first), each probed end-to-end
-// against voxels (segment) and live peers — the same strictness as the
-// stuck detour, so a leave never walks into a wall, a pit, or the next
-// mob. The endpoint must gain separation from the grinder, so every
-// validating wind actually leaves. Cheapest turn wins: a lateral sidestep
-// out of nose contact sweeps shallow (the nose moves off the peer instead
-// of orbiting through it); the full about-face only deals when boxed in.
-// Null when boxed in (the caller holds instead). No nose-tip endpoint
-// probe: a committed detour drives nose-first into its endpoint, but a
-// leave turns en route and the per-tick drive probes own wall clearance —
-// grazing the snout disc on a jamb must not veto the only way out.
-function pickAwayHeading(mob, peer, supported, floating, peers, grid, dist) {
-  const nowD = Math.hypot(mob.pos.x - peer.pos.x, mob.pos.z - peer.pos.z);
-  const P = Math.PI;
-  const winds = [0, P / 4, -P / 4, P / 2, -P / 2, (3 * P) / 4, -(3 * P) / 4, P];
-  for (const dh of winds) {
-    const h = normYaw(mob.yaw + dh);
-    const sx = Math.sin(h), cz = Math.cos(h);
-    const tx = mob.pos.x + sx * dist, tz = mob.pos.z + cz * dist;
-    if (Math.hypot(tx - peer.pos.x, tz - peer.pos.z) < nowD - 1e-6) continue;
-    if (mobBlockedAt(mob, tx, tz, mob.pos.y, peers, PICK_COMFORT, grid)) continue;
-    // Route validation paired with the turn-away ownership (leaveAndYield
-    // sets _turnAway/_detour, both level owners — see pickDetourTarget).
-    if (!segmentWalkable(mob, mob.pos.x, mob.pos.z, tx, tz, false)) continue;
-    return h;
-  }
-  return null;
-}
-
-// Directed leave: drop any rail, commit a validated away heading open-loop
-// (the roam ignore-plan flag below keeps the planner from yanking it back
-// into the peer for the span), and — on repeats — double the latch
-// cooldown so the yielder does not re-latch straight back in. Returns
-// false when no away heading validates (boxed: the caller holds).
-function leaveAndYield(mob, dt, supported, floating, peers, grid, peer, extended) {
-  const dist = extended ? YIELD_DIST : LEAVE_DIST;
-  const span = extended ? YIELD_SPAN : LEAVE_SPAN;
-  const away = pickAwayHeading(mob, peer, supported, floating, peers, grid, dist);
-  if (away == null) return false;
-  mob.lane = null; mob.followLine = null; mob.turnHold = 0;
-  mob.servoStall = 0; mob.stuckT = 0;
-  mob.followCool = extended ? FOLLOW_COOL * 2 : Math.max(mob.followCool ?? 0, FOLLOW_COOL);
-  const t = { x: mob.pos.x + Math.sin(away) * dist, z: mob.pos.z + Math.cos(away) * dist };
-  mob.target = t; mob.wanderT = span;
-  mob.roam = { mode: "commit", heading: away, target: t, tgt: t, t: 0, span };
-  mob._detour = true; mob._planHold = null; mob._prevForce = null; mob._rebase = false;
-  mob._turnAway = span;
-  mob._progTgt = null; mob._progBad = 0; mob._progAge = 0;
-  return true;
-}
-
-// Mutual turn-away escape for a sustained peer grind: both parties turn
-// and leave in appropriate directions instead of parking in contact, so
-// every episode breaks within the stuck budget. Roles are generic
-// (committed line vs free seek), never one-off kinds:
-// - touch ride: sidestep onto a validated parallel when one opens (a pass,
-//   not a retreat); else flip in place keeping the line — the follower
-//   keeps its line — unless the way back runs into a cooled mouth, which
-//   releases to a directed leave instead;
-// - red rail: release to a directed leave (no line to keep);
-// - lane-less: directed away leave, long with latch cooldown on repeats;
-// - both touch on a repeat: the higher peer index yields fully (drop + long
-//   leave) while the lower holds its line — deterministic, no negotiation;
-// - priority: against a free peer the touch ride holds its line (the peer's
-//   own episode yields it); against a peer that cannot maneuver (parked,
-//   guided, holder) the touch ride yields by flipping again.
-// Guided entries, holders, smooth crossings, and stationary mobs never
-// maneuver (caller gates them); their peers' episodes yield instead.
-// Returns true when a maneuver or hold started (the tick is done),
-// false on a clean sidestep (the drive below resumes) or when boxed.
-function peerGrindEscape(mob, dt, supported, floating, peers, grid, knownGrinder = null) {
-  const grinder = knownGrinder ?? grindScan(mob, peers, grid).peer;
-  if (!grinder) { mob._peerStall = 0; return false; }
-  // A live 1-wide crossing owns the meeting: the grind escape would fight
-  // the sidestep (dropping the rail the crossing rides on), so it never
-  // runs while the crossing holds — 1-wide meetings sort themselves out
-  // through the rule set (R8 owns deadlocks). Re-arm and keep driving.
-  if (onewideSidestepPeer(mob)) {
-    mob._peerStall = 0; mob.servoStall = 0;
-    upkeepPassing(mob, dt, supported, floating, peers);
-    return false;
-  }
-  // R10: a 1-wide member never leaves its rail over a grind (a body that is
-  // not its rail neighbour: parked, or standing in the open beyond a mouth).
-  // A body ahead on the lane: turn around on the rail and walk away. Beside
-  // or behind: hold the rail and let it leave — a flip in place would sweep
-  // the head through it. The progress ledger owns a hold that never ends.
-  if (mob._onewide && mob.lane && !mob.roam?.entry) {
-    mob._peerStall = 0; mob.servoStall = 0;
-    const [lx, lz] = stepVec(mob.lane.axis);
-    const gx = grinder.pos.x - mob.pos.x, gz = grinder.pos.z - mob.pos.z;
-    if ((gx * lx + gz * lz) / (Math.hypot(gx, gz) || 1) > 0.7) railFlip(mob);
-    return false;
-  }
-  // Held 1-wide passing (or its settle tail) never escalates: brushes
-  // inside the passing budget are the crossing working, not a grind —
-  // keep driving instead of flipping or leaving. Past the budget the
-  // upkeep already dropped the window, so reaching here means a true
-  // wedge: fall through to legacy.
-  if (passSlideActive(mob)) {
-    const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
-    const w = worstPairPenAt(mob.pos.x, mob.pos.z, msx, msz,
-      mob.hw, mob.nose, mob.tail, grinder, 0, 0);
-    if (w == null || w.pen <= PASS_BUDGET) {
-      mob._peerStall = 0; mob.servoStall = 0;
-      upkeepPassing(mob, dt, supported, floating, peers);
-      return false;
-    }
-    // Over the budget: true wedge, not a crossing — close the window so
-    // no stale parallel survives the handoff to the legacy escape below.
-    // Soft close (the offset glides home instead of snapping): the escape
-    // below runs open-loop and never steers off the offset number, so a
-    // snap would only teleport the slide target for no reason.
-    dropPassing(mob);
-  }
-  const touch = mob.followLine?.touch === true && mob.lane != null;
-  if (touch && tryLaneSidestep(mob, supported, floating, peers)) {
-    mob._peerStall = 0; mob.servoStall = 0;
-    return false;
-  }
-  // Episode memory: re-grinding the same peer inside the window escalates;
-  // past it the slate is clean. Sidestep passes (above) never count.
-  let ep = 1;
-  if (mob._grindPeer === grinder && (mob._grindCool ?? 0) > 0) ep = (mob._grindEp ?? 1) + 1;
-  mob._grindPeer = grinder; mob._grindEp = ep; mob._grindCool = GRIND_WINDOW;
-  mob._peerStall = 0; mob.servoStall = 0; mob._peerHold = false; mob._holdTurn = false;
-  mob._planHold = null; mob._prevForce = null;
-  const peerTouch = grinder.followLine?.touch === true;
-  const peerMovable = (grinder.speed ?? 0) > 0 && !guidedActive(grinder) &&
-    grinder.roam?.entry !== true && mobRank(grinder) < 3;
-  const extended = ep >= 2;
-  if (!touch) {
-    // Red rail or lane-less: the free party yields, long on repeats.
-    if (leaveAndYield(mob, dt, supported, floating, peers, grid, grinder, extended)) return true;
-    return false;
-  }
-  // Turn away: flip in place keeping the line — unless the previous flip
-  // has not expressed yet (yaw still off the lane axis): flipping again
-  // reverses a turn in progress and ping-pongs in place, so hold and let
-  // the turn finish instead. A piled-up episode count yields fully instead
-  // of holding forever: drop the line and leave like the free party.
-  const yawErr = Math.abs(normYaw(mob.yaw - mob.lane.axis));
-  if (ep >= 3) {
-    if (leaveAndYield(mob, dt, supported, floating, peers, grid, grinder, true)) return true;
-  }
-  if (yawErr > 0.5) {
-    mob._peerHold = true; mob._peerHoldAxis = mob.lane.axis; mob._peerHoldT = 0;
-    mob._holdTurn = true;
-    mob.stuckT = 0;
-    return true;
-  }
-  if (extended && peerTouch && peerMovable) {
-    if ((mob._peerIdx ?? 0) > (grinder._peerIdx ?? 0)) {
-      if (leaveAndYield(mob, dt, supported, floating, peers, grid, grinder, true)) return true;
-    }
-    // Lower index holds its line: the higher peer yields fully instead.
-    mob._peerHold = true; mob._peerHoldAxis = mob.lane.axis; mob._peerHoldT = 0;
-    mob.stuckT = 0;
-    return true;
-  }
-  if (extended && !peerTouch) {
-    // Priority: the line holder keeps its line, the free peer yields via
-    // its own episode — unless the peer cannot maneuver at all (parked,
-    // guided, holder), in which case flip again rather than hold forever.
-    if (peerMovable) {
-      mob._peerHold = true; mob._peerHoldAxis = mob.lane.axis; mob._peerHoldT = 0;
-      mob.stuckT = 0;
-      return true;
-    }
-  }
-  // Turn away: flip in place keeping the line; a cooled way back releases
-  // to a directed leave instead of flipping into the mouth. The flip arms
-  // the maneuver flag too: the turn below is the resolution (bounded,
-  // open-loop), not a new grind.
-  if (backIsCooled(mob, mob.lane.axis)) {
-    if (leaveAndYield(mob, dt, supported, floating, peers, grid, grinder, extended)) return true;
-    return false;
-  }
-  flipLaneInPlace(mob);
-  mob._turnAway = Math.max(mob._turnAway ?? 0, 0.5);
-  return true;
-}
-
-// Grind-window accrual (shared by the laned and lane-less watches):
-// contact — or a backstop-confirmed overlap — opens a window keyed on the
-// closest peer distance; closing by more than the leash restamps it (an
-// approach walks through), while grinding in place accrues to the trip.
-// Self displacement lies here (the push-apart/walk-back sawtooth moves
-// every tick, shared shoves move both), the snout reads far, but the pair
-// distance only closes on a real approach.
-function grindAccrue(mob, dt, penPeak, pushed, minD) {
-  if (penPeak > 0.03 || pushed) {
-    if (mob._grindD == null) { mob._grindD = minD; }
-    else if (mob._grindD - minD > 0.2) {
-      mob._grindD = minD; mob._peerStall = 0;
-      return;
-    }
-    mob._peerStall = (mob._peerStall ?? 0) + dt;
-  } else if (penPeak <= 0.01) {
-    mob._grindD = null;
-    mob._peerStall = Math.max(0, (mob._peerStall ?? 0) - dt * 4);
-  } else {
-    mob._peerStall = Math.max(0, (mob._peerStall ?? 0) - dt);
-  }
-}
-
-// Grind watch (shared by the laned cruise and the lane-less tick): accrue
-// live contact over the pair-distance leash, trip the mutual turn-away
-// escape past GRIND_T. Returns the escape verdict (true = the tick is
-// done). The caller gates eligibility — the lane-less path skips holders,
-// smooth crossings, entries, and active maneuvers; the laned path always
-// watches (holders never maneuver — their peers' episodes yield instead,
-// enforced inside the escape).
-function grindWatchTick(mob, dt, supported, floating, peers, grid) {
-  const pushed = mob._pushed === true;
-  mob._pushed = false;
-  if (peers == null) { mob._peerStall = 0; return false; }
-  const s = grindScan(mob, peers, grid);
-  grindAccrue(mob, dt, s.pen, pushed, s.dist);
-  if ((mob._peerStall ?? 0) > GRIND_T) {
-    mob._peerStall = 0;
-    return peerGrindEscape(mob, dt, supported, floating, peers, grid, s.peer);
-  }
-  return false;
-}
-
-// A passive peer blocking the nose: real body contact now, the peer
-// roughly ahead and close, and advancing nowhere itself (parked, wedged,
-// waiting its own turn). Pushing it shoves it down the corridor (the
-// backstop clears every overlap), so the drive holds at brush range
-// instead — the grind pipeline below owns the escape, the waiter stops
-// travelling. Movers (displacing peers) and side brushes never hold:
-// files pace, crossers pass. Measured at the current pose, never on
-// forward probes: the metre-long snout reads brushes two metres out,
-// while only established contact may freeze the drive.
-function passiveAhead(mob, peers, dt, except = null) {
-  const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
-  const s = grindScan(mob, peers, null);
-  if (s.pen <= 0.03 || s.dist >= 1.0) { mob._courtesyPeer = null; return false; }
-  const g = s.peer;
-  if (!g || g === except) { mob._courtesyPeer = null; return false; }
-  const dx = g.pos.x - mob.pos.x, dz = g.pos.z - mob.pos.z;
-  const d = Math.hypot(dx, dz) || 1;
-  if ((dx * msx + dz * msz) / d < 0.3) { mob._courtesyPeer = null; return false; }
-  const osp = g.speed ?? mob.speed;
-  const passive = osp <= 0 || (g._adv ?? 0) < osp * dt * 0.1;
-  mob._courtesyPeer = passive ? g : null;
-  return passive;
-}
-
 // Corridor cruise: locked-yaw drive with the lateral centre slide, plus
 // the stall guard (a latched lane that cannot advance — nose wedged where
 // the body fits — releases to the wander instead of freezing in place; a
@@ -4490,90 +3539,13 @@ function cruiseLane(mob, dt, supported, floating, res, rand = Math.random, peerG
   // walkable continuation pass through, local minima read as walls. The
   // probe below captures the pre-turn facing exactly like the inline drive
   // did; the move itself runs post-turn.
-  // 1-wide passing first: the window and the pass partner below must read
-  // this tick's meeting (the courtesy hold behind ignores that peer — it
-  // advances by construction, so holding for it would be a full stop).
-  // The offset ramp runs here, once per tick (see seekDeadEnd).
-  upkeepPassing(mob, dt, supported, floating, peers);
-  applyPassRamp(mob, dt, supported, floating);
-  // U-turn yield: hold the rail (no stall release below) while a turner
-  // rotates ahead — the waiter keeps its line so the post-turn handoff is
-  // the ordinary passing instead of a re-rail lottery.
-  mob._yieldHold = peers != null && turnYieldHold(mob, peers);
+  sideStep(mob, dt, supported, floating);
   // Pure wall-follows never slide (see blueSlideAllowed): their turns
   // land them on the line by geometry, any residual offset persists.
   const slideOK = blueSlideAllowed(mob, peers, floating);
   const cruiseBase = makeStepOk(mob, supported, floating, 0, mob.yaw, 0, wallShrink(mob));
   const cruiseOk = wrapStepOk(mob, cruiseBase);
-  // Peer-stall discipline: a sustained grind breaks into the mutual
-  // turn-away below instead of parking in contact (see peerGrindEscape);
-  // the stall below owns the state after the maneuver. Measured on the
-  // post-drive pose (the contact peak: the pre-drive pose reads the
-  // backstop's trough and flickers the signal).
-  // Courtesy hold first: never push a passive peer down the corridor —
-  // skip the forward drive (slide only) while one blocks the nose. The
-  // stall below still accrues (dist reads 0) and trips the escape, so a
-  // wait never parks forever, and the waiter stops travelling. No state:
-  // the quiet hold below owns persistence, this only refuses the push.
-  // The passing partner is exempt (it advances — holding for it would be a
-  // full stop); two polite mobs meeting head-on hold each other nose-to-nose,
-  // nobody would ever move — the lower index proceeds (strict gates still
-  // refuse true overlaps) while the higher keeps holding. One-sided holds
-  // (a truly parked peer) never break.
-  const courtesyPeer = peers != null && passiveAhead(mob, peers, dt, mob._passPeer ?? null)
-    ? mob._courtesyPeer : null;
-  const mutualHold = courtesyPeer != null && courtesyPeer._courtesyPeer === mob &&
-    (mob._peerIdx ?? 0) < (courtesyPeer._peerIdx ?? 0);
-  const held = courtesyPeer != null && !mutualHold;
-  // Quiet hold from a previous trip: skip the forward drive while a peer
-  // still touches the body, keep sliding laterally. Clears the tick the
-  // body reads free or the lane axis changes (flip/release). A turn still
-  // expressing (held mid-flip below) clears once the yaw lands on the lane
-  // instead — the drive below then walks out of the meeting. Fused: past
-  // the fuse the escape re-polls instead of holding forever — geometry
-  // shifts as the peer maneuvers, and a hold that never re-checks would
-  // freeze a meeting the next sidestep could have resolved.
-  if (mob._peerHold === true) {
-    if ((mob._peerHoldAxis ?? mob.lane.axis) !== mob.lane.axis ||
-      peerPenAt(mob, mob.pos.x, mob.pos.z, Math.sin(mob.yaw), Math.cos(mob.yaw), mob.pos.y, peers ?? [], null) <= 0 ||
-      (mob._holdTurn === true && Math.abs(normYaw(mob.yaw - mob.lane.axis)) < 0.3)) {
-      mob._peerHold = false; mob._holdTurn = false;
-    } else {
-      mob._peerHoldT = (mob._peerHoldT ?? 0) + dt;
-      if (mob._peerHoldT > HOLD_FUSE && peers) {
-        mob._peerHold = false; mob._peerStall = 0;
-        if (peerGrindEscape(mob, dt, supported, floating, peers, null)) return true;
-      } else {
-        if (slideOK) centerPull(mob, dt, supported, floating, false, peers);
-        mob.stuckT = 0;
-        return true;
-      }
-    }
-  }
-  // Sidestep offset expiry: a turn onto a new axis drops it outright; once
-  // no peer holds the line nearby the ride re-converges onto its measured
-  // line instead of parading a stale parallel. A live 1-wide passing
-  // meeting (window, pre-window, or settle glide) re-bases instead — road
-  // discipline survives junctions, which is exactly where the offset
-  // matters most; blue sidesteps never hold meetings, so their expiry is
-  // unchanged.
-  if (mob._lineOff) {
-    const [lax, laz] = stepVec(mob.lane.axis);
-    if ((mob._lineOffAxis ?? mob.lane.axis) !== mob.lane.axis) {
-      if (passSlideActive(mob) || (mob._passPreT ?? 0) > 0 || (mob._passSide ?? 0) !== 0) mob._lineOffAxis = mob.lane.axis;
-      else mob._lineOff = 0;
-    } else {
-      let near = false;
-      for (const o of peers ?? []) {
-        if (o === mob || !o.alive || !peerYOverlap(mob, o)) continue;
-        const ox = o.pos.x - mob.pos.x, oz = o.pos.z - mob.pos.z;
-        if (Math.abs(ox * lax + oz * laz) < 2.5 && Math.abs(ox * -laz + oz * lax) < 1.5) { near = true; break; }
-      }
-      if (!near && !(passSlideActive(mob) || (mob._passPreT ?? 0) > 0 || (mob._passSide ?? 0) !== 0)) mob._lineOff = 0;
-      else mob._lineOffAxis = mob.lane.axis;
-    }
-  }
-  const driveRes = held ? null : driveToward(mob, dt, mob.yawTarget, () => {
+  const { err, dist } = driveToward(mob, dt, mob.yawTarget, () => {
     // Peer gate (same budget as the lane-less step gate): laned drives
     // stop at deep peer contact instead of grinding through — brushes walk
     // through, paced files are exempt (followSlow paces them), and the
@@ -4583,8 +3555,6 @@ function cruiseLane(mob, dt, supported, floating, res, rand = Math.random, peerG
     return (nx, nz) => cruiseOk(nx, nz) && descendOk(mob, nx, nz) &&
       (peerGate == null || !peerGate(nx, nz));
   }, moveVector, { rate: SERVO_TURN, turnOk: turnGate });
-  const err = driveRes ? driveRes.err : Math.abs(normYaw(mob.yawTarget - mob.yaw));
-  const dist = driveRes ? driveRes.dist : 0;
   // Lateral centering on straights: yaw stays locked on the corridor
   // axis (no hunting), the body slides toward the lane middle when free —
   // the cell centre in a true 1-wide corridor, the virtual-lane middle
@@ -4598,19 +3568,7 @@ function cruiseLane(mob, dt, supported, floating, res, rand = Math.random, peerG
   // pivots with dist 0 for stretches — never read that as a stall.
   if (dist === 0 && recentered === 0 && err < SERVO_SPIN && !turnState(mob).anchor) mob.servoStall = (mob.servoStall ?? 0) + dt;
   else mob.servoStall = 0;
-  // A held passing meeting (or its settle tail) never trips the stall
-  // release: refusing a brush inside the passing budget is the crossing
-  // working, not a wedge — the upkeep above already drops the window past
-  // the budget (or the age cap), re-arming this. Same for a U-turn yield:
-  // the waiter holds its rail until the rotation finishes.
-  // A stall owned by a live peer contact never releases either (see
-  // stallReleaseArmed): the grind pipeline below owns peer wedges.
   if (stallReleaseArmed(mob)) return releaseStalledLane(mob);
-  // Peer grind past the trip (see grindWatchTick): both parties turn away
-  // and leave in appropriate directions instead of parking in contact —
-  // the shared escape owns the maneuver, the stall below owns the state
-  // after it.
-  if (grindWatchTick(mob, dt, supported, floating, peers, null)) return true;
   if (res.event === "cruise" && slideOK) centerPull(mob, dt, supported, floating, false, peers);
   mob.stuckT = 0;
   return true;
@@ -4651,7 +3609,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     if (_top) clearTick();
     return;
   }
-  // A mob passed on the stairs (crossing.js) is no obstacle for this tick:
+  // A mob passed on the stairs (encounter.js) is no obstacle for this tick:
   // every gate, veto and rule below reads the others only.
   const inWay = peersInWay(mob, peers);
   if (inWay !== peers) { peers = inWay; grid = null; }
@@ -4864,40 +3822,10 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // is threaded and one that does not never draws.
   mob.entryScanT = Math.max(0, (mob.entryScanT ?? 0) - dt);
   mob.entryCoolT = Math.max(0, (mob.entryCoolT ?? 0) - dt);
-  mob._grindCool = Math.max(0, (mob._grindCool ?? 0) - dt);
-  mob._turnAway = Math.max(0, (mob._turnAway ?? 0) - dt);
   mob._railFlipT = Math.max(0, (mob._railFlipT ?? 0) - dt);
-  // 1-wide passing window: decays unless a cruise/seek tick re-arms it
-  // above; the settle tail re-centers fast after the crossing. Losing
-  // the lane drops the window but glides a live offset home instead of
-  // snapping it (junction cells have no lane — a mid-corner snap would
-  // teleport the slide target every crossing); the offset decays through
-  // the ramp below on re-rail, never parading stale.
-  mob._passT = Math.max(0, (mob._passT ?? 0) - dt);
-  mob._passSettle = Math.max(0, (mob._passSettle ?? 0) - dt);
-  if (!mob.lane) {
-    const hadWindow = (mob._passT ?? 0) > 0;
-    mob._passT = 0; mob._passAge = 0; mob._passPeer = null;
-    mob._passNull = 0; mob._passStill = 0; mob._passOver = 0;
-    mob._passPreT = 0; mob._passPreD = 0; mob._passPrePeer = null;
-    mob._passHug = false; mob._yieldHold = false; mob._courtesyPeer = null;
-    if (mob._lineOff && hadWindow) mob._passSettle = PASS_SETTLE_T;
-    else if (!mob._lineOff) mob._passSide = 0;
-    // Stale parallel with no lane, no window, no settle, and no live
-    // meeting decays instead of parading forever: a roam that inherited
-    // a sidestep walks out through the same grace the rail ran (see
-    // wallShrink) and re-centers, instead of wedging on the wall its
-    // offset grazes. Junction re-rails keep a held window, so their offset
-    // glide is untouched. The side clears with the offset (never alone —
-    // a one-sided zero offset reads as centered).
-    if (!hadWindow && !(mob._passSettle > 0) &&
-        !onewidePeers(mob).length && mob._lineOff) {
-      const step = PASS_SLIDE * (mob.speed ?? 1) * dt;
-      const next = mob._lineOff > 0 ? Math.max(0, mob._lineOff - step) : Math.min(0, mob._lineOff + step);
-      mob._lineOff = Math.abs(next) < 1e-4 ? 0 : next;
-      if (!mob._lineOff) mob._passSide = 0;
-    }
-  }
+  // Off the rail a leftover side step slides back too (a roam that inherited
+  // it would wedge on the wall it grazes).
+  if (!mob.lane && mob._lineOff) sideStep(mob, dt, supported, floating);
   // Unified mouth machinery: dry and floating alike (supported covers both —
   // floating implies supported). Liquid-regime bodies keep their regime.
   // An unstick escape mutes the mouth machinery (no draw, no capture, no
@@ -4927,16 +3855,19 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     if (isStepCommit(mob)) { t.x = x + 0.5; t.z = z + 0.5; }
     if (side) { t.x = into(x, t.x + side.x); t.z = into(z, t.z + side.z); }
   }
-  if (!mob.hop && !frozen && !escaping && mob.roam?.nose == null && (supported || floating) && (mob.liquid == null || isStepCommit(mob))) {
+  if (!floating && !frozen && !mob.hop && !mob.liquid && (mob.speed ?? 0) > 0 && regainTread(mob, dt)) {
+    if (_top) clearTick();
+    return;
+  }
+  if (!mob.hop && !frozen && !escaping && !mob._plan?.wait && mob.roam?.nose == null && (supported || floating) && (mob.liquid == null || isStepCommit(mob))) {
     stepDock(mob, dt, floating, peers);
     // The hop owns the tick it leaves on: a drive on top of it would step the
     // body forward and the arc pull it back.
     if (mob.hop) return flyHop();
   }
-  const peersEff = peers;
   // The rail flip (R10) checks its half-turn against this tick's peers.
-  _flipPeers = peersEff;
-  stallTick(mob, dt, { rand, pickTarget, peers, peersEff, grid, supported, floating, active: !entryHold && !navHold && !frozen });
+  _flipPeers = peers;
+  stallTick(mob, dt, { rand, pickTarget, peers, grid, active: !entryHold && !navHold && !frozen });
   // Roam stepping owns lane-less ticks the servo declines (the R2 upkeep
   // above already ran inside the servo tick). Speed only ever takes the
   // planner's two levels (full or PLAN_SLOW) — no continuous yield factor,
@@ -4949,17 +3880,17 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // A ghost escape (unstick.js, gridlock) walks through peers: no peer
   // step or turn gate for its span.
   const ghost = mob.roam?.ghost === true;
-  const blockedByMob = peersEff && !mob.lane && !ghost
+  const blockedByMob = peers && !mob.lane && !ghost
     ? (nx, nz) => {
-        if (!mobBlockedAt(mob, nx, nz, mob.pos.y, peersEff, 0, grid, CROSS_BUDGET)) return false;
+        if (!mobBlockedAt(mob, nx, nz, mob.pos.y, peers, 0, grid, CROSS_BUDGET)) return false;
         // Already overlapped: a step that separates (or holds depth) walks —
         // refusing every step of a brushed body freezes it inside the peer
         // until the peer clears, instead of sliding out of the contact.
         // Steps that deepen the overlap stay refused, so nothing walks
         // through a peer — same separating rule as the laned step gate.
         const msx = Math.sin(mob.yaw), msz = Math.cos(mob.yaw);
-        const cur = peerPenAt(mob, mob.pos.x, mob.pos.z, msx, msz, mob.pos.y, peersEff, grid);
-        const cand = peerPenAt(mob, nx, nz, msx, msz, mob.pos.y, peersEff, grid);
+        const cur = peerPenAt(mob, mob.pos.x, mob.pos.z, msx, msz, mob.pos.y, peers, grid);
+        const cand = peerPenAt(mob, nx, nz, msx, msz, mob.pos.y, peers, grid);
         return cand > cur + 1e-9;
       }
     : null;
@@ -4971,10 +3902,9 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // re-arm the gate (same circles, same budget — only the exemption
   // narrows), so a follower arriving at ~20° stops at contact range instead
   // of walking through its leader.
-  const lanePeerGate = peersEff && mob.lane
-    ? (nx, nz) => !(peerStepOk(mob, nx, nz, mob.pos.y, peersEff, grid,
-      (o) => followsPace(mob, o) && Math.abs(normYaw(o.yaw - mob.yaw)) < 0.3, peerBudget(mob)) &&
-      sweepDiscOk(mob, nx, nz, peersEff, grid))
+  const lanePeerGate = peers && mob.lane
+    ? (nx, nz) => !peerStepOk(mob, nx, nz, mob.pos.y, peers, grid,
+      (o) => followsPace(mob, o) && Math.abs(normYaw(o.yaw - mob.yaw)) < 0.3, peerBudget(mob))
     : null;
   // Turn gate (same budget as the step gates): a yaw step that would swing
   // the nose/tail discs into a peer past the brush budget is refused —
@@ -4986,12 +3916,9 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // deepening unfreezes broad-snount deadlocks without freeing sweeps.
   // Laned flip turns stay strict — the line re-measures every tick, so a
   // strict turn converges instead of freezing, and the sweep stays clean.
-  const turnGate = peersEff && !ghost
-    ? makeTurnGate(mob, peersEff, grid, 0)
+  const turnGate = peers && !ghost
+    ? makeTurnGate(mob, peers, grid, 0)
     : null;
-  const turnGiveGate = peersEff && mob._turnAway > 0
-    ? makeTurnGate(mob, peersEff, grid, TURN_GIVE)
-    : turnGate;
   // Group plan (forecast.js, latched): slow applies to every planned mob
   // (laned wall rides pace on their servo line, never re-aimed); a forced
   // heading overrides the commit target only lane-less — except locked
@@ -5004,7 +3931,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // Every blue ride detaches — including entry-carrying guided rides: the
   // claimed slot survives (stall re-armed), so the commit re-approaches
   // after the dodge expresses itself instead of losing the hole.
-  const slowPlan = peersEff && mob._plan?.forced ? mob._plan : null;
+  const slowPlan = peers && mob._plan?.forced ? mob._plan : null;
   // Detach (blue → free roam) lands the tick the plan deals it, so the drive
   // below already flies the new mode. Guided entry rides keep their claimed
   // slot (stall re-armed) and re-approach after the dodge; pure blues open
@@ -5013,7 +3940,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     const h = slowPlan ? slowPlan.heading : mob.yaw;
     mob.lane = null; mob.followLine = null; mob.turnHold = 0;
     mob.followCool = FOLLOW_COOL; mob.stuckT = 0; mob.servoStall = 0;
-    mob._detour = false; mob._rebase = false;
+    mob._rebase = false;
     if (mob.roam?.entry === true) {
       mob.roam.stallT = 0; mob.roam.latchTried = false;
     } else {
@@ -5064,7 +3991,6 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     mob.roam = { mode: "commit", heading: h, target: t, tgt: t, t: 0, span: roamSpan(rand), runT: 0 };
   }
   if (mob._plan) mob._plan.abort = false;
-  const cruise = mob._detour && !plan && mob.roam?.heading != null ? mob.roam.heading : null;
   // Line rebase (forecast.js flagged the stand-down): the sidestep episode
   // adopted a parallel line — move the goal onto it instead of swinging
   // back onto the old line. Validated end-to-end (falls back to the old
@@ -5073,7 +3999,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // fly claimed slots, smooth crossings fly locked lines, detours fly
   // validated lines, step commits fly their waypoint file, lanes fly
   // rails.
-  if (mob._rebase && !mob.lane && !mob._detour && mob.roam && !mob.roam.entry && !mob.roam.smooth && !isStepCommit(mob) && mob.target) {
+  if (mob._rebase && !mob.lane && mob.roam && !mob.roam.entry && !mob.roam.smooth && !isStepCommit(mob) && mob.target) {
     mob._rebase = false;
     const dx = mob.target.x - mob.pos.x, dz = mob.target.z - mob.pos.z;
     const d = Math.hypot(dx, dz);
@@ -5086,8 +4012,8 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
       // sitting on another body is never adopted, even when the mob
       // itself currently brushes someone.
       const voxOk = segmentWalkable(mob, mob.pos.x, mob.pos.z, gx, gz);
-      const strictBlocked = peersEff && !mob.lane
-        ? (qx, qz) => mobBlockedAt(mob, qx, qz, mob.pos.y, peersEff, 0, grid, CROSS_BUDGET)
+      const strictBlocked = peers && !mob.lane
+        ? (qx, qz) => mobBlockedAt(mob, qx, qz, mob.pos.y, peers, 0, grid, CROSS_BUDGET)
         : null;
       const peerOk = !strictBlocked || (!strictBlocked((mob.pos.x + gx) / 2, (mob.pos.z + gz) / 2) && !strictBlocked(gx, gz));
       if (voxOk && peerOk) {
@@ -5103,7 +4029,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // corridor instead of tailgating into it — the file walks parallel at
   // constant spacing instead of grinding. Slow-only, any mode (laned wall
   // rides pace on their servo line).
-  if (peersEff) slow = Math.min(slow, followSlow(mob, peersEff, grid));
+  if (peers) slow = Math.min(slow, followSlow(mob, peers, grid), partingPace(mob));
   let savedSpeed = 0;
   if (slow !== 1) { savedSpeed = mob.speed; mob.speed *= slow; }
   // Soak hurry: twice the feet while navigating to a soaked block (face,
@@ -5145,7 +4071,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // constant blue must be breakable by counted lip visits. The
   // ordinary lane-less case draws as before.
   const rideStalled = mob.followLine?.touch === true && mob.lane != null &&
-    !guidedActive(mob) && !onewideOwns(mob) && !passSlideActive(mob) &&
+    !guidedActive(mob) && !onewideOwns(mob) && !crossing1(mob) &&
     ((mob.stuckT ?? 0) >= STUCK_T || (mob.servoStall ?? 0) > SERVO_STALL_T);
   const laneFreeCase = mob.lane == null &&
     (mob.followLine == null ||
@@ -5164,7 +4090,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // (the step install clears lane + followLine). Guided entry rides
   // and 1-wide meetings stay excluded exactly as for a stalled ride.
   const blueCase = mob.followLine?.touch === true && mob.lane != null &&
-    !guidedActive(mob) && !onewideOwns(mob) && !passSlideActive(mob);
+    !guidedActive(mob) && !onewideOwns(mob) && !crossing1(mob);
   const ordinaryStride = mob.roam?.mode === "commit" && mob.roam?.smooth !== true &&
     mob.roam?.noRide !== true && mob.roam?.escape !== true && !mob.roam?.ghost &&
     !mob.roam?.hold && !mob.roam?.detour && !mob.roam?.soak &&
@@ -5179,8 +4105,8 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // business, refused inside maybeTakeStair itself).
   const baseStepGuards = supported && (!floating || floatDrive) && !frozen && !escaping &&
     !mob.liquid && !mob.hop &&
-    mob.roam?.entry !== true && !passageCommit(mob) && !mob._detour &&
-    (mob._turnAway ?? 0) <= 0 && mob.roam?.escape !== true && mob.roam?.hold !== true &&
+    mob.roam?.entry !== true && !passageCommit(mob) &&
+    mob.roam?.escape !== true && mob.roam?.hold !== true &&
     mob.roam?.soak !== true && mob.roam?.smooth !== true && mob.roam?.ghost !== true;
   const stepFairGame = baseStepGuards && (laneFreeCase || rideStalled || railCase || blueCase);
   if (supported && !floating && !frozen && !escaping) {
@@ -5192,7 +4118,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // 1-wide meeting/yield or passing window owns the body. The ordinary
   // witness offer behind it keeps its lane-less stride rule.
   if (baseStepGuards && !mob.nav && !isStepCommit(mob) && !onewideMeetingLive(mob).live &&
-    !passSlideActive(mob) && !(mob._passSide ?? 0)) {
+    !crossing1(mob)) {
     const flightHeading = mob.lane?.axis ?? mob.roam?.heading ?? mob.yaw;
     // Datum pre-check: a lip flight starts with a level change in the
     // cell ahead along the heading — flat ground never pays the scan.
@@ -5217,9 +4143,9 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   let servoed = false;
   let roamed = false;
   if (mob.liquid && !frozen) {
-    liquidTickDrive(mob, dt, supported, floating, peersEff, grid, turnGate);
+    liquidTickDrive(mob, dt, supported, floating, peers, grid, turnGate);
   } else if (!mob.liquid && !frozen) {
-    servoed = servoTick(mob, dt, supported, floating, rand, pickTarget, lanePeerGate, peersEff, turnGate);
+    servoed = servoTick(mob, dt, supported, floating, rand, pickTarget, lanePeerGate, peers, turnGate);
   // A lane release hands the mob an exit commit of its own; the plan
   // wins, so the nav commit is re-published before the step below.
   // Frozen on a soaked block, the roam drives stay off too: the commit
@@ -5241,20 +4167,9 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     const navBend = navHold && !frozen && plan && mob.roam?.heading != null &&
       Math.abs(normYaw(plan.heading - mob.roam.heading)) > NAV_BEND_MIN ? plan.heading : null;
     roamed = roamStep(mob, dt, supported, floating, rand, pickTarget, blockedByMob,
-      latched ? navBend : (plan ? plan.heading : cruise), turnGiveGate, latched);
+      latched ? navBend : plan?.heading ?? null, turnGate, latched);
   }
   }
-  // Lane-less peer-grind watch (same discipline as the laned cruise,
-  // see grindWatchTick): sustained body contact with no escape breaks into
-  // the mutual turn-away instead of churning release/re-pick forever.
-  // Stationary mobs, holders, smooth crossings, entry commits, and column
-  // bodies never maneuver — their peers' episodes yield instead (the
-  // column passes under peers by rule).
-  if (!frozen && !mob.lane && peersEff && supported && (!floating || floatDrive) && (mob.speed ?? 0) > 0 &&
-      mobRank(mob) < 3 && mob.roam?.smooth !== true && mob.roam?.entry !== true
-      && !isStepCommit(mob) && mob.liquid == null && !(mob._turnAway > 0)) {
-    grindWatchTick(mob, dt, supported, floating, peersEff, grid);
-  } else if (!mob.lane) mob._peerStall = 0;
   // While airborne roamStep is skipped and this fallback is the only
   // drive — and it aims at mob.target, which a step commit keeps on the
   // landing cell (down the drop, never away from it). Grounded, roamStep
@@ -5305,7 +4220,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     // treads keeps its locked heading instead of homing the landing
     // centre — homing would S-turn the fall.
     const goal = driveLockedStair(mob) ? mob.roam.heading :
-      plan ? plan.heading : cruise ?? Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z);
+      plan ? plan.heading : Math.atan2(mob.target.x - mob.pos.x, mob.target.z - mob.pos.z);
     // Outer-corner diagonal pass: a nose-blocked diagonal past a wall tip
     // threads the tip instead of deflecting along the wall. Precision
     // commits (violet, smooth, steps) keep their own lines.
@@ -5340,7 +4255,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     // walks the body sideways into the corner beside the tread.
     const fallAir = !!mob.nav && plannedFallLanding(mob, supported) != null && !supported && !floating;
     const chaseRes = driveToward(mob, dt, chaseGoal,
-      chaseStep, chaseMove, { gated: fallAir || isStepCommit(mob) || mob.roam?.nav === true, turnOk: turnGiveGate });
+      chaseStep, chaseMove, { gated: fallAir || isStepCommit(mob) || mob.roam?.nav === true, turnOk: turnGate });
     if (chaseGroundHit?.refused && chaseRes.dist <= 1e-9) mob.target = null;
   }
   // Floating shore exit: a float-capable mob facing straight into a
@@ -5361,7 +4276,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     const hx = Math.sin(mob.yaw), hz = Math.cos(mob.yaw);
     const blocked = !makeStepOk(mob, true, true, mob.nose.along, mob.yaw)(
       mob.pos.x + hx * (mob.hw + 0.15), mob.pos.z + hz * (mob.hw + 0.15));
-    if (blocked && mob.lane == null && tipSwimsFree(mob, supported, floating, dt, peersEff, grid)) {
+    if (blocked && mob.lane == null && tipSwimsFree(mob, supported, floating, dt, peers, grid)) {
       // Tip diagonal swims free — the drive below threads it.
     } else if (blocked) {
       // Open-water exit (not the column regime): admit perch landings
@@ -5393,7 +4308,7 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // re-anchor the ledger instead (soak freeze, shaft queue, a parked body
   // with no speed); the liquid-column regime keeps its own ledger (a body
   // waiting under a peer cap is queued, not stuck).
-  if (holdsProgress(mob) || mob._liquidQueued || !((mob.speed ?? 0) > 0)) {
+  if (holdsProgress(mob) || mob._liquidQueued || mob._plan?.wait || !((mob.speed ?? 0) > 0)) {
     // A 1-wide meeting (R8) owns its wedge until its yields fail.
     holdProgress(mob);
   } else {
@@ -5401,13 +4316,13 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     if (trip) {
       unstick(mob, trip, {
         supported, floating,
-        peerBlocked: peersEff ? (x, z) => mobBlockedAt(mob, x, z, mob.pos.y, peersEff, 0, grid, CROSS_BUDGET) : null,
-        navUnstick: (m) => navUnstick(m, peersEff),
+        peerBlocked: peers ? (x, z) => mobBlockedAt(mob, x, z, mob.pos.y, peers, 0, grid, CROSS_BUDGET) : null,
+        navUnstick: (m) => navUnstick(m, peers),
         railEscape: (m, kind) => railEscape(m, kind, floating),
         leaveTread: (m) => leaveTread(m),
         stepEscape: (m) => tryEscapeStep(m),
-        hop: (m, dx, dz) => !m.hop &&
-          !cornerCycleBlocked(m, { lipX: Math.floor(m.pos.x), lipZ: Math.floor(m.pos.z) }, m._ledgeClock ?? 0) &&
+        hop: (m, dx, dz, again) => !m.hop &&
+          (again || !cornerCycleBlocked(m, { lipX: Math.floor(m.pos.x), lipZ: Math.floor(m.pos.z) }, m._ledgeClock ?? 0)) &&
           installShoreHop(m, dx, dz),
       });
     }
@@ -5463,201 +4378,59 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   applyLegPose(mob);
 }
 
-// Local stall gate (extracted from tickFarmMob): the fast path for
-// lane-less commits — stillness clock (relative to a normal step) plus
-// the twice-a-second progress sampler. Solo mobs re-pick on stillness
-// only (pinned draw streams); peer-path mobs escalate to a validated
-// detour commit when a live peer hard-blocks the nose, else a plain
-// re-pick. This is NOT the universal guarantee: unstick.js (progress
-// ledger, runs after the drives) owns every mode, laned or not — this
-// gate only refreshes lane-less targets early so they rarely reach it.
-// Held modes never re-pick here: smooth crossings (span watchdog),
-// step flights (waypoint file), liquid-column bodies (regime ledger),
-// noRide quit walks and escape commits own their release.
-function stallTick(mob, dt, ctx) {
-  const { rand, pickTarget, peers, peersEff, grid, supported, floating, active } = ctx;
-  if (!active) {
-    mob.lastX = mob.pos.x;
-    mob.lastZ = mob.pos.z;
-    mob.stuckT = 0;
-    return;
-  }
+// A body left hanging still over an edge — shoved, or a corner cut short —
+// has its centre over the void, where every drive refuses to start: it walks
+// back onto the tread that carries it. Owns the tick while it does.
+const HANG_T = 0.25;
+function regainTread(mob, dt) {
+  const h = mob._hang ??= { x: 0, y: 0, z: 0, t: 0, on: false };
+  const still = Math.hypot(mob.pos.x - h.x, mob.pos.y - h.y, mob.pos.z - h.z) < (mob.speed ?? 1) * dt * 0.2;
+  h.x = mob.pos.x; h.y = mob.pos.y; h.z = mob.pos.z;
+  h.t = still ? h.t + dt : 0;
+  if (!h.on && h.t < HANG_T) return false;
+  const tread = standingCell(mob, commitStanceCellY(mob));
+  const dx = tread ? tread.x + 0.5 - mob.pos.x : 0, dz = tread ? tread.z + 0.5 - mob.pos.z : 0, d = Math.hypot(dx, dz);
+  const hangs = tread != null && (h.on ? d > 0.1 : Math.floor(mob.pos.x) !== tread.x || Math.floor(mob.pos.z) !== tread.z);
+  const st = Math.min(d, (mob.speed ?? 1) * dt), x = mob.pos.x + dx / (d || 1) * st, z = mob.pos.z + dz / (d || 1) * st;
+  h.on = hangs && !aabbIntersectsSolid(x, mob.pos.y, z, Math.max(0.05, mob.hw - WALL_ALLOW), mob.h);
+  if (h.on) { mob.pos.x = x; mob.pos.z = z; mob.legPhase += dt * mob.speed * 4; applyLegPose(mob); }
+  return h.on;
+}
+
+// Local stall gate: a lane-less mob that stands still gets a fresh target
+// before the universal guarantee (unstick.js) has to step in. Stillness is
+// relative to a normal step. Modes that own their release never re-pick
+// here: smooth crossings, step commits, soak quit walks, escapes, holders,
+// and bodies in the liquid column (a rise counts as progress, a peer
+// overhead as a queue).
+function stallTick(mob, dt, { rand, pickTarget, peers, grid, active }) {
+  const stepped = Math.hypot(mob.pos.x - mob.lastX, mob.pos.z - mob.lastZ);
+  mob.lastX = mob.pos.x; mob.lastZ = mob.pos.z;
+  if (!active) { mob.stuckT = 0; return; }
   mob.wanderT -= dt;
-  const dx = mob.target ? mob.target.x - mob.pos.x : 0;
-  const dz = mob.target ? mob.target.z - mob.pos.z : 0;
-  // Stuck pushing a wall (e.g. fence between us and an outside target)
-  // or blocked by another mob (the gate below refuses the step): re-pick
-  // instead of grinding until wanderT runs out. Stillness is relative to
-  // a normal step (speed*dt), not an absolute distance — and shuffling
-  // without closing trips the progress watchdog below, since slides and
-  // shoves move the feet while the dance goes nowhere. The re-pick
-  // commits to a full roam stride, so a detour around a mob (or wall)
-  // survives next tick's decide instead of dying after one step.
+  const still = stepped < (mob.speed ?? 1) * dt * 0.2;
+  mob._adv = mob.target ? stepped : 0;
   if (mob.target) {
-    const stepped = Math.hypot(mob.pos.x - mob.lastX, mob.pos.z - mob.lastZ);
-    // Real advance this slice (drives only — the separation backstop runs
-    // after the tick): the file discipline paces it, not the speed field.
-    // Committed column bodies hold unless a solid bank owns the level
-    // ahead (the hold law: no re-pick over water, a rise, or a lip). The
-    // stillness clock also reads the vertical: a body rising (or
-    // settling) inside water is advancing — the climb counts as progress
-    // exactly like a step — and a floater waiting under a live ceiling
-    // is queued, not stuck, so the clock stays frozen while the peer cap
-    // holds the ride.
-    const liquidHold = mob.liquid != null && !liquidSolidAhead(mob);
-    const liquidRose = mob.liquid != null
-      && Math.abs(mob.pos.y - (mob._liqLastY ?? mob.pos.y)) > (mob.speed ?? 1) * dt * 0.2;
-    const liquidQueued = mob.liquid != null && liquidCapBinds(mob);
-    mob._adv = stepped;
-    if (liquidHold || liquidRose || liquidQueued) mob.stuckT = 0;
-    else if (stepped < mob.speed * dt * 0.2) mob.stuckT += dt;
-    else { mob.stuckT = 0; }
+    const inLiquid = mob.liquid != null, liquidHold = inLiquid && !liquidSolidAhead(mob);
+    const rose = inLiquid && Math.abs(mob.pos.y - (mob._liqLastY ?? mob.pos.y)) > (mob.speed ?? 1) * dt * 0.2;
     mob._liqLastY = mob.pos.y;
-    // Progress sampling (both paths run it, peer path reads it): target
-    // distance twice a second; four samples without meaningful closing
-    // reads as stuck even when sub-stride jitter keeps the stillness
-    // clock reset — shuffling that still advances is not stuck, but a
-    // body going nowhere trips. The peer maneuvers below escalate on it;
-    // the solo re-pick stays stillness-only (see below).
-    const distT = Math.hypot(dx, dz);
-    mob._progAge = (mob._progAge ?? 0) + dt;
-    if (mob.target !== mob._progTgt || mob._detour) {
-      mob._progTgt = mob.target; mob._progD = distT; mob._progAge = 0; mob._progBad = 0;
-    } else if (!liquidHold && mob._progAge >= PROG_T) {
-      if (mob._progD - distT < PROG_MIN) mob._progBad = (mob._progBad ?? 0) + 1;
-      else mob._progBad = 0;
-      mob._progD = distT; mob._progAge = 0;
+    mob.stuckT = still && !liquidHold && !rose && !(inLiquid && liquidCapBinds(mob)) ? mob.stuckT + dt : 0;
+    if (mob.stuckT >= (mob._liquidQueued ? STUCK_T * 10 : STUCK_T) && !inLiquid && !isStepCommit(mob) &&
+        !mob.roam?.smooth && !mob.roam?.noRide && !mob.roam?.escape && !(peers && mobRank(mob) >= 3)) {
+      const t = pickTarget(mob, rand, peers, grid);
+      // The very target it is stuck on again: let decide choose instead.
+      mob.target = peers && t && t.x === mob.target.x && t.z === mob.target.z ? null : t;
+      mob.wanderT = roamSpan(rand);
+      mob.stuckT = 0;
     }
-    const progStuck = (mob._progBad ?? 0) >= (mob._liquidQueued ? PROG_STRIKES * 4 : PROG_STRIKES);
-    const stuckNeed = mob._liquidQueued ? STUCK_T * 10 : STUCK_T;
-    // Solo legacy path (peers == null: headless rigs, registry ticks):
-    // stillness-only re-pick, bit-identical draw stream to before the
-    // cooperation port. The watchdog + maneuvers below own the peer
-    // path only, so existing pinned seeds never shift. A queued-out mob
-    // (shaft full, goal beyond tall liquid) holds its goal instead of
-    // re-picking away every half second: the shaft drains through regime
-    // releases, so the hold always ends (solo never meters, hence never
-    // holds — draw-identical).
-    if (peers == null) {
-      // Smooth crossings hold in place instead of re-picking: the span
-      // watchdog (roamStep timedOut → decide) owns the only release.
-      // Step commits hold too: mounting a tread slows the walk past the
-      // stillness gate, and the flight never abandons while treads
-      // remain — re-picking would yank the mob off the stairs mid-flight.
-      // Committed liquid bodies never re-pick here either: the regime's
-      // own pocket escape owns wedges instead of stealing its exit
-      // bearing. Stillness-only on purpose: the shared progress sampler
-      // above runs for code unity, but tripping on it here would consume
-      // rand draws (roamSpan) in slow-but-steady solo walkers and shift
-      // pinned seeds — the peer path owns progress escalation, where
-      // herds move fast enough to tell dawdling from wedging.
-      // A noRide leave stride owns its target past stuck: the commit
-    // persists (the soak timeout bounds a truly blocked stride), so the
-    // quit walk is never re-picked into a wall ride.
-    if (mob.stuckT >= stuckNeed && mob.roam?.smooth !== true && !isStepCommit(mob)
-        && mob.roam?.noRide !== true && mob.roam?.escape !== true && mob.liquid == null && !liquidHold) {
-        mob.target = pickTarget(mob, rand);
-        mob.wanderT = roamSpan(rand);
-        mob.stuckT = 0;
-      }
-    } else {
-    // Peer path: the shared progress sampling above feeds the maneuver
-    // escalation below (slow herds need patience — shuffling that still
-    // advances is not stuck).
-    // Smooth crossings never maneuver (same single release as solo).
-    // Holders never maneuver either (rank >= 3: exiting or threading —
-    // walls forbid sidesteps, so a frank detour would shove the hold —
-    // keep the slowed line and let the backstop clear residue instead).
-    // Step commits never maneuver either (same first-tick reason as
-    // below: the mode owns its axis until the stairs run out), and
-    // committed liquid bodies never maneuver here either: the regime's
-    // own pocket escape owns wedges instead of stealing its exit bearing.
-    if ((mob.stuckT >= stuckNeed || progStuck) && mob.roam?.smooth !== true
-      && !isStepCommit(mob) && mob.roam?.noRide !== true && mob.roam?.escape !== true
-      && mobRank(mob) < 3 && mob.liquid == null && !liquidHold) {
-      // Shuffle within snout-sweep range of walls: no forced maneuver —
-      // its turn would sweep the snout along the rock — hand decide a
-      // fresh wall-aware commit instead (open headings read clearance),
-      // like an early arrival. Open-field shuffles commit frank pushes.
-      // Queued-out mobs never give up here: the shaft drains, so holding
-      // the goal beats re-picking away from it.
-      if (progStuck && mob.stuckT < stuckNeed && wallNear(mob, supported, floating) && !mob._liquidQueued) {
-        mob.target = null;
-        mob.stuckT = 0; mob._progBad = 0;
-      } else {
-        // Fallback detour (tard + franc): only when a live peer
-        // hard-blocks the nose right now (a wall never reads here) —
-        // otherwise a plain re-pick, no forced maneuver: slow herds
-        // that still advance must never earn sidesteps. The detour
-        // commits a short validated line that survives next tick's
-        // decide; plain re-picks hand decide a fresh commit instead.
-        // Lane mobs never commit maneuvers (the servo owns their
-        // heading): they fall through to a plain re-pick instead.
-        let t = null, heading = null;
-        const hardBlocked = !mob.lane && peersEff && mobBlocksAhead(mob, peersEff, grid);
-        const detour = hardBlocked ? pickDetourTarget(mob, rand, peersEff, grid) : null;
-        t = detour ? detour.target : pickTarget(mob, rand, peersEff, grid);
-        // The detour heading stays 8-wind so meetings read off a
-        // discrete set; a plain re-pick keeps the free-roam raw
-        // heading. t can still be null (wedged: nothing validates) —
-        // the else below then just waits out a fresh span instead of
-        // crashing on t.x.
-        if (t) {
-          heading = detour ? detour.heading
-            : Math.atan2(t.x - mob.pos.x, t.z - mob.pos.z);
-        }
-        // Identical re-pick: the picker returned the very target we are
-        // stuck on (pinned rig picker or repeated cell) — re-latching it
-        // spins forever, since the same step refusal re-fires. Drop it so
-        // the refresh below hands decide a fresh commit instead.
-        if (t && mob.target && t.x === mob.target.x && t.z === mob.target.z) t = null;
-        mob.target = t;
-        if (t && !mob.lane && detour) {
-          // Commit the detour like a roam stride: decide would otherwise
-          // overwrite the fresh heading on the very next tick. Spans stay
-          // short — a detour clears one blocker — and a stale heading is
-          // how mobs wander off instead of passing. A fresh maneuver
-          // voids any latched plan: the planner re-reads the new commit
-          // next tick instead of fighting it.
-          mob.roam = { mode: "commit", heading, target: t, tgt: t, t: 0, span: Math.min(roamSpan(rand), DETOUR_SPAN) };
-          mob.wanderT = mob.roam.span;
-          mob._detour = true;
-          mob._planHold = null;
-          mob._rebase = false;
-        } else {
-          // Plain re-pick: no commit, decide owns the next heading. The
-          // drive keeps the current line instead of jerking onto a fresh
-          // one mid-stride.
-          mob.wanderT = roamSpan(rand);
-        }
-        mob.stuckT = 0;
-      } // end maneuver branch (wall-near soft refresh above skips it)
-    }
-    } // end peer path (solo legacy above keeps the old draw stream)
-  } else {
-    // No target: stillness is position-based, target or not — a
-    // lane-less body frozen at an edge (no valid stride ever installed
-    // a commit) must accrue the same clock, or it stands forever
-    // invisible to every stall reader (exposure door, unstick inputs).
-    // Laned bodies never reach here (!active early return above).
-    const stepped = Math.hypot(mob.pos.x - mob.lastX, mob.pos.z - mob.lastZ);
-    if (stepped < (mob.speed ?? 1) * dt * 0.2) mob.stuckT = (mob.stuckT ?? 0) + dt;
-    else mob.stuckT = 0;
-    mob._adv = 0;
-    mob._progTgt = null; mob._progBad = 0; mob._progAge = 0;
-  }
-  mob.lastX = mob.pos.x;
-  mob.lastZ = mob.pos.z;
-  // Target refresh on arrival or span expiry — wanderT never doubles as
-  // another signal. Step commits exempt: the waypoint file owns their
-  // arrival (roamStep advances it cell by cell), and a refresh here
-  // would re-arm a finite wanderT — the expiry below would then decide
-  // mid-flight, yanking the mob off the stairs.
-  if (!isStepCommit(mob) && (!mob.target || Math.hypot(dx, dz) < ARRIVE_D || mob.wanderT <= 0)) {
-    mob._detour = false;
+  } else mob.stuckT = still ? (mob.stuckT ?? 0) + dt : 0;
+  // Arrival or span expiry — never under a step commit, whose waypoint file
+  // owns its arrival.
+  const t = mob.target;
+  if (!isStepCommit(mob) && (!t || Math.hypot(t.x - mob.pos.x, t.z - mob.pos.z) < ARRIVE_D || mob.wanderT <= 0)) {
     mob._planHold = null;
     mob._rebase = false;
-    mob.target = pickTarget(mob, rand, peersEff, grid);
+    mob.target = pickTarget(mob, rand, peers, grid);
     mob.wanderT = roamSpan(rand);
   }
 }

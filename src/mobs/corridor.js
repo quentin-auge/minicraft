@@ -630,9 +630,11 @@ export function pickByDirection(options, dir) {
 // planner's unit vector): the exit it points at wins over the random
 // draw, and the same rule picks the axis when a lane engages. Without a
 // plan the draw stands.
+// `roomy` narrows a free draw to the exits with few mobs that way
+// (encounter.js withRoom).
 // Events: engage | cruise | junction (forced L or free choice) |
 // lock-turn | uturn | null (open field, no lane).
-export function updateLane(lane, cx, cz, yaw, opens, walled = [], rand = Math.random, preferred = null) {
+export function updateLane(lane, cx, cz, yaw, opens, walled = [], rand = Math.random, preferred = null, roomy = (options) => options) {
   if (!lane) {
     if (opens.length === 2 || opens.length === 1) {
       const axis = opens.length === 2
@@ -673,6 +675,6 @@ export function updateLane(lane, cx, cz, yaw, opens, walled = [], rand = Math.ra
   // forced L turn (deterministic — pickExit of one returns it). A
   // planned direction (navigation) wins over the draw when it points at
   // an open exit.
-  const exit = pickByDirection(options, preferred) ?? pickExit(options, rand);
+  const exit = pickByDirection(options, preferred) ?? pickExit(roomy(options), rand);
   return { lane: { axis: exit, entry: oppositeWind(exit), lockX: cx, lockZ: cz }, event: "junction" };
 }

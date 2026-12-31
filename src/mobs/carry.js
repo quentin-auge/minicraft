@@ -118,13 +118,9 @@ export function resetMobMotion(mob) {
   mob.followCool = 0;
   mob.turnHold = 0;
   mob.noseTurn = null;
-  mob._onewide = null; mob._crossings = null; mob._treadWait = null;
-  mob._passT = 0; mob._passPeer = null; mob._passPreT = 0; mob._passPrePeer = null;
-  mob._passSide = 0; mob._passAge = 0; mob._passPreD = 0; mob._passHug = false;
-  mob._passOver = 0; mob._passStill = 0; mob._passNull = 0;
-  mob._lineOff = 0; mob._lineOffAxis = null; mob._passSettle = 0;
+  mob._onewide = null; mob._crossings = null; mob._treadWait = null; mob._wayWait = null; mob._inWay = false; mob._wayFrom = null; mob._hang = null;
+  mob._lineOff = 0;
   mob._detachFor = null; mob._detachForAge = 0;
-  mob._courtesyPeer = null; mob._pushed = false;
   mob._transPrev = null; mob._transDecision = null;
   mob.passage = null;
   mob.inPassage = false;
@@ -141,19 +137,14 @@ export function resetMobMotion(mob) {
   mob.hop = null; mob.pitch = 0;
   mob.hopCd = 0;
   mob.liquid = null;
-  mob._detour = false;
-  mob._turnAway = 0;
-  mob._peerHold = false; mob._peerHoldAxis = null; mob._peerHoldT = 0; mob._holdTurn = false;
   mob._plan = null; mob._planFree = 0; mob._planHold = null; mob._prevForce = null; mob._rebase = false;
-  mob._peerStall = 0; mob.servoStall = 0; mob.stuckT = 0; mob._escapeT = 0; mob._seekStall = 0;
-  mob._railFlipT = 0; mob._yieldHold = false;
-  mob._grindCool = 0; mob._grindD = 0; mob._grindEp = 0; mob._grindPeer = null;
+  mob.servoStall = 0; mob.stuckT = 0; mob._escapeT = 0; mob._seekStall = 0;
+  mob._railFlipT = 0;
   mob._blast = null;
   mob._starRide = null;
   // Progress ledgers (unstick anchor, stall sampler): re-anchor at the new
   // spot instead of measuring the relocation itself as progress/motion.
   mob._prog = null;
-  mob._progTgt = null; mob._progAge = 0; mob._progD = 0; mob._progBad = 0;
   mob._adv = 0;
   if (typeof mob.pos?.x === "number") { mob.lastX = mob.pos.x; mob.lastZ = mob.pos.z; }
   if (typeof mob.pos?.y === "number") mob.fallFrom = mob.pos.y;

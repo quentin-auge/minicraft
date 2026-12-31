@@ -1,14 +1,16 @@
-// Crossings on narrow ways (src/mobs/crossing.js, onewide.js), real farm tick:
-// two mobs coming at each other get past one another without turning back,
-// on every staircase, planned or free, standing or mid-hop, for every pair
-// of kinds, about as fast as each walks alone. CROSSING_PART=<way|anywhere|
-// files|wide|wide-walled> runs one part alone (they are independent).
+// Encounters (src/mobs/encounter.js, onewide.js), real farm tick. Inside a
+// narrow way — flat, every staircase, planned or free, standing or mid-hop,
+// every pair of kinds — two mobs get past one another; from outside, nobody
+// walks into one that is coming out: a free mob goes elsewhere, a planned one
+// waits beside. Close to its way in, a mob turns back. Nobody ever freezes,
+// against a mob or on an edge. CROSSING_PART=<way|anywhere|files|doors|edges|
+// wide|wide-walled> runs one part alone (they are independent).
 import assert from "node:assert/strict";
 import { STONE } from "../../../src/core/blocks.js";
 import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { assignNav } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
-import { aabbIntersectsSolid } from "../../../src/mobs/step.js";
+import { aabbIntersectsSolid, hasSupport } from "../../../src/mobs/step.js";
 import { KINDS } from "./kinds.mjs";
 import { makeFarmMob, farmTick } from "./audit/harness.mjs";
 
@@ -102,9 +104,9 @@ function run(way, walkers, seconds, tag, each = null) {
   }
   return t * DT;
 }
-const clean = (w, tag) => {
+const clean = (w, tag, aside = 1) => { // standing aside at an entrance is no turning back
   assert.ok(w.done >= 0, `${tag}: ${w.m.type} gets through (stuck at place ${w.best})`);
-  assert.ok(w.back <= 1, `${tag}: ${w.m.type} never turns back (${w.back} places)`);
+  assert.ok(w.back <= aside, `${tag}: ${w.m.type} never turns back (${w.back} places)`);
 };
 
 // --- every pair, every way ------------------------------------------------
@@ -132,12 +134,14 @@ for (const [name, spec] of Object.entries(WAYS)) {
       const a = walker(way, ka, lo, 1, seed, nav), b = walker(way, kb, hi, -1, seed + 50, nav);
       run(way, [a, b], 20, tag);
       for (const [w, k] of [[a, ka + 1], [b, kb + -1]]) {
-        clean(w, tag);
-        assert.ok(w.done <= solo.get(k) * 1.3 + 0.3, `${tag}: ${w.m.type} loses no time (${w.done.toFixed(1)} s, ${solo.get(k).toFixed(1)} s alone)`);
+        clean(w, tag, nav ? 3 : 1);
+        // One may wait at the entrance until the other is out.
+        const wait = nav ? solo.get(w === a ? kb + -1 : ka + 1) : 0;
+        assert.ok(w.done <= solo.get(k) * 1.3 + wait + (nav ? 7 : 0.3), `${tag}: ${w.m.type} loses little time (${w.done.toFixed(1)} s, ${solo.get(k).toFixed(1)} s alone)`);
       }
     }
   }
-  console.log(`PASS crossing-${name}`);
+  console.log(`PASS encounter-${name}`);
 }
 
 // --- met anywhere: on a tread, one in the air, both in the air ---------------
@@ -154,7 +158,59 @@ if (part("anywhere")) for (const kind of KINDS) {
   }
   assert.ok(seen.has("air") && seen.has("tread"), `met ${kind}: in the air and on a tread (${[...seen]})`);
 }
-console.log("PASS crossing-anywhere");
+console.log("PASS encounter-anywhere");
+
+// --- at the entrance: who is outside gives way ---------------------------------
+if (part("doors")) for (const name of ["stairs", "stairs-diagonal", "stairs-walled"]) for (const kind of KINDS) for (const other of ["pig", "cat"]) {
+  const overlap = (a, b) => Math.hypot(a.pos.x - b.pos.x, a.pos.z - b.pos.z) < a.hw + b.hw - 0.05 && Math.abs(a.pos.y - b.pos.y) < 0.9;
+  // The pad at the foot of a diagonal is a strip too narrow to pass at: free
+  // walkers are watched on the straight ones only.
+  for (const nav of name === "stairs-diagonal" ? [true] : [true, false]) {
+    const tag = `door ${name} ${nav ? "nav" : "free"} ${kind} from below, ${other} coming down`;
+    const way = build(name), a = walker(way, kind, -2, 1, 5, nav), b = walker(way, other, nav ? 3 : 5, -1, 55, false); // a plan waits 2 s at most
+    a.m._inWay = false;
+    if (!nav) { const q = way.at(0); a.m.target = { x: q.x + 0.5, z: q.z + 0.5 }; a.m.roam = { mode: "commit", heading: a.m.yaw, target: a.m.target, tgt: a.m.target, t: 0, span: 30 }; }
+    let met = 0, inside = false;
+    run(way, [a, b], 6, tag, () => {
+      if (overlap(a.m, b.m)) met++;
+      if (b.done < 0 && placeOf(way, a.m) >= 1 && placeOf(way, b.m) >= 1) inside = true;
+    });
+    assert.ok(b.done >= 0, `${tag}: the one inside comes out`);
+    assert.equal(met, 0, `${tag}: the two never overlap`);
+    if (!nav) assert.ok(!inside, `${tag}: the free one stays out meanwhile`);
+    if (nav) { run(way, [a], 12, tag); assert.ok(a.done >= 0, `${tag}: the planned one goes through after`); }
+  }
+  // Two treads in, nobody behind: back out, and the other comes through.
+  const tag = `back out ${name} ${kind}/${other}`;
+  const way = build(name), a = walker(way, kind, 0, 1, 5, false), b = walker(way, other, 5, -1, 55, false);
+  a.m._inWay = true;
+  { const g = way.at(-1); a.m._wayFrom = { x: g.x + 0.5, z: g.z + 0.5 }; } // it just came in from there
+  let met = 0;
+  run(way, [b, a], 6, tag, () => { if (b.done < 0 && overlap(a.m, b.m)) met++; });
+  assert.ok(b.done >= 0, `${tag}: the deeper one gets out`);
+  assert.equal(met, 0, `${tag}: no overlap`);
+}
+console.log("PASS encounter-doors");
+
+// --- edges: a body left hanging off its tread walks back onto it ------------------
+if (part("edges")) for (const kind of KINDS) {
+  const way = build("stairs-spiral");
+  let starts = 0;
+  for (const i of [4, 6, 7]) for (let gx = -0.2; gx <= 1.2; gx += 0.2) for (let gz = -0.2; gz <= 1.2; gz += 0.4) {
+    const c = way.at(i), m = makeFarmMob(kind, c.x + gx, c.y, c.z + gz, gx * 5, 7);
+    m.target = null;
+    if (!hasSupport(m.pos.x, c.y, m.pos.z, m.hw) || aabbIntersectsSolid(m.pos.x, c.y + 0.01, m.pos.z, m.hw, m.h)) continue;
+    starts++;
+    let at = { ...m.pos }, still = 0;
+    for (let t = 0; t < 5 * 60; t++) {
+      farmTick([m], DT);
+      if (Math.hypot(m.pos.x - at.x, m.pos.y - at.y, m.pos.z - at.z) > 0.3) { at = { ...m.pos }; still = 0; } else still++;
+      assert.ok(still < 3 * 60, `edge ${kind} on tread ${i} +${gx.toFixed(1)},${gz.toFixed(1)}: never freezes`);
+    }
+  }
+  assert.ok(starts > 30, `edge ${kind}: ${starts} starts`);
+}
+console.log("PASS encounter-edges");
 
 // --- files: two against two, and a leader that stops --------------------------
 if (part("files")) for (const nav of [true, false]) for (const kind of KINDS) {
@@ -164,9 +220,9 @@ if (part("files")) for (const nav of [true, false]) for (const kind of KINDS) {
     ? [walker(way, kind, -1, 1, 1, nav), walker(way, kind, -3, 1, 2, nav), walker(way, kind, 8, -1, 3, nav), walker(way, kind, 10, -1, 4, nav)]
     : [walker(way, kind, 2, 1, 1, nav), walker(way, kind, 0, 1, 2, nav), walker(way, kind, 5, -1, 3, nav), walker(way, kind, 7, -1, 4, nav)];
   run(way, ws, 25, tag);
-  for (const w of ws) clean(w, tag);
+  for (const w of ws) clean(w, tag, nav ? 3 : 1);
 }
-console.log("PASS crossing-files");
+console.log("PASS encounter-files");
 if (part("files")) for (const kind of KINDS) for (const face of [1, -1]) {
   const tag = `stopped ${kind} facing ${face > 0 ? "away" : "the climber"}`;
   const way = build("stairs"), a = walker(way, kind, 0, 1, 3, false), stop = walker(way, "pig", 4, face, 4, false);
@@ -174,7 +230,7 @@ if (part("files")) for (const kind of KINDS) for (const face of [1, -1]) {
   run(way, [a, stop], 20, tag);
   clean(a, tag);
 }
-console.log("PASS crossing-stopped");
+console.log("PASS encounter-stopped");
 
 // --- flat 2-wide, free walkers: each keeps its side, nobody overlaps -----------
 // A lone walker may turn around in there by its own choice, so the measure is
@@ -206,6 +262,6 @@ for (const wall of [[], [-1, 1]]) {
     if (go([0, 1])) tally.pair++;
   }
   assert.ok(tally.pair >= tally.alone - n * 0.05, `wide${wall.length ? "-walled" : ""}: crossing costs nobody the way (${tally.pair} of ${n} clean, ${tally.alone} alone)`);
-  console.log(`PASS crossing-wide${wall.length ? "-walled" : ""} (${tally.pair}/${n} clean, ${tally.alone} alone)`);
+  console.log(`PASS encounter-wide${wall.length ? "-walled" : ""} (${tally.pair}/${n} clean, ${tally.alone} alone)`);
 }
-console.log("crossing.test.mjs: ALL PASS");
+console.log("encounter.test.mjs: ALL PASS");

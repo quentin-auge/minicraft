@@ -49,8 +49,6 @@ const PROMOTED = [
   ["smooth commit", { roam: { smooth: true } }],
   ["roam commit", { roam: { mode: "commit" } }],
   ["roam escape", { roam: { mode: "commit", escape: true } }],
-  ["detour", { _detour: {} }],
-  ["turnaway", { _turnAway: 1 }],
   ["soak dwell", { _soakDwell: 1 }],
   ["soak face", { _soakFace: true }],
   ["soak pivot", { _soakPivot: true }],
@@ -385,5 +383,55 @@ assert.equal(legacy._lod ?? 0, 0, "lod: no playerPos keeps everyone near");
   }
   clearFarmMobs();
   console.log("PASS lite-steps");
+}
+// --- far mobs meeting: a herd on two fields joined by a 1-wide bridge ---------
+{
+  const bridge = () => {
+    clearFarmMobs(); resetWorld("over"); setDimension("over");
+    for (let x = 1; x <= 4; x++) setBlock(x, 20, 0, STONE);
+    for (let x = -5; x <= 0; x++) for (let z = -3; z <= 3; z++) { setBlock(x, 20, z, STONE); setBlock(x + 10, 20, z, STONE); }
+  };
+  const put = (kind, x, z, yaw, r = () => 0.5) => spawnQuadrupedAt(kind, scene, x, z, 21, r, "over", { exact: true, yaw });
+  const AWAY = { x: 500, y: 0, z: 500 };
+  const over = (a, b) => Math.hypot(a.pos.x - b.pos.x, a.pos.z - b.pos.z) < a.hw + b.hw - 0.05;
+  for (const seed of [1, 2]) {
+    bridge();
+    let s = seed * 7919;
+    const r = () => (s = (s * 16807) % 2147483647) / 2147483647;
+    const ms = Array.from({ length: 10 }, (_, i) => put(KINDS[i % KINDS.length], i % 2 ? 6.5 + (i % 3) * 1.4 : -0.5 - (i % 3) * 1.4, -2.5 + i * 0.55, i % 2 ? -Math.PI / 2 : Math.PI / 2, r)).filter(Boolean);
+    for (const m of ms) m.rand = r;
+    let touching = 0, still = 0;
+    const idle = new Map();
+    for (let t = 0; t < 3600; t++) {
+      const was = ms.map((m) => [m.pos.x, m.pos.z, m.yaw]);
+      tickFarmMobs(1 / 60, "over", AWAY);
+      ms.forEach((m, i) => { const same = m.pos.x === was[i][0] && m.pos.z === was[i][1] && m.yaw === was[i][2]; idle.set(m, same ? (idle.get(m) ?? 0) + 1 : 0); still = Math.max(still, idle.get(m)); });
+      for (let i = 0; i < ms.length; i++) for (let j = i + 1; j < ms.length; j++) if (over(ms[i], ms[j])) touching++;
+    }
+    assert.ok(touching <= 60, `lite herd #${seed}: bodies overlap ${touching} ticks in all`);
+    assert.ok(still <= 30, `lite herd #${seed}: nobody stands still (${still} ticks)`);
+  }
+  for (const ka of KINDS) for (const kb of KINDS) {
+    // Both inside: they pass through each other, whatever the kinds.
+    bridge();
+    let a = put(ka, 1.5, 0.5, Math.PI / 2), b = put(kb, 4.5, 0.5, -Math.PI / 2);
+    if (!a || !b) continue;
+    for (let t = 0; t < 360 && !(a.pos.x > 5.5 && b.pos.x < 0.5); t++) { a.target = { x: 7.5, z: 0.5 }; b.target = { x: -1.5, z: 0.5 }; tickFarmMobs(1 / 60, "over", AWAY); }
+    assert.ok(a.pos.x > 5.5 && b.pos.x < 0.5, `lite ${ka}/${kb}: both get across (${a.pos.x.toFixed(1)}, ${b.pos.x.toFixed(1)})`);
+    // One inside: the other, about to enter, goes elsewhere.
+    bridge();
+    a = put(ka, -0.5, 0.5, Math.PI / 2); b = put(kb, 4.5, 0.5, -Math.PI / 2);
+    a.target = { x: 6.5, z: 0.5 };
+    for (let t = 0; t < 240 && b.pos.x > 1; t++) { b.target = { x: -3.5, z: 0.5 }; tickFarmMobs(1 / 60, "over", AWAY); assert.ok(a.pos.x < 1.5 || b.pos.x < 1, `lite ${ka}/${kb}: the one outside stays out`); }
+    assert.ok(b.pos.x <= 1, `lite ${ka}/${kb}: the one inside comes out`);
+  }
+  // Set down in contact, two mobs walk apart instead of sticking together.
+  bridge();
+  const a = put("pig", -3, 0.5, Math.PI / 2), b = put("cow", -1.5, 0.5, -Math.PI / 2);
+  b.pos.x = a.pos.x + 0.3;
+  for (let t = 0; t < 600 && over(a, b); t++) tickFarmMobs(1 / 60, "over", AWAY);
+  assert.ok(!over(a, b), "lite: two mobs in contact walk apart");
+  clearFarmMobs();
+  console.log("PASS lite-meetings");
 }
 console.log("lod: all PASS");

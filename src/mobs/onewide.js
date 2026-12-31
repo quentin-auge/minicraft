@@ -28,9 +28,8 @@
 //   R8 yield     a meeting that makes no progress for YIELD_T is a
 //                deadlock: the mob whose back is free turns around and walks
 //                back; a blocked back passes the yield down its own file.
-//   R9 ghost     a pair that touches without progress for GHOST_T stops
-//                colliding with each other until it clears: the two pass
-//                through each other instead of staying blocked.
+//   R9 jam       a blocked pair passes through itself: the one rule for every
+//                mode and ground (encounter.js).
 //   R10 rail     a member never leaves its rail while stuck: stall releases
 //                and unstick escapes flip or re-erect the lane instead.
 import { makeCellFree, hasSupport, mobFloatDrive, SERVO_STEP, diagSweepSupportOk, commitStanceCellY, datumSupportAt } from "./step.js";
@@ -40,7 +39,7 @@ import {
   worstPairPenAt, noseReach, SEP_GAP, CROSS_BUDGET, PASS_OFF, PASS_BUDGET, WALL_ALLOW,
   PART_CORE, partRadius, peerYOverlap,
 } from "./collide.js";
-import { ONEWIDE_SIDE, GHOST_T, stepPassing } from "./crossing.js";
+import { ONEWIDE_SIDE, stepCrossing, stepPassing } from "./encounter.js";
 
 const NEIGHBOURS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 const DIAG_NEIGHBOURS = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
@@ -49,7 +48,8 @@ const _curParts = new Array(9).fill(0);
 const CONTACT_PEN = 0.03;
 const CLEAR_PEN = 0.02;
 const JAM_TIME = 0.1;
-export { ONEWIDE_SIDE, GHOST_T };
+const AHEAD = 0.8; // gap left between two facing noses when the side step starts (m)
+export { ONEWIDE_SIDE };
 // R8 tuning: a meeting whose rail gap moves less than YIELD_EPS over
 // YIELD_T without swapping is a deadlock; the yield walks back YIELD_BACK
 // metres (or until the meeting clears) and gives up after YIELD_MAX_T. A
@@ -61,9 +61,6 @@ export const YIELD_BACK = 1.6;
 export const YIELD_MAX_T = 3.0;
 export const YIELD_STUCK_T = 0.6;
 export const YIELD_FAIL_T = 1.5;
-// R9: a touching pair with no gap progress for GHOST_T passes through.
-export const GHOST_RETRY_T = 0.1;
-export const GHOST_MEMORY_T = 2.0;
 // R3: pair paths only form between members this close (centre distance).
 export const PAIR_RANGE = 4.0;
 const PAIR_MAX_CELLS = 10;
@@ -403,12 +400,6 @@ function owned(m, o) {
   return m.active && o.alive;
 }
 
-// R9: is the pair ghosting (a stuck meeting passing through)?
-export function onewideGhost(mob, o) {
-  const m = mob._onewide?.meetings.get(o);
-  return !!(m && m.active && m.ghost && o.alive);
-}
-
 export function onewidePeers(mob) {
   const ctx = mob._onewide;
   if (!ctx) return EMPTY;
@@ -425,11 +416,6 @@ export function isOnewidePeer(mob, o) {
 
 export function onewideMeeting(mob, o) {
   return mob._onewide?.meetings.get(o) ?? null;
-}
-
-function releasePassing(mob) {
-  mob._passT = 0; mob._passPeer = null; mob._passPreT = 0; mob._passAge = 0;
-  if (mob._lineOff) mob._passSettle = 0.15;
 }
 
 function eligible(m) {
@@ -523,7 +509,7 @@ export function prepareOnewide(peers, dt) {
   for (let i = 0; i < members.length; i++) for (let j = i + 1; j < members.length; j++) {
     const a0 = members[i], b0 = members[j];
     if (Math.abs(a0.pos.y - b0.pos.y) > 0.5) continue;
-    if (stepPassing(a0, b0)) continue; // a crossing on steps (crossing.js)
+    if (stepCrossing(a0, b0)) continue;
     if (distance(a0.pos, b0.pos) > PAIR_RANGE) continue;
     const [a, b] = idOf(a0) < idOf(b0) ? [a0, b0] : [b0, a0];
     const old = previous.get(a)?.meetings.get(b) ?? null;
@@ -560,8 +546,6 @@ export function prepareOnewide(peers, dt) {
     p.a._onewide.meetings.set(p.b, meeting);
     p.b._onewide.meetings.set(p.a, meeting);
   }
-  // A mob that left the rails drops its window with the context.
-  for (const mob of peers) if (previous.get(mob) && !mob._onewide) releasePassing(mob);
   updateYields(members, dt);
 }
 
@@ -591,19 +575,21 @@ function updateMeeting({ a, b, path, sameRail, old }, dt) {
   // after their swap are not approaching: the meeting clears behind them.
   const facing = opposed && pa.direction * Math.sign(qb - qa) > 0;
   const approaching = facing || closing;
-  meeting.crossing = meeting.active ? (meeting.crossing || opposed) : opposed;
+  // Latched while active, until the two walk the same way, clear of each
+  // other: a file from there.
+  const file = pen < CLEAR_PEN && Math.cos(a.yaw - b.yaw) > 0.7;
+  meeting.crossing = opposed || (meeting.active && meeting.crossing && !file);
   if (meeting.active) meeting.swapped = meeting.order !== 0 && Math.sign(qb - qa) !== meeting.order;
   const turning = [a, b].some(m => m.noseTurn || (m.lane &&
     Math.abs(normYaw(m.yaw - m.lane.axis)) > Math.PI / 2));
   // A pair that touches and stops is jammed whatever its geometry.
-  const blocked = pen > CONTACT_PEN && [a, b].every(m =>
-    (m._adv ?? m.speed * SERVO_STEP) < m.speed * Math.min(dt, SERVO_STEP) * 0.1);
+  const stopped = [a, b].map(m => (m._adv ?? m.speed * SERVO_STEP) < m.speed * Math.min(dt, SERVO_STEP) * 0.1);
+  const blocked = pen > CONTACT_PEN && stopped[0] && stopped[1];
   meeting.jamT = blocked ? (meeting.jamT ?? 0) + dt : 0;
   const reach = noseReach(a) + noseReach(b);
   // Opens BEFORE the noses meet: the sidestep needs ticks to ramp out.
-  const near = gap < reach + 0.8 || pen > CONTACT_PEN;
-  if (!meeting.active && near && (approaching || turning || meeting.jamT > JAM_TIME) &&
-    (pen > CONTACT_PEN || gap < reach + SEP_GAP)) {
+  const near = pen > CONTACT_PEN || gap < reach + (facing ? AHEAD : SEP_GAP);
+  if (!meeting.active && near && (approaching || turning || meeting.jamT > JAM_TIME)) {
     meeting.active = true;
     meeting.order = Math.sign(qb - qa);
     meeting.swapped = false;
@@ -614,7 +600,7 @@ function updateMeeting({ a, b, path, sameRail, old }, dt) {
   // penetration dips to zero at the swap).
   const bodyClear = a.hw + b.hw + SEP_GAP + 0.3;
   if (meeting.active && !approaching && !turning && pen < CLEAR_PEN && gap > bodyClear) {
-    meeting.active = false; meeting.crossing = false; meeting.ghost = false;
+    meeting.active = false; meeting.crossing = false;
   }
   // R8 progress clock: the gap must move (or the pair swap) to count.
   if (meeting.active) {
@@ -623,21 +609,12 @@ function updateMeeting({ a, b, path, sameRail, old }, dt) {
     // the swap: a swapped pair wedged side by side is not progressing).
     const justSwapped = meeting.swapped && !meeting.wasSwapped;
     meeting.wasSwapped = meeting.swapped;
-    if (justSwapped || Math.abs(gap - (meeting.stillGap ?? gap)) > YIELD_EPS) {
+    // A file on the move keeps its gap: that is progress too.
+    const walking = !meeting.crossing && !(stopped[0] && stopped[1]);
+    if (justSwapped || walking || stepPassing(a, b) || Math.abs(gap - (meeting.stillGap ?? gap)) > YIELD_EPS) {
       meeting.stillT = 0; meeting.stillGap = gap;
     } else meeting.stillT = (meeting.stillT ?? 0) + dt;
-    // R9: touching without progress — the pair stops colliding until the
-    // bodies part; a fresh jam ghosts again after another GHOST_T.
-    // A pair that ghosted moments ago is still the same knot: it re-ghosts
-    // at the short delay (GHOST_RETRY_T within GHOST_MEMORY_T).
-    meeting.sinceGhost = (meeting.sinceGhost ?? Infinity) + dt;
-    const delay = meeting.sinceGhost < GHOST_MEMORY_T ? GHOST_RETRY_T : GHOST_T;
-    if (!meeting.ghost && pen > CONTACT_PEN && meeting.stillT >= delay) {
-      meeting.ghost = true; meeting.ghosts = (meeting.ghosts ?? 0) + 1;
-    } else if (meeting.ghost && pen < CLEAR_PEN) {
-      meeting.ghost = false; meeting.stillT = 0; meeting.stillGap = gap; meeting.sinceGhost = 0;
-    }
-  } else { meeting.stillT = 0; meeting.stillGap = gap; meeting.ghost = false; }
+  } else { meeting.stillT = 0; meeting.stillGap = gap; }
   return meeting;
 }
 
@@ -819,7 +796,7 @@ export function onewidePoseOk(mob, x, z, yaw, recover = true, deep = false) {
 }
 
 function pairPoseOk(mob, peer, meeting, x, z, yaw, recover, deep) {
-  if (meeting.ghost) return true;
+  if (stepPassing(mob, peer)) return true;
   const parts = _parts, curParts = _curParts;
   parts.fill(0); curParts.fill(0);
   worstPairPenAt(x, z, Math.sin(yaw), Math.cos(yaw), mob.hw, mob.nose, mob.tail, peer, 0, 1, parts);

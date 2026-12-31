@@ -29,6 +29,7 @@ import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
 import { onewidePeers, isOnewideSeamEdge, seamPoint, seamLocked } from "./onewide.js";
 import { WALL_ALLOW } from "./collide.js";
+import { crowding, insideWay, withRoom } from "./encounter.js";
 import { offerLevelChange, chainStepCommit, leaveTread, walkToNose, isStepCommit, driveLockedStair, noteLedgeFailure, STEP_STALL_T } from "./stairs.js";
 
 // Whether the followed face is liquid: touch rides latched on a water
@@ -114,34 +115,37 @@ function bodyFits(mob, supported, floating, yaw, x, z) {
   return makeStepOk(mob, supported, floating, 0, yaw, 0)(x, z);
 }
 
-// First candidate heading with 3+ blocks free, else the roomiest.
-// blockedDir (optional peer gate) vetoes winds aimed into another mob:
-// the commit routes around the scrum instead of aiming through it and
-// grinding on the gate until the stuck detector fires. Null keeps the
-// legacy voxel-only behavior bit-identical (no extra rand draws).
+// The first candidate heading with 3+ blocks free and few mobs that way
+// (encounter.js withRoom), else the roomiest. blockedDir (optional) vetoes
+// winds aimed into another mob; when it leaves nothing it is ignored: a
+// vetoed step still stops at contact range, standing still is never an option.
 function openHeading(mob, supported, floating, cands, rand = Math.random, blockedDir = null) {
-  let roomiest = null, roomiestD = -1;
-  for (const h of cands) {
-    if (blockedDir && blockedDir(h)) continue;
-    const dx = Math.sin(h), dz = Math.cos(h);
-    const fit = (x, z) => !bodyFits(mob, supported, floating, h, x, z);
-    const d = rayDist(mob.pos.x, mob.pos.z, dx, dz, fit, 3.0, 0.1);
-    if (d >= 2.9) return h;
-    if (d > roomiestD || (d === roomiestD && rand() < 0.5)) { roomiest = h; roomiestD = d; }
-  }
-  // Everything open is walled or peer-blocked: fall back to the roomiest
-  // wind regardless of peers (a vetoed step still stops at contact range
-  // via the commit gate; standing still is never an option).
-  if (roomiest != null) return roomiest;
-  if (!blockedDir) return null;
-  for (const h of cands) {
-    const dx = Math.sin(h), dz = Math.cos(h);
-    const fit = (x, z) => !bodyFits(mob, supported, floating, h, x, z);
-    const d = rayDist(mob.pos.x, mob.pos.z, dx, dz, fit, 3.0, 0.1);
-    if (d >= 2.9) return h;
-    if (d > roomiestD || (d === roomiestD && rand() < 0.5)) { roomiest = h; roomiestD = d; }
-  }
-  return roomiestD > 0.5 ? roomiest : null;
+  const pick = (list) => {
+    const open = [];
+    let roomiest = null, roomiestD = -1;
+    for (const h of list) {
+      const fit = (x, z) => !bodyFits(mob, supported, floating, h, x, z);
+      const d = rayDist(mob.pos.x, mob.pos.z, Math.sin(h), Math.cos(h), fit, 3.0, 0.1);
+      if (d >= 2.9) {
+        open.push(h);
+        if (!mob._tickPeers?.length) break;
+      } else if (!open.length && (d > roomiestD || (d === roomiestD && rand() < 0.5))) { roomiest = h; roomiestD = d; }
+    }
+    return open.length ? [withRoom(mob, open)[0], 3] : [roomiest, roomiestD];
+  };
+  if (!blockedDir) return pick(cands)[0];
+  const [free] = pick(cands.filter((h) => !blockedDir(h)));
+  if (free != null) return free;
+  const [h, d] = pick(cands);
+  return d > 0.5 ? h : null;
+}
+
+// Headings a mob can walk onto in an arc first, those behind it (a pivot on
+// the spot) last; the drawn order holds otherwise.
+const ARC = 1.75;
+export function onward(yaw, headings, headingOf = (h) => h) {
+  const ahead = (c) => yawDiff(headingOf(c), yaw) <= ARC;
+  return [...headings.filter(ahead), ...headings.filter((c) => !ahead(c))];
 }
 
 function shuffled(arr, rand = Math.random) {
@@ -482,6 +486,12 @@ function straightSmooth(mob, exitAxis, supported, floating, rand, done) {
   return done(false);
 }
 
+// Headings in their drawn order, the crowded ones last.
+function roomyFirst(mob, headings) {
+  const roomy = withRoom(mob, headings);
+  return [...roomy, ...headings.filter((h) => !roomy.includes(h))];
+}
+
 // Roam set behind one drawn arm: the arm's headings in priority order
 // (diagonals try each other before straight, so a drawn diagonal stays
 // diagonal whenever either fits), then the free table as a boxed safety net.
@@ -490,7 +500,7 @@ function roamTable(mob, exitAxis, arm, supported, floating, rand, pickTarget, do
   const seq = arm === "S" ? [exitAxis]
     : arm === "D+" ? [diag(1), diag(-1), exitAxis]
     : [diag(-1), diag(1), exitAxis];
-  for (const h of seq) {
+  for (const h of roomyFirst(mob, seq)) {
     if (exitRoamCommit(mob, h, supported, floating, rand)) return done(false);
   }
   return done(freeRoamExit(mob, exitAxis, supported, floating, rand, pickTarget));
@@ -613,8 +623,7 @@ function installExitRoam(mob, heading, target, rand) {
 function freeRoamExit(mob, exitAxis, supported, floating, rand = Math.random, pickTarget) {
   const r = rand();
   const seq = r < 0.5 ? [0, 1, -1] : r < 0.75 ? [1, 0, -1] : [-1, 0, 1];
-  for (const s of seq) {
-    const h = normYaw(exitAxis + s * Math.PI / 4);
+  for (const h of roomyFirst(mob, seq.map((s) => normYaw(exitAxis + s * Math.PI / 4)))) {
     if (!exitRoom(mob, h, supported, floating)) continue;
     const t = strideTarget(mob, h, rand, 1.0, 2.5);
     if (t) {
@@ -1073,8 +1082,7 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   // before.
   const inGrazeBand = aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h) &&
     !aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, Math.max(0.05, mob.hw - WALL_ALLOW), mob.h);
-  const shrink = (mob._passT ?? 0) > 0 || (mob._passSettle ?? 0) > 0 ||
-    onewidePeers(mob).length || (mob._lineOff ?? 0) !== 0 || inGrazeBand ? WALL_ALLOW : 0;
+  const shrink = onewidePeers(mob).length || (mob._lineOff ?? 0) !== 0 || inGrazeBand ? WALL_ALLOW : 0;
   // Datum refusal flag for this tick's drive (set by groundStepOk when
   // the base gate would allow a step the datum clause refuses).
   const groundHit = { refused: false };
@@ -1145,17 +1153,14 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   if (c.detour) {
     const [fax, faz] = dirVec(c.axis);
     yawGoal = Math.atan2(c.target.x - fax - mob.pos.x, c.target.z - faz - mob.pos.z);
-  } else if (forceHeading != null && !c.smooth && !c.entry && !c.escape && !driveLockedStair(mob) && !(mob._turnAway > 0)) {
+  } else if (forceHeading != null && !c.smooth && !c.entry && !c.escape && !driveLockedStair(mob)) {
     // Group-plan override (forecast.js): the latched evasion heading wins
     // over the point re-aim for the tick. Entries never steer (slow-only):
     // a violet walks straight at its slot whatever the crowd does, the
     // hold/abort flags below owning the only exits. Smooth crossings ignore
     // it too (locked lines stay locked even in a crowd). A step commit ignores
     // it as well (the drop owns the axis — the mob walks the stairs, nobody
-    // yanks it off them). An active turn-away
-    // maneuver ignores it instead: the validated away heading owns the
-    // tick, or the planner would yank the mob straight back into the peer
-    // the maneuver is leaving.
+    // yanks it off them).
     yawGoal = forceHeading;
   } else if ((c.diag === true && c.heading != null)
     || (isStepCommit(mob) && c.stepSign === 1 && c.stepYaw != null)) {
@@ -1204,15 +1209,6 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   if (!cornerCut && !c.entry && !driveLockedStair(mob) && !c.soak) {
     yawGoal = slideDeflect(mob, dt, yawGoal, supported, floating);
   }
-  // Startle turn: a turn-away maneuver snaps at quintuple rate — a
-  // nose-to-nose about-face can never unwind while every partial yaw is
-  // refused, so the escape would pirouette in place until the span runs
-  // out. The peer gate itself carries a small give while maneuvering (see
-  // makeTurnGate): bounded deepening unfreezes broad-snount deadlocks
-  // without ever freeing a real sweep-through. Strides stay fully gated
-  // either way. Bounded (one maneuver span), rare (peer grinds only).
-  // Pigs startle-turn fast; a snap reads as startled, not as skating.
-  const maneuver = mob._turnAway > 0;
   const yawBefore = mob.yaw;
   // Diagonal steps drive straight oblique (vector, never stair-stepping
   // around the corner); everything else keeps the axis-separated clamp.
@@ -1230,11 +1226,11 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   const move = diagonal
     ? (m, nx, nz, ok) => { if (moveVector(m, nx, nz, ok) === 0) moveClamped(m, nx, nz, ok); }
     : moveClamped;
-  // Free strides (roam, plan, escape, detour, planner sidesteps) walk the
-  // continuous turn curve: no halt mid-motion for a turn. Precision commits
-  // keep the legacy gate (entries into mouths, staircases, locked
-  // crossings, soak pins, holds, the startle snap).
-  const curve = !c.entry && !driveLockedStair(mob) && !c.smooth && !c.soak && !c.hold && !maneuver;
+  // On open ground every free stride, a step included, turns while it walks.
+  // In a narrow way an arc would leave the tread, so the mob pivots there, as
+  // it does for a precise line (entries, locked crossings, soak pins, holds).
+  const curve = !c.entry && !c.smooth && !c.soak && !c.hold && !insideWay(mob) &&
+    (!driveLockedStair(mob) || isStepCommit(mob));
   // Align-then-push: a violet slot push pivots in place until it faces the
   // slot (within ALIGN_T) before taking a step — turning while walking
   // sweeps the long nose through the jambs beside the hole, while the
@@ -1266,7 +1262,7 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     if (err <= ALIGN_T) c.align = false;
   } else {
     ({ err, dist } = driveToward(mob, dt, yawGoal, cornerCut ? makeCutStep : makeCommit, move,
-      { turnOk: turnGate, rate: maneuver ? TURN_RATE * 5 : undefined, curve }));
+      { turnOk: turnGate, curve }));
   }
   // A locked nav stair DESCENT still swinging round to its heading
   // (a dead-end reversal pivots a full half-turn on one pad, and the
@@ -1393,7 +1389,7 @@ export function wallQuitHeading(mob, supported, floating) {
   for (const h of cands) {
     const dx = Math.sin(h), dz = Math.cos(h);
     const blockedAt = (x, z) => !bodyFits(mob, supported, floating, h, x, z);
-    const d = rayDist(mob.pos.x, mob.pos.z, dx, dz, blockedAt, 6.0, 0.1);
+    const d = rayDist(mob.pos.x, mob.pos.z, dx, dz, blockedAt, 6.0, 0.1) - crowding(mob, h);
     if (d > bestD) { best = h; bestD = d; }
   }
   return best;
@@ -1455,8 +1451,8 @@ function decide(mob, dt, supported, floating, rand = Math.random, pickTarget, bl
     mob, mob.pos.x + Math.sin(h) * 2.5, mob.pos.z + Math.cos(h) * 2.5) : null;
   const dirGate = (blockedDir || vetoDir) ? (h) =>
     (blockedDir ? blockedDir(h) : false) || (vetoDir ? vetoDir(h) : false) : blockedDir;
-  const cands = [mob.yaw, ...shuffled(
-    WINDS8.filter((dd) => yawDiff(dd, mob.yaw) > 1e-6), rand)];
+  const cands = [mob.yaw, ...onward(mob.yaw, shuffled(
+    WINDS8.filter((dd) => yawDiff(dd, mob.yaw) > 1e-6), rand))];
   const heading = openHeading(mob, supported, floating, cands, rand, dirGate);
   if (heading == null) {
     // No ground heading stands: a flight in the facing cone is the
@@ -1473,8 +1469,8 @@ function decide(mob, dt, supported, floating, rand = Math.random, pickTarget, bl
   if (!runOut && !prev?.entry && offerLevelChange(mob, rand, { heading })) return;
   if (prev?.heading != null && yawDiff(heading, prev.heading) < RUN_ALIGN &&
       (prev.runT ?? 0) + (prev.t ?? 0) >= RUN_MAX) {
-    const turned = openHeading(mob, supported, floating, shuffled(
-      WINDS8.filter((dd) => yawDiff(dd, prev.heading) > RUN_ALIGN), rand), rand, dirGate);
+    const turned = openHeading(mob, supported, floating, onward(mob.yaw, shuffled(
+      WINDS8.filter((dd) => yawDiff(dd, prev.heading) > RUN_ALIGN), rand)), rand, dirGate);
     if (turned != null) {
       const turnTarget = strideTarget(mob, turned, rand) ?? pickTarget(mob, rand);
       if (turnTarget) {

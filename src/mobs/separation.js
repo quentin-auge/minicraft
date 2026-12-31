@@ -5,8 +5,8 @@
 // separateFarmMobs/sepSpotFree/worstPairPen/PUSH_* for farm and rigs.
 import { worstPairPenAt, PASS_BUDGET, peerYOverlap } from "./collide.js";
 import { mobXZLimit } from "../world/level.js";
-import { onewideGhost, onewideOwns, onewidePoseOk } from "./onewide.js";
-import { stepPassing } from "./crossing.js";
+import { onewideCrossingPeer, onewideOwns, onewidePoseOk } from "./onewide.js";
+import { stepPassing } from "./encounter.js";
 import { buildMobGrid, queryMobGrid } from "./grid.js";
 import { normYaw } from "./corridor.js";
 import {
@@ -35,22 +35,9 @@ export function worstPairPen(a, b, i = 0, j = 1) {
     a.hw, a.nose, a.tail, b, i, j);
 }
 
-
-// 1-wide sweep: a laned partner whose yaw is far off its lane axis swings
-// its nose across the whole corridor width, whether it advances or not.
-export function sweepingOffLane(o) {
-  return o.lane != null && Math.abs(normYaw(o.yaw - o.lane.axis)) > 0.6;
-}
-
-// Passing window: a head-on meeting held open. Settle tail: the brief
-// re-centering after the crossing (fast slide + wall grace, no peer
-// budget needed any more — the peer is already behind).
-export function passingActive(mob) {
-  return (mob._passT ?? 0) > 0;
-}
-export function passSlideActive(mob) {
-  return passingActive(mob) || (mob._passSettle ?? 0) > 0;
-}
+// A rail whose yaw is far off its lane axis swings its nose across the whole
+// corridor width, whether it advances or not.
+const sweeping = (o) => o.lane != null && Math.abs(normYaw(o.yaw - o.lane.axis)) > 0.6;
 
 // Separation destination veto: a side moves only onto a free body with
 // supported feet (nose circle included, so pushes never park a head in
@@ -138,25 +125,16 @@ export function separateFarmMobs(list, grid = null) {
       for (let k = 0; k < (inner ? n : list.length - i - 1); k++) {
         const b = inner ? inner[k] : list[i + 1 + k];
         if (!b.alive) continue;
-        // Mutually passing pair: the drives own the meeting (gates bound it
-        // to PASS_BUDGET) — the tangential wall-sandwich slide below would
-        // push both back apart along the corridor and read as a crawl. The
-        // backstop resumes the residue the tick the window drops.
-        // A pair that no longer advances is NOT skipped: the crossing
-        // budget is deliberately relaxed (the two bodies may overlap), so a
-        // pair wedged inside each other would be skipped for good and
-        // freeze where it stands. A stuck pair is pushed apart instead — the
-        // mob backs out of the interlock and the pair re-approaches. (This
-        // holds for open meetings too, not just 1-wide ones: a stalled
-        // window is a wedge, not a working crossing.)
+        // A 1-wide pair crossing on the move: the gates bound its overlap, a
+        // push would shove both back down the corridor. A pair that stopped
+        // is a wedge, and is pushed apart.
         const wedged = (a._adv ?? 1) < 1e-9 && (b._adv ?? 1) < 1e-9;
-        if (!wedged && passingActive(a) && passingActive(b) && a._passPeer === b && b._passPeer === a &&
-          (!onewideOwns(a) ||
-            (!sweepingOffLane(a) && !sweepingOffLane(b) &&
-              onewidePoseOk(a, a.pos.x, a.pos.z, a.yaw, false, true) && onewidePoseOk(b, b.pos.x, b.pos.z, b.yaw, false, true)))) continue;
-        // A pair passing through each other (R9 ghost, step crossing): no
+        if (!wedged && onewideCrossingPeer(a) === b && onewideCrossingPeer(b) === a &&
+          !sweeping(a) && !sweeping(b) &&
+          onewidePoseOk(a, a.pos.x, a.pos.z, a.yaw, false, true) && onewidePoseOk(b, b.pos.x, b.pos.z, b.yaw, false, true)) continue;
+        // A pair passing through each other (a jam, a crossing on steps): no
         // push either.
-        if (onewideGhost(a, b) || stepPassing(a, b)) continue;
+        if (stepPassing(a, b)) continue;
         const w = worstPairPen(a, b, i, inner ? (idx.get(b) ?? 0) : i + 1 + k);
         if (!w || w.pen <= PUSH_T) continue;
         // Vertically disjoint bodies never intersect in 3D (a climber
@@ -201,8 +179,8 @@ export function separateFarmMobs(list, grid = null) {
             applied = true;
           }
           if (applied) {
-            if (fa > 0) { spent.set(a, (spent.get(a) ?? 0) + fa); a._pushed = true; }
-            if (fb > 0) { spent.set(b, (spent.get(b) ?? 0) + fb); b._pushed = true; }
+            if (fa > 0) { spent.set(a, (spent.get(a) ?? 0) + fa); }
+            if (fb > 0) { spent.set(b, (spent.get(b) ?? 0) + fb); }
             moved = true;
           }
           continue;
@@ -275,8 +253,8 @@ export function separateFarmMobs(list, grid = null) {
         a.pos.z += nz * da;
         b.pos.x -= nx * db;
         b.pos.z -= nz * db;
-        if (da > 0) { spent.set(a, (spent.get(a) ?? 0) + da); a._pushed = true; }
-        if (db > 0) { spent.set(b, (spent.get(b) ?? 0) + db); b._pushed = true; }
+        if (da > 0) { spent.set(a, (spent.get(a) ?? 0) + da); }
+        if (db > 0) { spent.set(b, (spent.get(b) ?? 0) + db); }
         if (da > 0 || db > 0) moved = true;
       }
     }

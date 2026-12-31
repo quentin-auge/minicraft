@@ -29,13 +29,13 @@ import {
 import { isLiquid } from "../core/blocks.js";
 import { mobXZLimit } from "../world/level.js";
 import {
-  groundBelow, windowGroundAt, centerHeadroom, aabbIntersectsSolid, hasSupport, liquidSurface,
-  NO_EXPIRY, commitStanceCellY, effStepUp, segmentWalkable, dropLane, diagSweepSupportOk,
+  groundBelow, windowGroundAt, centerHeadroom, aabbIntersectsSolid, hasSupport,
+  NO_EXPIRY, commitStanceCellY, segmentWalkable, dropLane, diagSweepSupportOk,
 } from "./step.js";
 import { dirVec, normYaw } from "./corridor.js";
 import { peerYOverlap } from "./collide.js";
 import { stepEdge } from "./stepedge.js";
-import { ARRIVE_D, ALIGN_T, INTENT_ALIGN_TOL, STAIR_AXIS_TOL, stairAimYaw, stairLat } from "./roam.js";
+import { ALIGN_T, INTENT_ALIGN_TOL, STAIR_AXIS_TOL, stairAimYaw, stairLat } from "./roam.js";
 import { mobType } from "./registry.js";
 import { neighborEdges, stanceEdge, floatStartStance } from "./moves.js";
 import { liquidColumnSurfaceAt, liquidRideLevelFor, LIQUID_VERT_SCAN } from "./liquidcolumn.js";
@@ -296,7 +296,6 @@ export function peerObstacles(peers, mob) {
   return out;
 }
 
-
 // Minimal binary heap (f, then insertion order): deterministic pops, so
 // two plans over the same world return the same path.
 class MinHeap {
@@ -437,8 +436,6 @@ export function searchStatus(search) {
   if (!search.finished) return "suspended";
   return (search.capped || search.timedOut) ? "unknown" : "proven";
 }
-
-
 
 // The surface a goal cell can be reached floating on, or null for a dry
 // goal: the surface the goal kind carries (soak wet slots), else the true
@@ -1747,12 +1744,23 @@ function doublesBack(mob, e) {
   return wx * (e.to.x - e.from.x) + wz * (e.to.z - e.from.z) < 0;
 }
 
+// Is the mob off the line of the step (it stood aside, was pushed)? It lines up
+// first: going down off the line, a flank would hang over the void.
+function beside(mob, e, off) {
+  const dx = e.to.x - e.from.x, dz = e.to.z - e.from.z;
+  return Math.abs((mob.pos.x - e.from.x - 0.5) * dz - (mob.pos.z - e.from.z - 0.5) * dx) > off * Math.hypot(dx, dz);
+}
+
 // Walk onto a takeoff cell before a step around a corner. The plan's own
 // direction already bends past it there, so the rails are told this one.
-function walkOnto(mob, cell) {
+// `lineUp`: on the cell but off the line of a plain descent (mover.js stepDock).
+function walkOnto(mob, cell, lineUp = false) {
   const dx = cell.x + 0.5 - mob.pos.x, dz = cell.z + 0.5 - mob.pos.z, d = Math.hypot(dx, dz);
   if (d > 1e-3) mob.nav.plan = { x: dx / d, z: dz / d };
-  return publishNavCommit(mob, cell.x + 0.5, cell.z + 0.5);
+  // In a 1-wide the rail walks it there; anywhere else none may take over.
+  if (mob._onewide) return publishNavCommit(mob, cell.x + 0.5, cell.z + 0.5);
+  dropLane(mob);
+  return publishNavCommit(mob, cell.x + 0.5, cell.z + 0.5, { diag: true, lineUp });
 }
 
 // The path-cell index `nav.index` (a point index on the planned line,
@@ -1871,6 +1879,14 @@ export function navCommit(mob) {
   const nav = mob.nav;
   if (!nav || !nav.steer) return false;
   if (mob.roam?.entry === true) return false;
+  // Waiting beside an entrance (forecast.js stayOut): step aside, or stand.
+  const wait = mob._plan?.wait ? mob._plan : null;
+  if (wait) {
+    nav._flight = null;
+    const d = wait.slow > 0 ? 0.6 : 0;
+    return publishNavCommit(mob, mob.pos.x + Math.sin(wait.heading) * d, mob.pos.z + Math.cos(wait.heading) * d,
+      { heading: wait.heading, hold: d === 0 });
+  }
   // On a planned fall leg the commit targets the landing centre, not
   // the pursuit point beyond it: the green fall column is borrowed
   // centred, at any height (the liquid regime does the same under its
@@ -1967,7 +1983,12 @@ export function navCommit(mob) {
         const diagonal = e.from.x !== e.to.x && e.from.z !== e.to.z;
         const early = !onTakeoff && diagonal && stanceY === e.viaY && supportedHere
           && segmentWalkable(mob, mob.pos.x, mob.pos.z, viaPt.x, viaPt.z);
-        if (onTakeoff || early) {
+        // A climb lines itself up at the dock; a descent has to start lined up.
+        // Early, from beside the takeoff, the drive has to be on the line
+        // before the edge: the landing lies within 45° of the step's axis.
+        const lined = onTakeoff ? e.sign > 0 || !beside(mob, e, 0.3)
+          : Math.abs(normYaw(Math.atan2(e.land.x - mob.pos.x, e.land.z - mob.pos.z) - e.heading)) < Math.PI / 4 + 0.05;
+        if ((onTakeoff || early) && lined) {
           const built = buildFlight(nav, mob, j);
           if (built) {
             fl = built;
@@ -1975,11 +1996,12 @@ export function navCommit(mob) {
             if (mob.lane != null
               && Math.abs(normYaw(mob.lane.axis - fl.axisYaw)) > 0.35) dropLane(mob);
           }
-        } else if (stanceY === e.viaY && supportedHere && (e.via || doublesBack(mob, e))) {
-          // A step around a corner, or one that turns back on the way to it,
-          // is taken from its own tread: walk onto it first, not along the
-          // pursuit arc that already bends past it.
-          return walkOnto(mob, e.from);
+        } else if (stanceY === e.viaY && supportedHere && (e.via || !lined || doublesBack(mob, e))) {
+          // A step around a corner, one that turns back on the way to it, or
+          // one the mob stands beside is taken from its own tread: walk onto
+          // it first, not along the pursuit arc that bends past it — over
+          // another edge. Already on it, the dock slides it onto the line.
+          return walkOnto(mob, e.from, onTakeoff && !lined && !diagonal);
         }
       }
       break;
@@ -2094,7 +2116,8 @@ export function navTick(mob, dt, supported, floating, peers = null) {
   // than the margin per tick).
   const progressed = nav.lastRem == null || rem <= nav.lastRem - NAV_PROGRESS;
   if (progressed) nav.lastRem = rem;
-  if (progressed) {
+  // Waiting beside an entrance (forecast.js stayOut) is no stall.
+  if (progressed || mob._plan?.wait) {
     nav.pressT = 0;
     nav.stillT = 0;
   } else {

@@ -20,7 +20,7 @@
 // lane exiters keep priority by geometry, not by colour — and a holder
 // with room to spare detaches or aborts its step like anyone else.
 // Nothing here writes a position: it only fills `mob._plan =
-// {heading, slow, forced, detach?, abort?} | null` — detach (blue → free
+// {heading, slow, forced, detach?, abort?, wait?} | null` — detach (blue → free
 // roam) and abort (place-rule giveUp / pre-takeoff step cancel) ride ON the
 // plan object, consumed once by the mover the tick they are dealt,
 // consumed by every drive while latched (`mob._planHold`, `PLAN_HOLD` max,
@@ -34,14 +34,13 @@
 // free roam/wander stays raw (see roam.js, mover.js).
 // Deterministic: fixed order, no rand stream. Headless-testable.
 import { prepareOnewide } from "./onewide.js";
-import { prepareCrossings, crossingPair, peersInWay, onStep } from "./crossing.js";
+import { prepareCrossings, crossingPair, peersInWay, comingOut, backsOut, waitFor } from "./encounter.js";
 import { normYaw, mobHeadsToCooledMouth } from "./corridor.js";
-import { segmentWalkable, commitStanceCellY } from "./step.js";
-import { passageCommit } from "./arbiter.js";
+import { segmentWalkable } from "./step.js";
 import { queryMobGrid } from "./grid.js";
 import { worstPairPenAt, PREDICT_T, GATE_ALLOW, CROSS_BUDGET, mobRank } from "./mover.js";
 import { noseReach, peerYOverlap, mobVolumeY, STEP_VOL_CLEARANCE } from "./collide.js";
-import { stepBeforeTakeoff, mayDropStep } from "./stairs.js";
+import { stepBeforeTakeoff, mayDropStep, stepBack } from "./stairs.js";
 import { worldRevision } from "../core/store.js";
 
 // Trajectory sampling: every quarter second out to the prediction
@@ -698,47 +697,6 @@ function yieldTrigger(cx, mob, intent, peers, hit) {
 function awayFrom(mob, trigger) {
   return Math.atan2(mob.pos.x - trigger.pos.x, mob.pos.z - trigger.pos.z);
 }
-// Long-range path exiter: a lane/passage/step-out mob coming toward
-// me along my own route to my target, at any distance up to the
-// target (the 4 m threat scan and the engage window both miss a
-// sortant deep in a 6-long trench — the entrant walks in past both
-// before either fires, then it is the R8 meeting that decides, and
-// R8 may make the exiter back up instead). Detection is tread
-// geometry, not body volumes: a pig in a depth-1 trench under a pig
-// on the surface overlaps by only 0.02 m (h=1.02 vs Δ1), so volume
-// overlap is a fragile gate for exactly this case; stance-cell
-// levels within one step read the shared corridor instead.
-// Exiter-class only (corridor members, passage commits, live
-// step-outs) — an ordinary roamer or wall ride crossing overhead
-// is not in my corridor.
-function pathExiter(mob, intent, peers) {
-  const t = mob.target;
-  if (!t) return null;
-  const dx = t.x - mob.pos.x, dz = t.z - mob.pos.z;
-  const len = Math.hypot(dx, dz);
-  if (len < 1e-6) return null;
-  const ux = Math.sin(intent), uz = Math.cos(intent);
-  const myLevel = commitStanceCellY(mob);
-  for (const o of peers) {
-    if (o === mob || !o.alive) continue;
-    // Corridor members only (1-wide rail/trench cells, 2-wide
-    // passage commits, live step-outs): a plain touch ride on open
-    // ground heading the other way is traffic, not a sortant from
-    // my corridor — counting it aborted pen entries all day
-    // (measured: crowd-pen part contacts 1 → 17).
-    if (!(o._onewide || passageCommit(o) || o.roam?.step === true)) continue;
-    // On the stairs the two cross (crossing.js); only a mouth is waited at.
-    if (mob.roam?.entry !== true && (onStep(mob) || onStep(o))) continue;
-    if (Math.abs(commitStanceCellY(o) - myLevel) > 1) continue;
-    const ox = o.pos.x - mob.pos.x, oz = o.pos.z - mob.pos.z;
-    const s = ox * ux + oz * uz;
-    if (s <= 0.3 || s > len + 1.5) continue;
-    if (Math.abs(ox * uz - oz * ux) > 0.6) continue;
-    if (Math.sin(o.yaw) * ux + Math.cos(o.yaw) * uz < -0.5) return o;
-  }
-  return null;
-}
-
 // A live dodge episode still owns the heading while it stays valid: violet
 // (rank 2) winds must keep the claimed slot reachable, laned winds must
 // stay voxel-walkable and off the cooled mouth. Rank 0 keeps no gate
@@ -964,6 +922,48 @@ function holdPhase(cx, intent, hit) {
   return false;
 }
 
+// Stay out (first rule, before any contact is predicted): somebody is coming
+// out of the narrow way my route enters. The one inside goes first, whatever
+// the ranks; the one outside goes elsewhere — a violet gives its mouth up, a
+// guided ride detaches, a step not yet begun is dropped, a walk into the way
+// picks another target. A mob on a plan has to go through: it waits beside.
+function stayOut(cx, intent) {
+  const { mob, all, dt } = cx;
+  const o = comingOut(mob, all), w = mob._wayWait;
+  // Over: gone, or far; the spot is chosen afresh next time.
+  if (w && w.o !== o) {
+    if (!w.o.alive || Math.hypot(w.o.pos.x - mob.pos.x, w.o.pos.z - mob.pos.z) > 6) mob._wayWait = null;
+    else w.spot = o ? w.spot : null;
+  }
+  if (!o) {
+    const p = backsOut(mob, all);
+    if (p && stepBack(mob, mob._wayFrom)) reserveTraj(mob, extrapolate(mob, mob.roam.heading, mob.speed), cx.reservations, cx.trajGrids);
+    return false;
+  }
+  const answer = (heading, slow, flag) => {
+    cx.place(heading, slow);
+    mob._planHold = null; // read afresh every tick
+    mob._plan[flag] = true;
+    return true;
+  };
+  if (mob.roam?.entry === true) {
+    if (!mob.lane) return answer(intent, PLAN_SLOW, "abort");
+    mob._detachFor = o; mob._detachForAge = 0;
+    return answer(intent, PLAN_SLOW, "detach");
+  }
+  if (mob.lane || mob.hop) return false;
+  if (mob.nav) {
+    if (!waitFor(mob, o, dt)) return false;
+    const { x, z, yaw } = mob._wayWait.spot, dx = x - mob.pos.x, dz = z - mob.pos.z;
+    const there = Math.hypot(dx, dz) < 0.2;
+    return answer(there ? yaw : Math.atan2(dx, dz), there ? 0 : 1, "wait");
+  }
+  if (stepBeforeTakeoff(mob)) return answer(awayFrom(mob, o), 1, "abort");
+  const cells = o._onewide?.cells, t = mob.target;
+  if (mob.roam?.mode === "commit" && cells?.oneAt(Math.floor(t.x), Math.floor(t.z))) return answer(awayFrom(mob, o), 1, "abort");
+  return false;
+}
+
 // Free phase (no contact inside the engage window): no forced heading —
 // but a live episode coasts at the loose budget instead of standing down
 // mid-flicker (re-dealing the wind every contact blink is the
@@ -974,46 +974,6 @@ function holdPhase(cx, intent, hit) {
 // for a crosser that passed through on its own. Always decides.
 function freePhase(cx, intent, hit) {
   const { mob, peers, grid, reservations, trajGrids } = cx;
-  // Long-range path exiter (see pathExiter): someone coming out of
-  // the corridor my route runs through, beyond the 4 m scan and the
-  // engage window. Every entrant mode answers now, long before the
-  // mouth: violet gives up, a ride detaches (guided slots survive),
-  // a pre-takeoff step cancels away, a roam commit re-picks, a nav
-  // waits/retreats short of the mouth. Close-range meetings keep
-  // the engage-phase rules below (place rule, detach deals).
-  const ex = pathExiter(mob, intent, peers);
-  if (ex) {
-    // Entrants only: a pure ride already inside its corridor meeting
-    // an opposed ride is the engage-phase detach/turn-away business
-    // (M4b boxed head-on) — long-range pre-emption there would stop
-    // the meeting from ever forming. Lane-less entrants and guided
-    // entry rides answer here; laned pure rides fall through. One
-    // answer shape per entrant mode: place a heading, flag the plan.
-    const answer = (heading, slow, flag = null) => {
-      cx.place(heading, slow);
-      if (flag) (mob._plan ??= { heading: mob.yaw, slow: 1, forced: false })[flag] = true;
-      return true;
-    };
-    if (mob.lane && mob.roam?.entry === true) {
-      mob._detachFor = ex; mob._detachForAge = 0;
-      return answer(intent, PLAN_SLOW, "detach");
-    }
-    if (!mob.lane && mob.roam?.entry === true) return answer(intent, PLAN_SLOW, "abort");
-    if (!mob.lane && mayDropStep(mob, ex)) return answer(awayFrom(mob, ex), 1, "abort");
-    if (!mob.lane && mob.nav) {
-      const back = normYaw(intent + P);
-      return answer(dodgeWalkable(mob, back) ? back : intent, PLAN_SLOW);
-    }
-    if (!mob.lane && mob.roam?.mode === "commit") {
-      // Roam responds only when its target lies inside the corridor
-      // itself (a slot in the trench): a stride target beyond a
-      // terrace strip crossing its path is ordinary traffic — the
-      // close-range deal and the lane meeting own that.
-      const cells = ex._onewide?.cells;
-      if (cells && cells.oneAt(Math.floor(mob.target.x), Math.floor(mob.target.z)))
-        return answer(awayFrom(mob, ex), 1, "abort");
-    }
-  }
   // Formation spacing: holding abreast inside the comfort gap crabs
   // gently away — no episode, no memory, no rebase. A pure function
   // of the geometry, identical every tick, fading out as the gap
@@ -1241,8 +1201,8 @@ function engagePhase(cx, intent, hit) {
 // every planned mob (null = no override); detach/abort ride on the plan
 // object and are consumed by the mover this same tick.
 export function planGroup(peers, dt, grid = null) {
-  prepareCrossings(peers, dt);
   prepareOnewide(peers, dt);
+  prepareCrossings(peers, dt);
   const reservations = new Map();
   // Room cache for the place rule: keyed by stance cell, level,
   // intent wind and world revision on the mob itself — a mob walking
@@ -1341,8 +1301,9 @@ export function planGroup(peers, dt, grid = null) {
       return true;
     };
     // Per-tick rule context for the explicit phases below.
-    // A mob being crossed (crossing.js) is no threat: no dodge, abort, retreat.
-    const cx = { mob, peers: peersInWay(mob, peers, crossingPair), grid, reservations, trajGrids, dt, place, tryYield, bridgeFree, holdLine, dealDetach, roomOf };
+    // A mob being crossed (encounter.js) is no threat: no dodge, abort, retreat.
+    const cx = { mob, all: peers, peers: peersInWay(mob, peers, crossingPair), grid, reservations, trajGrids, dt, place, tryYield, bridgeFree, holdLine, dealDetach, roomOf };
+    if (stayOut(cx, planIntent(mob))) continue;
     // Rule order is the behavior: the latched hold first, then the free
     // or engaged phase on the original line when the hold declines.
     if (mob._planHold) {

@@ -8,7 +8,7 @@ import { KINDS } from "../kinds.mjs";
 import { registerMobType } from "../../../../src/mobs/registry.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../../src/mobs/livestock.js";
 import {
-  FARM_WALK, PICK_COMFORT, tickFarmMob, separateFarmMobs, mobBlockedAt, worstPairPen,
+  FARM_WALK, PICK_COMFORT, tickFarmMob, separateFarmMobs, pickStride, worstPairPen,
 } from "../../../../src/mobs/mover.js";
 import { planGroup } from "../../../../src/mobs/forecast.js";
 import { buildMobGrid } from "../../../../src/mobs/grid.js";
@@ -18,8 +18,8 @@ import { normYaw } from "../../../../src/mobs/corridor.js";
 import { worstPairPenAt, SEP_GAP, peerYOverlap } from "../../../../src/mobs/collide.js";
 import { mobMode } from "../../../../src/mobs/modes.js";
 import { isStepCommit, stepBeforeTakeoff } from "../../../../src/mobs/stairs.js";
-import { onewideGhost } from "../../../../src/mobs/onewide.js";
-import { stepPassing } from "../../../../src/mobs/crossing.js";
+import { isOnewideCell } from "../../../../src/mobs/onewide.js";
+import { stepPassing } from "../../../../src/mobs/encounter.js";
 
 // Every eligible kind (the shared KINDS roster, tests/headless/mobs/kinds.mjs)
 // gets the harness stub registration (capabilities only — makeFarmMob
@@ -38,17 +38,7 @@ export function mulberry32(a) {
   };
 }
 
-// Same picker as farm.js (mob-aware retries when peers are known).
-export function pickTarget(mob, rand = Math.random, peers = null, grid = null) {
-  if (!peers) return strideTarget(mob, null, rand);
-  const blocked = (x, z) => mobBlockedAt(mob, x, z, mob.pos.y, peers, PICK_COMFORT, grid);
-  for (let t = 0; t < 4; t++) {
-    const s = strideTarget(mob, null, rand);
-    if (!s) return null;
-    if (!blocked(s.x, s.z)) return s;
-  }
-  return strideTarget(mob, null, rand);
-}
+export const pickTarget = pickStride; // farm.js's
 
 // Same shape as farm.js makeFarmMob, minus the THREE root.
 export function makeFarmMob(kind, x, y, z, yaw, seed) {
@@ -114,6 +104,8 @@ const FLAP_MAX = 0.25;    // s: A→B→A with B shorter than this is a flap
 const WALL_TOL = 0.12;    // m: body overlap with rock tolerated (WALL_ALLOW graze rights + epsilon)
 const CORE_TOL = 0.05;    // m: real core-core overlap tolerated (bodies merging)
 const PART_TOL = 0.2;     // m: real overlap of any part pair tolerated (heads, tails)
+const AVOID_T = 3;        // s: an overlap was avoidable when one of the two still
+const AVOID_R = 6;        // m: stood on open ground this lately, this close to the other
 
 function newTrack(mob) {
   return {
@@ -139,6 +131,9 @@ export function createAudit(name, mobs, opts = {}) {
     // overlapping) and mean nearest-neighbour distance — dispersion
     // reads here (high pile / low nn = converging on one spot).
     pileMax: 0, nnSum: 0, nnN: 0,
+    // Bodies really intersecting: pair-seconds, how often a pair starts to,
+    // and how many of those starts were avoidable (AVOID_T, AVOID_R).
+    overlapS: 0, overlaps: 0, avoidable: 0, pairs: new Map(),
     ticks: 0, ms: 0, frameMax: 0,
     events: [],
     // 1-wide rule meetings (onewide.js): live meeting objects and the
@@ -172,9 +167,9 @@ function sampleOnewide(audit) {
         ow.lostEps.push({ mob: i, t: +(audit.ticks * audit.dt).toFixed(2), mode, x: +m.pos.x.toFixed(2), z: +m.pos.z.toFixed(2) });
     }
   });
-  for (const mt of now) if (mt.ghost) ow.ghostS += audit.dt;
+  for (const mt of now) if (stepPassing(mt.a, mt.b)) ow.ghostS += audit.dt;
   for (const mt of now) {
-    if (!ow.live.has(mt)) { mt._audit = { t: 0, crossing: false, swapped: false, still: 0, impossible: 0, yields: mt.yields ?? 0, cascades: mt.cascades ?? 0, ghosts: mt.ghosts ?? 0 }; }
+    if (!ow.live.has(mt)) { mt._audit = { t: 0, crossing: false, swapped: false, still: 0, impossible: 0, yields: mt.yields ?? 0, cascades: mt.cascades ?? 0 }; }
     const a = mt._audit;
     a.t += audit.dt;
     a.crossing = a.crossing || mt.crossing;
@@ -188,7 +183,6 @@ function sampleOnewide(audit) {
     if (now.has(mt)) continue;
     const a = mt._audit;
     a.yields = (mt.yields ?? 0) - a.yields; a.cascades = (mt.cascades ?? 0) - a.cascades;
-    a.ghosts = (mt.ghosts ?? 0) - a.ghosts;
     ow.done.push(a);
   }
   ow.live = now;
@@ -199,7 +193,6 @@ function onewideReport(audit) {
   for (const mt of ow.live) {
     const a = mt._audit;
     a.yields = (mt.yields ?? 0) - a.yields; a.cascades = (mt.cascades ?? 0) - a.cascades; a.open = true;
-    a.ghosts = (mt.ghosts ?? 0) - a.ghosts;
     ow.done.push(a);
   }
   ow.live = new Set();
@@ -212,7 +205,6 @@ function onewideReport(audit) {
     files: d.filter((a) => !a.crossing).length,
     yields: d.reduce((s, a) => s + a.yields, 0),
     cascades: d.reduce((s, a) => s + a.cascades, 0),
-    ghosts: d.reduce((s, a) => s + a.ghosts, 0),
     ghostS: r2(ow.ghostS),
     lostRailS: r2(ow.lostRailS),
     lostEps: ow.lostEps,
@@ -221,7 +213,7 @@ function onewideReport(audit) {
     impossibleS: r2(Math.max(0, ...d.map((a) => a.impossible))),
     worst: d.sort((a, b) => b.t - a.t).slice(0, 5).map((a) => ({
       t: r2(a.t), mobs: a.mobs, x: r2(a.x), z: r2(a.z), kind: a.crossing ? "cross" : "file",
-      swapped: a.swapped, still: r2(a.still), yields: a.yields, cascades: a.cascades, ghosts: a.ghosts, open: !!a.open,
+      swapped: a.swapped, still: r2(a.still), yields: a.yields, cascades: a.cascades, open: !!a.open,
     })),
   };
 }
@@ -290,7 +282,10 @@ function sampleTrack(audit, tr, dt) {
   }
   // Stop-go hiccups: a short stop between two moving runs.
   const st = d > nominal * MOVE_FRAC ? "move" : d < nominal * STOP_FRAC ? "stop" : tr.moving;
-  if (st === "stop") { if (tr.stopRun === 0) tr.stopMode = mode; tr.stopRun += dt; }
+  if (st === "stop") {
+    if (tr.stopRun === 0) tr.stopMode = `${mode} ${Math.abs(dyaw) > 0.5 * dt ? "turning" : "blocked"}`;
+    tr.stopRun += dt;
+  }
   if (st === "move") {
     if (tr.moving === "stop" && tr.lastRun === "move" && tr.stopRun > 0 && tr.stopRun < HICCUP_MAX && !exempt) {
       tr.hiccups++;
@@ -350,6 +345,27 @@ function sampleTrack(audit, tr, dt) {
   }
 }
 
+// Open ground: standing on a cell with flat room beside it, taking no step.
+function standsOpen(m) {
+  return !m.hop && !isStepCommit(m) && !m.nav?._flight && !isOnewideCell(m, Math.floor(m.pos.x), Math.floor(m.pos.z));
+}
+function sampleOverlaps(audit) {
+  const ms = audit.mobs, t = audit.ticks * audit.dt;
+  const open = ms.map((m) => m.alive && standsOpen(m));
+  for (let i = 0; i < ms.length; i++) for (let j = i + 1; j < ms.length; j++) {
+    const a = ms[i], b = ms[j], d = Math.hypot(a.pos.x - b.pos.x, a.pos.z - b.pos.z);
+    if (!a.alive || !b.alive || d > AVOID_R || Math.abs(a.pos.y - b.pos.y) > AVOID_R) continue;
+    const key = i * ms.length + j;
+    let p = audit.pairs.get(key);
+    if (!p) audit.pairs.set(key, p = { openT: -Infinity, on: false });
+    const on = d < a.hw + b.hw - CORE_TOL && a.pos.y < b.pos.y + b.h - 0.05 && b.pos.y < a.pos.y + a.h - 0.05;
+    if (on) audit.overlapS += audit.dt;
+    if (on && !p.on) { audit.overlaps++; if (t - p.openT < AVOID_T) audit.avoidable++; }
+    p.on = on;
+    if (open[i] || open[j]) p.openT = t;
+  }
+}
+
 export function auditTick(audit, hooks = null) {
   const t0 = performance.now();
   farmTick(audit.mobs, audit.dt, hooks);
@@ -359,6 +375,7 @@ export function auditTick(audit, hooks = null) {
   audit.ticks++;
   for (const tr of audit.tracks) if (tr.mob.alive) sampleTrack(audit, tr, audit.dt);
   sampleOnewide(audit);
+  sampleOverlaps(audit);
   // Peer overlap after the backstop: real overlap (the comfort gap
   // removed), cores merging apart from heads/tails crossing.
   const ms2 = audit.mobs;
@@ -376,7 +393,7 @@ export function auditTick(audit, hooks = null) {
       if (c > core) { core = c; coreMode = `${mobMode(a)}/${mobMode(b)}`; }
       // Outside a pass (R9 ghost, a crossing on steps: through each other on
       // purpose), cores must never merge.
-      if (!onewideGhost(a, b) && !stepPassing(a, b)) solid = Math.max(solid, c);
+      if (!stepPassing(a, b)) solid = Math.max(solid, c);
       part = Math.max(part, w.pen - SEP_GAP);
       // Partial brushes per mode pair (pair-ticks, unlike the max-only
       // partTicks): who actually brushes whom, yellow included.
@@ -441,6 +458,7 @@ export function finishAudit(audit) {
     spin: { count: eps("spin", SPIN_WIN).length },
     wallTicks: sum((tr) => tr.wallTicks),
     peer: { coreTicks: audit.coreTicks, coreMax: +audit.coreMax.toFixed(3), solidCoreMax: +audit.solidCoreMax.toFixed(3), partTicks: audit.partTicks, partMax: +audit.partMax.toFixed(3) },
+    overlap: { s: +(audit.overlapS / mobMin).toFixed(2), n: audit.overlaps, avoidable: audit.avoidable },
     crowd: { pileMax: audit.pileMax, nnMean: audit.nnN ? +(audit.nnSum / audit.nnN).toFixed(2) : 0 },
     byMode: Object.fromEntries(Object.entries(audit.byMode).map(([k, m]) => [k, Object.fromEntries([...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6))])),
     cost: { usPerMobTick: +((audit.ms * 1000) / (audit.ticks * Math.max(1, audit.mobs.length))).toFixed(1), frameMaxMs: +audit.frameMax.toFixed(2) },

@@ -22,7 +22,7 @@ import { setDimension, resetWorld, setBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
 import { NO_EXPIRY, GRAVITY, aabbIntersectsSolid, segmentWalkable, datumFlatAt } from "../../../src/mobs/step.js";
-import { scanStep, scanStepAll, offerLevelChange, maybeTakeStair, detectStairFlight, detectStairFlights, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, pickEscapeStep, landingBlockedByPeer, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
+import { scanStep, scanStepAll, offerLevelChange, maybeTakeStair, detectStairFlight, detectStairFlights, tickLedgeExposure, tryEscapeStep, clearStepTrail, lipFlight, pickEscapeStep, stepTaken, STEP_CLEAR_TURN, STEP_CLEAR_DIST } from "../../../src/mobs/stairs.js";
 import { stepEdge } from "../../../src/mobs/stepedge.js";
 import { neighborEdges } from "../../../src/mobs/moves.js";
 import { wallQuitCommit } from "../../../src/mobs/roam.js";
@@ -125,12 +125,12 @@ for (const kind of KINDS) {
   const onLanding = makeMob(2.5, TOP + 1, 0.5, 0, mulberry32(2), kind);
   const aloft = makeMob(2.5, TOP + 4, 0.5, 0, mulberry32(3), kind);
   const far = makeMob(-3.5, TOP + 1, 0.5, 0, mulberry32(4), kind);
-  assert.equal(landingBlockedByPeer(mob, found, [onLanding]), true, "landing-veto: occupied landing blocks");
-  assert.equal(landingBlockedByPeer(mob, found, [aloft]), false, "landing-veto: Δ3 peer above does not overlap");
-  assert.equal(landingBlockedByPeer(mob, found, [far]), false, "landing-veto: far peer does not block");
-  assert.equal(landingBlockedByPeer(mob, found, null), false, "landing-veto: no tick peers, no veto");
+  assert.equal(stepTaken(mob, found, [onLanding]), true, "landing-veto: occupied landing blocks");
+  assert.equal(stepTaken(mob, found, [aloft]), false, "landing-veto: Δ3 peer above does not overlap");
+  assert.equal(stepTaken(mob, found, [far]), false, "landing-veto: far peer does not block");
+  assert.equal(stepTaken(mob, found, null), false, "landing-veto: no tick peers, no veto");
   mob._tickPeers = [onLanding];
-  assert.equal(landingBlockedByPeer(mob, found), true, "landing-veto: tick-context peers apply without an argument");
+  assert.equal(stepTaken(mob, found), true, "landing-veto: tick-context peers apply without an argument");
   console.log("PASS stairs-landing-peer-veto");
 }
 }
@@ -1808,9 +1808,13 @@ for (const kind of KINDS) {
   const h = { ...platform(-14, 2, -14, 14) };
   for (let z = -6; z <= 6; z++) h[`3,${z}`] = 5;
   buildRig(h, { floor: TOP });
-  // Approach: inside the pen, target across the fence.
-  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(11), kind);
   const target = { x: 20.5, z: 0.5 };
+  // Approach: inside the pen, target across the fence, a dozen seeds. Two
+  // visits to the same lip may still end over it (stairs.js, the encounter
+  // door), so this is a rate.
+  let mounted = 0, around = 0;
+  for (let seed = 1; seed <= 12; seed++) {
+  const mob = makeMob(0.5, TOP, 0.5, Math.PI / 2, mulberry32(seed), kind);
   let still = 0, maxStill = 0, offStill = 0, maxY = -Infinity;
   for (let t = 0; t < 2500; t++) {
     const px = mob.pos.x, pz = mob.pos.z;
@@ -1824,10 +1828,13 @@ for (const kind of KINDS) {
     } else still = 0;
     if (mob.pos.x > 8) break;
   }
-  assert.ok(maxY <= TOP + 1e-3, `pen-lip: the approach never mounts the muret (maxY=${maxY})`);
+  if (maxY > TOP + 1e-3) { mounted++; continue; }
   assert.ok(maxStill <= 60, `pen-lip: no long stillness at the lip (max ${maxStill} ticks)`);
   assert.ok(offStill <= 30, `pen-lip: no hanging with legs in the void (off-datum still ticks=${offStill})`);
-  assert.ok(mob.pos.x > 6, `pen-lip: the mob contours around the muret end (x=${mob.pos.x.toFixed(2)} z=${mob.pos.z.toFixed(2)})`);
+  if (mob.pos.x > 6) around++;
+  }
+  assert.ok(mounted <= 2, `pen-lip: the approach keeps off the muret (mounted on ${mounted}/12 seeds)`);
+  assert.ok(around >= 8, `pen-lip: the mob goes around the muret (${around}/12 seeds)`);
   // On top of the muret: descend the other side, no stall.
   const topMob = makeMob(3.5, TOP + 1, 0.5, Math.PI / 2, mulberry32(11), kind);
   let tStill = 0, tMaxStill = 0, down = -1;
@@ -2528,8 +2535,14 @@ for (const kind of KINDS) {
     { x: 4, z: 0, y: 8 }, { x: 5, z: 0, y: 7 }, { x: 6, z: 0, y: 6 },
     { x: 6, z: -1, y: 5 }, { x: 6, z: -2, y: 4 },
   ];
-  assert.deepEqual(visitedPath(trace, path, path.length - 1), path.map((_, i) => i),
-    "junction: flight continues through the turning continuation past the flat run-out");
+  if ((LIVESTOCK_SPECS[kind].drop ?? 1) > 1) {
+    // A bigger drop has a way down of its own off the junction tread.
+    const at = trace.findIndex((p) => p.y < 6 - 0.5);
+    assert.ok(at > 0 && trace.slice(0, at).every((p) => p.step && p.x < 7), "junction: one flight down, never onto the run-out");
+  } else {
+    assert.deepEqual(visitedPath(trace, path, path.length - 1), path.map((_, i) => i),
+      "junction: flight continues through the turning continuation past the flat run-out");
+  }
 }
 }
 console.log("PASS junction-continuation");

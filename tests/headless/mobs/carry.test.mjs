@@ -155,12 +155,11 @@ assert.equal(staysHullPinned(rider), false, "latch hands the frame to the hook")
     turn: { from: 0, t: 1, key: "k", anchor: P, pinch: true }, entryScanT: 1, entryCoolT: 1, entryCoolKey: "k",
     roam: { mode: "commit", step: true }, stepping: true,
     hop: P, hopCd: 1, liquid: P, nav: { plan: [] },
-    _detour: true, _turnAway: 1, _peerHold: true, _peerHoldAxis: 0, _peerHoldT: 1, _holdTurn: true,
     _plan: P, _planFree: 3, _planHold: P, _prevForce: P, _rebase: true,
-    _peerStall: 1, servoStall: 1, stuckT: 1, _escapeT: 1, _seekStall: 1,
-    _railFlipT: 1, _yieldHold: true, _grindCool: 1, _grindD: 1, _grindEp: 1, _grindPeer: P,
+    servoStall: 1, stuckT: 1, _escapeT: 1, _seekStall: 1,
+    _railFlipT: 1,
     _blast: P, _starRide: P, _adv: 1, lastX: 99, lastZ: 99, fallFrom: 99,
-    _prog: P, _progTgt: P, _progAge: 1, _progD: 1, _progBad: 1,
+    _prog: P,
     _liquidCapY: 5, _liquidConfined: true, _liquidRearmT: 1, _liqLastY: 1, _liquidQueued: true,
     stepTrail: [{ x: 0, z: 0, t: 0 }],
     _ledgeSeen: new Map([["k", { fails: 3 }]]), _visits: [P], _visitDist: 5,
@@ -170,10 +169,10 @@ assert.equal(staysHullPinned(rider), false, "latch hands the frame to the hook")
     _soakLegs: [P], _soakDwell: 1, _soakDwellExt: 1, _soakGone: "k", _soakFace: true, _soakFaceT: 1,
     _soakPivot: true, _soakPivotT: 1, _soakLeave: P, _soakSwapT: 1, _soakSwapRev: 9,
     _lipMissKey: "k",
-    _passT: 1, _passPeer: P, _passPreT: 1, _passPrePeer: P, _passSide: 1, _passAge: 1,
-    _passPreD: 1, _passHug: true, _passOver: 1, _passStill: 1, _passNull: 1,
-    _lineOff: 1, _lineOffAxis: 0, _passSettle: 1, _detachFor: P, _detachForAge: 1,
-    _courtesyPeer: P, _pushed: true, _transPrev: P, _transDecision: P,
+
+    _wayWait: P, _inWay: true, _wayFrom: P, _hang: P,
+    _lineOff: 1, _detachFor: P, _detachForAge: 1,
+    _transPrev: P, _transDecision: P,
   };
   const jrng = dirty.jrng, stepRng = dirty.stepRng;
   latchMob(dirty);
@@ -184,12 +183,11 @@ assert.equal(staysHullPinned(rider), false, "latch hands the frame to the hook")
     _onewide: null, passage: null, inPassage: false, oneWide: false, tunnelPass: false, wallFollow: false,
     entryScanT: 0, entryCoolT: 0, entryCoolKey: null,
     roam: null, stepping: false, hop: null, hopCd: 0, liquid: null, nav: null,
-    _detour: false, _turnAway: 0, _peerHold: false, _peerHoldAxis: null, _peerHoldT: 0, _holdTurn: false,
     _plan: null, _planFree: 0, _planHold: null, _prevForce: null, _rebase: false,
-    _peerStall: 0, servoStall: 0, stuckT: 0, _escapeT: 0, _seekStall: 0,
-    _railFlipT: 0, _yieldHold: false, _grindCool: 0, _grindD: 0, _grindEp: 0, _grindPeer: null,
+    servoStall: 0, stuckT: 0, _escapeT: 0, _seekStall: 0,
+    _railFlipT: 0,
     _blast: null, _starRide: null, _adv: 0, lastX: 1, lastZ: 3, fallFrom: 2,
-    _prog: null, _progTgt: null, _progAge: 0, _progD: 0, _progBad: 0,
+    _prog: null,
     _liquidCapY: null, _liquidConfined: false, _liquidRearmT: 0, _liqLastY: null, _liquidQueued: false,
     stepTrail: null, _visitDist: 0, _stagnant: false, _tinyPocket: false, _sameLevelPocket: false,
     _ledgeCands: null, _ledgeCell: null, _approachYaw: null, _seamLock: null, _seamLastCell: null, _seamLastPos: null, _seamTravel: 0, _lastDoorLand: null, _pendingLand: null,
@@ -197,10 +195,10 @@ assert.equal(staysHullPinned(rider), false, "latch hands the frame to the hook")
     _soakFace: false, _soakFaceT: 0, _soakPivot: false, _soakPivotT: 0, _soakLeave: null,
     _soakSwapT: 0, _soakSwapRev: null,
     _lipMissKey: null,
-    _passT: 0, _passPeer: null, _passPreT: 0, _passPrePeer: null, _passSide: 0, _passAge: 0,
-    _passPreD: 0, _passHug: false, _passOver: 0, _passStill: 0, _passNull: 0,
-    _lineOff: 0, _lineOffAxis: null, _passSettle: 0, _detachFor: null, _detachForAge: 0,
-    _courtesyPeer: null, _pushed: false, _transPrev: null, _transDecision: null,
+
+    _wayWait: null, _inWay: false, _wayFrom: null, _hang: null,
+    _lineOff: 0, _detachFor: null, _detachForAge: 0,
+    _transPrev: null, _transDecision: null,
   };
   for (const [field, want] of Object.entries(cleared)) {
     assert.equal(dirty[field], want, `inventory: ${field} cleared (got ${dirty[field]})`);
