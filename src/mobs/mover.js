@@ -13,6 +13,7 @@ import {
   onewideCrossingPeer, onewideOwns, onewideGhost, onewideRailAxis, onewideMeetingLive,
   seamPoint, seamLocked, lockSeamPoint,
 } from "./onewide.js";
+import { keepSide, peersInWay, stepShift, treadTaken } from "./crossing.js";
 import { FARM_WALK_DIVISOR } from "./livestock.js";
 import {
   PROBE_DIST, normYaw, yawDiff, stepVec, cellCenter, oppositeWind, snapCardinal, snapWind8, snap8,
@@ -287,13 +288,16 @@ function dockStep(mob, floating) {
 // slides onto it and hops. The step was judged by whoever committed to it
 // (stepedge.js); here it is only re-read, in case the world changed.
 const DOCK_LAT = 0.15; // side error allowed before a straight hop (m)
+const CROSS_LAT = 0.55; // the same while crossing: the hop itself changes side
 const DOCK_FACE = 0.15; // facing error allowed before any hop (rad)
-function stepDock(mob, dt, floating) {
+function stepDock(mob, dt, floating, peers) {
   const s = dockStep(mob, floating);
   if (!s || s.dy === 0 || !(isStepCommit(mob) || mob.nav || (mob.hopCd ?? 0) <= 0)) return;
   const dx = s.cell.x - s.lip.x, dz = s.cell.z - s.lip.z, len = Math.hypot(dx, dz);
   const ux = dx / len, uz = dz / len;
-  const ox = s.cell.x + 0.5 - mob.pos.x, oz = s.cell.z + 0.5 - mob.pos.z;
+  // Crossing someone: land on our own side of the tread (crossing.js).
+  const side = s.via ? null : stepShift(mob, s.cell);
+  const ox = s.cell.x + 0.5 + (side?.x ?? 0) - mob.pos.x, oz = s.cell.z + 0.5 + (side?.z ?? 0) - mob.pos.z;
   const reach = Math.max(len, len / 2 + noseReach(mob)) + 0.1;
   const along = ox * ux + oz * uz;
   // Held back just short of it (a neighbour ahead), it hops from there.
@@ -305,8 +309,8 @@ function stepDock(mob, dt, floating) {
   }
   // Side error against the step's axis, worked off from the approach on; a
   // diagonal is sorted out by the arc.
-  const lat = dx && dz ? 0 : ox * uz - oz * ux;
-  if (Math.abs(lat) > DOCK_LAT) {
+  const lat = dx && dz ? 0 : ox * uz - oz * ux, allow = mob._crossings ? CROSS_LAT : DOCK_LAT;
+  if (Math.abs(lat) > allow) {
     const st = Math.min(Math.abs(lat), (mob.speed ?? 1) * dt * 0.6) * Math.sign(lat);
     const nx = mob.pos.x + uz * st, nz = mob.pos.z - ux * st;
     if (!aabbIntersectsSolid(nx, mob.pos.y, nz, Math.max(0.05, mob.hw - WALL_ALLOW), mob.h)) { mob.pos.x = nx; mob.pos.z = nz; }
@@ -318,11 +322,14 @@ function stepDock(mob, dt, floating) {
   }
   const face = Math.atan2(ux, uz);
   mob.yawTarget = face;
-  if (Math.abs(normYaw(face - mob.yaw)) > DOCK_FACE || Math.abs(lat) > DOCK_LAT) {
+  if (Math.abs(normYaw(face - mob.yaw)) > DOCK_FACE || Math.abs(lat) > allow) {
     mob._dockFace = face;
     return;
   }
-  const hop = solveHop(mob, landingPose(mob, s.cell.x, s.cell.y, s.cell.z, ux, uz), s.via);
+  const land = landingPose(mob, s.cell.x, s.cell.y, s.cell.z, ux, uz, side);
+  mob._treadWait = floating ? null : treadTaken(mob, land, ux, uz, peers);
+  if (mob._treadWait) { mob._dockFace = face; return; }
+  const hop = solveHop(mob, land, s.via);
   if (!latchHop(mob, hop)) return;
   mob.hop.stepClimb = true;
   mob._transPrev = null; mob._transDecision = null;
@@ -4644,6 +4651,10 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
     if (_top) clearTick();
     return;
   }
+  // A mob passed on the stairs (crossing.js) is no obstacle for this tick:
+  // every gate, veto and rule below reads the others only.
+  const inWay = peersInWay(mob, peers);
+  if (inWay !== peers) { peers = inWay; grid = null; }
   // Tick peers: the one peers channel for install paths deep in the
   // cascade (the stairs.js landing veto reads them off the mob),
   // stamped before any drive in the slice can install a step and
@@ -4903,9 +4914,21 @@ export function tickFarmMob(mob, dt, pickTarget, rand = mob.rand ?? Math.random,
   // at the first hold tick and closes with cooldown at the leave
   // (passageTick owns it; lane owners and entry commits are exempt).
   if (!frozen && !escaping && (supported || mob.passage)) passageTick(mob, dt, supported, floating, rand, pickTarget);
-  mob._dockFace = null;
+  mob._dockFace = null; mob._treadWait = null;
+  if (mob._crossings && !frozen && !mob.hop && supported) keepSide(mob, dt);
+  // A descent walks to its side of the tread below; a climb lands on it (dock).
+  // The target stays in its cell: the cell is what arrival and the dock read.
+  const flying = mob.nav?._flight != null && mob.roam?.nav === true;
+  if (isStepCommit(mob) || flying) {
+    const t = mob.roam.target, x = Math.floor(t.x), z = Math.floor(t.z);
+    const y = mob.roam.stepY ?? mob.nav?._flight?.march?.level ?? commitStanceCellY(mob);
+    const side = mob._crossings && !mob.roam.via ? stepShift(mob, { x, y, z }) : null;
+    const into = (c, v) => Math.max(c + 0.01, Math.min(c + 0.99, v));
+    if (isStepCommit(mob)) { t.x = x + 0.5; t.z = z + 0.5; }
+    if (side) { t.x = into(x, t.x + side.x); t.z = into(z, t.z + side.z); }
+  }
   if (!mob.hop && !frozen && !escaping && mob.roam?.nose == null && (supported || floating) && (mob.liquid == null || isStepCommit(mob))) {
-    stepDock(mob, dt, floating);
+    stepDock(mob, dt, floating, peers);
     // The hop owns the tick it leaves on: a drive on top of it would step the
     // body forward and the arc pull it back.
     if (mob.hop) return flyHop();

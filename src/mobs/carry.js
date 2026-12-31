@@ -118,7 +118,7 @@ export function resetMobMotion(mob) {
   mob.followCool = 0;
   mob.turnHold = 0;
   mob.noseTurn = null;
-  mob._onewide = null;
+  mob._onewide = null; mob._crossings = null; mob._treadWait = null;
   mob._passT = 0; mob._passPeer = null; mob._passPreT = 0; mob._passPrePeer = null;
   mob._passSide = 0; mob._passAge = 0; mob._passPreD = 0; mob._passHug = false;
   mob._passOver = 0; mob._passStill = 0; mob._passNull = 0;

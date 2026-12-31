@@ -243,10 +243,10 @@ function crossRun(arm, n, seed, seconds = 30) {
   } }, { seconds, seed });
 }
 for (const [arm, n] of [[1, 1], [1, 2], [1, 3], [1, 4], [2, 4]]) {
-  // Known junction limit: 3+ bodies on a 5-cell cross can lock for seconds
-  // (two bodies brushing AROUND the corner hold no meeting, so R9 never
-  // ghosts them apart): ~1 seed in 5. These seeds pin the free runs.
-  for (const seed of arm === 1 && n > 2 ? [4, 5, 6] : [1, 2, 3]) {
+  // Three and four bodies brush around the corner, past the one standing in
+  // the centre: every touching pair meets, so none locks (seeds 1, 3, 8, 13,
+  // 15 locked for up to 20 s before that rule).
+  for (const seed of arm === 1 && n > 2 ? [1, 3, 8, 13, 15] : [1, 2, 3]) {
     const r = crossRun(arm, n, seed);
     const tag = `cross${arm}-n${n}#${seed}`;
     assert.equal(r.stuck.count, 0, `${tag}: never stuck (${JSON.stringify(r.stuckEps[0] ?? null)})`);

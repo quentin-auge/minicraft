@@ -34,13 +34,14 @@
 // free roam/wander stays raw (see roam.js, mover.js).
 // Deterministic: fixed order, no rand stream. Headless-testable.
 import { prepareOnewide } from "./onewide.js";
+import { prepareCrossings, crossingPair, peersInWay, onStep } from "./crossing.js";
 import { normYaw, mobHeadsToCooledMouth } from "./corridor.js";
 import { segmentWalkable, commitStanceCellY } from "./step.js";
 import { passageCommit } from "./arbiter.js";
 import { queryMobGrid } from "./grid.js";
 import { worstPairPenAt, PREDICT_T, GATE_ALLOW, CROSS_BUDGET, mobRank } from "./mover.js";
 import { noseReach, peerYOverlap, mobVolumeY, STEP_VOL_CLEARANCE } from "./collide.js";
-import { stepBeforeTakeoff } from "./stairs.js";
+import { stepBeforeTakeoff, mayDropStep } from "./stairs.js";
 import { worldRevision } from "../core/store.js";
 
 // Trajectory sampling: every quarter second out to the prediction
@@ -525,7 +526,7 @@ function trajHitTime(mob, heading, effSpeed, reservations, grid = null, trajGrid
       const near = queryMobGrid(grid, s.x, s.z, 3.0, _trajLive);
       for (let k = 0; k < near.length; k++) {
         const other = near[k];
-        if (other === mob || !other.alive) continue;
+        if (other === mob || !other.alive || crossingPair(mob, other)) continue;
         const entry = reservations.get(other);
         if (entry && entry.traj) continue; // checked via its samples below
         const os = liveSample(other);
@@ -545,7 +546,7 @@ function trajHitTime(mob, heading, effSpeed, reservations, grid = null, trajGrid
         const tnear = queryMobGrid(tg, s.x, s.z, 3.0, _trajNear);
         for (let k = 0; k < tnear.length; k++) {
           const other = tnear[k];
-          if (other === mob || !other.alive) continue;
+          if (other === mob || !other.alive || crossingPair(mob, other)) continue;
           const entry = reservations.get(other);
           const os = entry && entry.traj
             ? entry.traj[Math.min(i, entry.traj.length - 1)]
@@ -564,7 +565,7 @@ function trajHitTime(mob, heading, effSpeed, reservations, grid = null, trajGrid
     for (let i = 0; i < traj.length && pairHit == null; i++) {
       const s = traj[i];
       for (const r of reservations.values()) {
-        if (r.mob === mob || !r.mob.alive) continue;
+        if (r.mob === mob || !r.mob.alive || crossingPair(mob, r.mob)) continue;
         const os = r.traj ? r.traj[Math.min(i, r.traj.length - 1)] : liveSample(r.mob);
         if (!volsOverlap(s, os)) continue;
         const o = poseLike(r.mob, os);
@@ -688,7 +689,7 @@ function yieldTrigger(cx, mob, intent, peers, hit) {
   }
   if (stepBeforeTakeoff(mob) && mob.roam?.smooth !== true && !mob.nav) {
     const t2 = threatPeerAhead(mob, intent, peers, hit);
-    if (t2 && !t2.lane && mobRank(t2) < 3) return t2;
+    if (t2 && !t2.lane && mobRank(t2) < 3 && mayDropStep(mob, t2)) return t2;
   }
   return null;
 }
@@ -726,6 +727,8 @@ function pathExiter(mob, intent, peers) {
     // my corridor — counting it aborted pen entries all day
     // (measured: crowd-pen part contacts 1 → 17).
     if (!(o._onewide || passageCommit(o) || o.roam?.step === true)) continue;
+    // On the stairs the two cross (crossing.js); only a mouth is waited at.
+    if (mob.roam?.entry !== true && (onStep(mob) || onStep(o))) continue;
     if (Math.abs(commitStanceCellY(o) - myLevel) > 1) continue;
     const ox = o.pos.x - mob.pos.x, oz = o.pos.z - mob.pos.z;
     const s = ox * ux + oz * uz;
@@ -996,7 +999,7 @@ function freePhase(cx, intent, hit) {
       return answer(intent, PLAN_SLOW, "detach");
     }
     if (!mob.lane && mob.roam?.entry === true) return answer(intent, PLAN_SLOW, "abort");
-    if (!mob.lane && stepBeforeTakeoff(mob)) return answer(awayFrom(mob, ex), 1, "abort");
+    if (!mob.lane && mayDropStep(mob, ex)) return answer(awayFrom(mob, ex), 1, "abort");
     if (!mob.lane && mob.nav) {
       const back = normYaw(intent + P);
       return answer(dodgeWalkable(mob, back) ? back : intent, PLAN_SLOW);
@@ -1179,7 +1182,7 @@ function engagePhase(cx, intent, hit) {
     if (trigger && mob.roam?.smooth !== true && !mob.nav) {
       if (mob.lane) {
         if (cx.dealDetach(intent, hit, 1)) return true;
-      } else if (stepBeforeTakeoff(mob)) {
+      } else if (mayDropStep(mob, trigger)) {
         const deal = dealDodge(mob, intent, peers, hit, 1, reservations, grid, trajGrids);
         cx.place(deal ? deal.h : awayFrom(mob, trigger), deal?.slow ?? 1);
         (mob._plan ??= { heading: mob.yaw, slow: 1, forced: false }).abort = true;
@@ -1238,6 +1241,7 @@ function engagePhase(cx, intent, hit) {
 // every planned mob (null = no override); detach/abort ride on the plan
 // object and are consumed by the mover this same tick.
 export function planGroup(peers, dt, grid = null) {
+  prepareCrossings(peers, dt);
   prepareOnewide(peers, dt);
   const reservations = new Map();
   // Room cache for the place rule: keyed by stance cell, level,
@@ -1337,7 +1341,8 @@ export function planGroup(peers, dt, grid = null) {
       return true;
     };
     // Per-tick rule context for the explicit phases below.
-    const cx = { mob, peers, grid, reservations, trajGrids, dt, place, tryYield, bridgeFree, holdLine, dealDetach, roomOf };
+    // A mob being crossed (crossing.js) is no threat: no dodge, abort, retreat.
+    const cx = { mob, peers: peersInWay(mob, peers, crossingPair), grid, reservations, trajGrids, dt, place, tryYield, bridgeFree, holdLine, dealDetach, roomOf };
     // Rule order is the behavior: the latched hold first, then the free
     // or engaged phase on the original line when the hold declines.
     if (mob._planHold) {

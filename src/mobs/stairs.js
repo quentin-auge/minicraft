@@ -1248,6 +1248,15 @@ export function stepBeforeTakeoff(mob) {
     commitStanceCellY(mob) !== mob.roam.stepY;
 }
 
+// May the mob drop its step because `o` is in the way? Only with ground to
+// dodge on, and never for one going the same way: on a staircase it waits for
+// the tread (crossing.js) instead of turning back.
+export function mayDropStep(mob, o) {
+  if (!stepBeforeTakeoff(mob) || Math.cos(normYaw(o.yaw - mob.roam.stepYaw)) > 0.5) return false;
+  const L = commitStanceCellY(mob), tread = standingCell(mob, L);
+  return tread != null && DIRS8.some(([dx, dz]) => walksOnFlat(mob, tread.x, tread.z, dx, dz, L));
+}
+
 // Drive lock for a stair segment already owned by a commit: a step
 // commit, a plan's stair segment (`diag`) or its wait at a corner (`cross`).
 // Drive only — the label, colour and chaining stay with isStepCommit,

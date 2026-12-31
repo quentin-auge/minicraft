@@ -6,6 +6,7 @@
 import { worstPairPenAt, PASS_BUDGET, peerYOverlap } from "./collide.js";
 import { mobXZLimit } from "../world/level.js";
 import { onewideGhost, onewideOwns, onewidePoseOk } from "./onewide.js";
+import { stepPassing } from "./crossing.js";
 import { buildMobGrid, queryMobGrid } from "./grid.js";
 import { normYaw } from "./corridor.js";
 import {
@@ -153,8 +154,9 @@ export function separateFarmMobs(list, grid = null) {
           (!onewideOwns(a) ||
             (!sweepingOffLane(a) && !sweepingOffLane(b) &&
               onewidePoseOk(a, a.pos.x, a.pos.z, a.yaw, false, true) && onewidePoseOk(b, b.pos.x, b.pos.z, b.yaw, false, true)))) continue;
-        // R9: a ghosting 1-wide pair passes through: no push either.
-        if (onewideGhost(a, b)) continue;
+        // A pair passing through each other (R9 ghost, step crossing): no
+        // push either.
+        if (onewideGhost(a, b) || stepPassing(a, b)) continue;
         const w = worstPairPen(a, b, i, inner ? (idx.get(b) ?? 0) : i + 1 + k);
         if (!w || w.pen <= PUSH_T) continue;
         // Vertically disjoint bodies never intersect in 3D (a climber

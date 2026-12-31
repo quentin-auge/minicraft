@@ -16,7 +16,7 @@
 //   R2 members   every eligible mob standing on a 1-wide cell, any count.
 //   R3 pair path the polyline a meeting is measured on (the closed rail, or
 //                the shortest 1-wide path between the two cells, extended).
-//   R4 meeting   rail neighbours share one meeting: opposed / closing /
+//   R4 meeting   rail neighbours, and any pair touching on it, share one meeting: opposed / closing /
 //                swapped / jam signals, open before the noses touch, held
 //                until the bodies clear.
 //   R5 crossing  an opposed meeting sidesteps, every mob on the same
@@ -40,6 +40,7 @@ import {
   worstPairPenAt, noseReach, SEP_GAP, CROSS_BUDGET, PASS_OFF, PASS_BUDGET, WALL_ALLOW,
   PART_CORE, partRadius, peerYOverlap,
 } from "./collide.js";
+import { ONEWIDE_SIDE, GHOST_T, stepPassing } from "./crossing.js";
 
 const NEIGHBOURS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 const DIAG_NEIGHBOURS = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
@@ -48,8 +49,7 @@ const _curParts = new Array(9).fill(0);
 const CONTACT_PEN = 0.03;
 const CLEAR_PEN = 0.02;
 const JAM_TIME = 0.1;
-// R5: the one lane-relative side every crossing mob takes.
-export const ONEWIDE_SIDE = 1;
+export { ONEWIDE_SIDE, GHOST_T };
 // R8 tuning: a meeting whose rail gap moves less than YIELD_EPS over
 // YIELD_T without swapping is a deadlock; the yield walks back YIELD_BACK
 // metres (or until the meeting clears) and gives up after YIELD_MAX_T. A
@@ -62,7 +62,6 @@ export const YIELD_MAX_T = 3.0;
 export const YIELD_STUCK_T = 0.6;
 export const YIELD_FAIL_T = 1.5;
 // R9: a touching pair with no gap progress for GHOST_T passes through.
-export const GHOST_T = 0.3;
 export const GHOST_RETRY_T = 0.1;
 export const GHOST_MEMORY_T = 2.0;
 // R3: pair paths only form between members this close (centre distance).
@@ -473,6 +472,12 @@ function memberCellOf(mob, cells, wasMember) {
   }
   return best;
 }
+// Do the two bodies touch where they stand?
+function touching(a, b) {
+  return (worstPairPenAt(a.pos.x, a.pos.z, Math.sin(a.yaw), Math.cos(a.yaw),
+    a.hw, a.nose, a.tail, b, 0, 1)?.pen ?? 0) > CONTACT_PEN;
+}
+
 // One tick of the rules, before any mob moves (forecast.js calls it).
 export function prepareOnewide(peers, dt) {
   const previous = new Map(peers.map(m => [m, m._onewide]));
@@ -518,6 +523,7 @@ export function prepareOnewide(peers, dt) {
   for (let i = 0; i < members.length; i++) for (let j = i + 1; j < members.length; j++) {
     const a0 = members[i], b0 = members[j];
     if (Math.abs(a0.pos.y - b0.pos.y) > 0.5) continue;
+    if (stepPassing(a0, b0)) continue; // a crossing on steps (crossing.js)
     if (distance(a0.pos, b0.pos) > PAIR_RANGE) continue;
     const [a, b] = idOf(a0) < idOf(b0) ? [a0, b0] : [b0, a0];
     const old = previous.get(a)?.meetings.get(b) ?? null;
@@ -535,7 +541,8 @@ export function prepareOnewide(peers, dt) {
     pairs.push({ a, b, path, sameRail, old });
   }
   // Neighbours only (R3): no third occupant projects strictly between the
-  // pair on its path. Live meetings survive until they clear (the order
+  // pair on its path — unless they touch (around a junction's corner, past
+  // the body standing in it): a contact outside the rules never lets go. Live meetings survive until they clear (the order
   // flickers at the swap, where the squeeze is deepest).
   for (const p of pairs) {
     const qa = nearestOnPath(p.a, p.path).q, qb = nearestOnPath(p.b, p.path).q;
@@ -548,7 +555,7 @@ export function prepareOnewide(peers, dt) {
     }
   }
   for (const p of pairs) {
-    if (p.blockedBetween && !p.old?.active) continue;
+    if (p.blockedBetween && !p.old?.active && !touching(p.a, p.b)) continue;
     const meeting = updateMeeting(p, dt);
     p.a._onewide.meetings.set(p.b, meeting);
     p.b._onewide.meetings.set(p.a, meeting);

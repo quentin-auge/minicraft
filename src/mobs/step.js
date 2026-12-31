@@ -905,9 +905,11 @@ function hopPose(hp, t) {
 // Where the body stands on a landing cell (feet level y) reached along the
 // unit direction (ux, uz): the centre, or — when a riser right behind the
 // tread would swallow the snout — pulled back until the nose rests against
-// it. The feet never leave the cell, so support and stance hold.
-export function landingPose(mob, cx, y, cz, ux, uz) {
-  const x = cx + 0.5, z = cz + 0.5, reach = 0.49 / Math.max(Math.abs(ux), Math.abs(uz), 1e-9);
+// it. The feet never leave the cell, so support and stance hold. `side` moves
+// the whole line aside (a crossing, crossing.js).
+export function landingPose(mob, cx, y, cz, ux, uz, side = null) {
+  const sx = side?.x ?? 0, sz = side?.z ?? 0, x = cx + 0.5 + sx, z = cz + 0.5 + sz;
+  const reach = Math.min(...[[ux, sx], [uz, sz]].map(([u, s]) => (Math.abs(u) > 1e-9 ? (0.49 + s * Math.sign(u)) / Math.abs(u) : Infinity)));
   const along = mob.nose?.along ?? 0, r = Math.max(0.05, (mob.nose?.r ?? mob.hw) - HOP_GRAZE);
   for (let back = 0; back < reach; back += 0.05) {
     const px = x - ux * back, pz = z - uz * back;

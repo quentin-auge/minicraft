@@ -19,6 +19,7 @@ import { worstPairPenAt, SEP_GAP, peerYOverlap } from "../../../../src/mobs/coll
 import { mobMode } from "../../../../src/mobs/modes.js";
 import { isStepCommit, stepBeforeTakeoff } from "../../../../src/mobs/stairs.js";
 import { onewideGhost } from "../../../../src/mobs/onewide.js";
+import { stepPassing } from "../../../../src/mobs/crossing.js";
 
 // Every eligible kind (the shared KINDS roster, tests/headless/mobs/kinds.mjs)
 // gets the harness stub registration (capabilities only — makeFarmMob
@@ -373,9 +374,9 @@ export function auditTick(audit, hooks = null) {
       if (!w) continue;
       const c = parts[0] - SEP_GAP;
       if (c > core) { core = c; coreMode = `${mobMode(a)}/${mobMode(b)}`; }
-      // Outside a 1-wide ghost pass (R9: a stuck pair passing through on
+      // Outside a pass (R9 ghost, a crossing on steps: through each other on
       // purpose), cores must never merge.
-      if (!onewideGhost(a, b)) solid = Math.max(solid, c);
+      if (!onewideGhost(a, b) && !stepPassing(a, b)) solid = Math.max(solid, c);
       part = Math.max(part, w.pen - SEP_GAP);
       // Partial brushes per mode pair (pair-ticks, unlike the max-only
       // partTicks): who actually brushes whom, yellow included.

@@ -16,6 +16,7 @@ import {
   FARM_WALK, PICK_COMFORT,
   tickFarmMob, separateFarmMobs, mobBlockedAt, applyLegPose,
 } from "./mover.js";
+import { passesFar } from "./crossing.js";
 import { planGroup } from "./forecast.js";
 import { flushDynamicNavs, clearNav } from "./nav.js";
 import { releaseSoakToPending } from "./soak.js";
@@ -1057,7 +1058,8 @@ function driftTick(mob, dt, rand, peers = null, grid = null) {
   const stepLen = Math.min(mob.speed * dt, dist);
   const mainNx = mob.pos.x + (dx / dist) * stepLen, mainNz = mob.pos.z + (dz / dist) * stepLen;
   const peerBlocked = (x, z) => peers != null &&
-    mobBlockedAt(mob, x, z, mob.pos.y, peers, 0, grid);
+    mobBlockedAt(mob, x, z, mob.pos.y, peers, 0, grid) &&
+    mobBlockedAt(mob, x, z, mob.pos.y, peers.filter((o) => !passesFar(mob, o)), 0);
   const trySpot = (x, z) => (peerBlocked(x, z) ? null : liteSpotAt(mob, x, z));
   // Detour heading (sidestep in progress): keep sliding along it until
   // the main line clears — re-deciding from scratch every tick would
