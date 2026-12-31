@@ -5,7 +5,7 @@
 //    neighborEdges from every discovered stance) and a free graph whose
 //    edges are the executor's own drive primitives — swept makeStepOk
 //    (dry, legacy-float and liquid-regime branches, nose/body/soft
-//    variants), the step commit's stairDiagonal + scan, the shore hop,
+//    variants), the one step rule (stepedge.js) + scan, the shore hop,
 //    and the liquid entry probe. Assert the REACHABLE CELL SETS are
 //    identical from every start stance (edge granularity may differ —
 //    diagonal shortcuts vs axis-separated walks — reachability may not).
@@ -21,12 +21,13 @@ import { STONE, WATER, isLiquid } from "../../../src/core/blocks.js";
 import { resetWorld, setDimension, setBlock, getBlock } from "../../../src/core/store.js";
 import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { FARM_WALK, tickFarmMob } from "../../../src/mobs/mover.js";
-import { neighborEdges, DIRS8 } from "../../../src/mobs/moves.js";
+import { neighborEdges } from "../../../src/mobs/moves.js";
+import { DIRS8, stancesInto } from "../../../src/mobs/stepedge.js";
 import { makeStepOk, shoreExitTarget, groundBelow, NO_EXPIRY, diagSweepSupportOk } from "../../../src/mobs/step.js";
 import { planGroup } from "../../../src/mobs/forecast.js";
 import { buildMobGrid } from "../../../src/mobs/grid.js";
 import { liquidEntryProbe } from "../../../src/mobs/liquidcolumn.js";
-import { scanStepAll, stairDiagonal } from "../../../src/mobs/stairs.js";
+import { scanStepAll } from "../../../src/mobs/stairs.js";
 import { planPath, assignNav } from "../../../src/mobs/nav.js";
 import { strideTarget } from "../../../src/mobs/step.js";
 import { createTarget } from "../../../src/mobs/targets.js";
@@ -160,7 +161,7 @@ function freeAccepts(from, tx, tz) {
   // acceptance here, exactly as the lane gates it.
   if (dx && dz) {
     const lvl = from.wet ? Math.round(from.surface) - 1 : Math.round(from.y);
-    if (stairDiagonal(fresh(false), from.x, from.z, dx, dz, lvl)) return true;
+    if (stancesInto(fresh(false), { x: from.x, y: lvl, z: from.z }, from.x + dx, from.z + dz).some((s) => s.dy !== 0)) return true;
     if (!from.wet && diagSweepSupportOk(fresh(false), from.x, from.z, lvl, tx, tz)) return true;
   }
   // 3. The liquid-column entry probe (dry facing tall water / wet commit).
@@ -176,7 +177,7 @@ function freeAccepts(from, tx, tz) {
   // 5. The step scan (yellow commit candidates landing in the cell).
   {
     try {
-      if (scanStepAll(fresh(false), 3, Math.PI / 2, yaw, true).some((c) => c.cx === tx && c.cz === tz)) return true;
+      if (scanStepAll(fresh(false), 3, Math.PI / 2, yaw).some((c) => c.cx === tx && c.cz === tz)) return true;
     } catch { /* scan reads are total; a throw reads as refusal */ }
   }
   return false;
@@ -417,7 +418,8 @@ const scenes = [
       for (const [x, z, top] of [[0, 0, 2], [1, 0, 3], [2, 0, 2], [3, 0, 3], [4, 0, 2], [5, 0, 3], [6, 0, 2]])
         setBlock(x, top - 1, z, STONE);
     },
-    start: [0.5, 2, 0.5], block: { x: 6, y: 1, z: 0 }, goal: { x: 6, y: 2, z: 0 }, reachable: true,
+    // A 2-long body has no room at the bottom of a one-cell V.
+    start: [0.5, 2, 0.5], block: { x: 6, y: 1, z: 0 }, goal: { x: 6, y: 2, z: 0 }, reachable: specCircles(LIVESTOCK_SPECS[KIND]).box[0] === 1,
     waypoints: [[0, 2, 0], [1, 3, 0], [2, 2, 0], [3, 3, 0], [4, 2, 0], [5, 3, 0], [6, 2, 0]],
   },
   {
@@ -444,7 +446,8 @@ const scenes = [
       for (let x = 2; x <= 3; x++) for (let z = 0; z <= 1; z++) { setBlock(x, 0, z, STONE); setBlock(x, 1, z, STONE); }
       for (const [x, z, top] of [[4, 2, 3], [5, 3, 2], [6, 4, 3]]) setBlock(x, top - 1, z, STONE);
     },
-    start: [0.5, 2, 2.5], block: { x: 6, y: 2, z: 4 }, goal: { x: 6, y: 3, z: 4 }, reachable: true,
+    // Its low tread (5, 3) is a straight one-cell V: no room for 2 cells.
+    start: [0.5, 2, 2.5], block: { x: 6, y: 2, z: 4 }, goal: { x: 6, y: 3, z: 4 }, reachable: specCircles(LIVESTOCK_SPECS[KIND]).box[0] === 1,
   },
 ];
 

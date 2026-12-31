@@ -62,8 +62,8 @@ for (const kind of KINDS) {
       pig: [[5.0, 5.5, 0.84], [4.9, 6.3, 0.93], [5.2, 5.9, 0.90]],
       cow: [[5.0, 5.5, 0.84], [4.95, 6.2, 0.93], [5.0, 5.8, 0.90]],
       cat: [[5.3, 6.4, 0.84], [5.35, 6.5, 0.93], [5.3, 6.45, 0.90]],
-      // Wolf (reach 1.34): first passing x at the same z/yaw rows as pig.
-      wolf: [[4.75, 5.5, 0.84], [4.65, 6.2, 0.93], [4.7, 5.9, 0.90]],
+      // Wolf (reach 1.06): between pig and cow.
+      wolf: [[5.0, 5.5, 0.84], [4.95, 6.2, 0.93], [5.0, 5.8, 0.90]],
       // Villager (reach 0.65, hw 0.27): cat-like x rows, wider body.
       villager: [[5.2, 6.3, 0.93], [5.2, 6.4, 0.90], [5.2, 6.5, 0.93]],
       // Villager baby (reach 0.35, hw 0.16): closest approach of all.

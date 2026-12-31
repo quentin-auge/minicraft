@@ -13,13 +13,14 @@
 // genuinely continuing 1-wide corridor hands over to the rail.
 // Progress is one watchdog (R6, in the mover): no per-mode counters here.
 // Three-free: physics come from step.js, the gap scan from corridor.js.
+import { badStepInto } from "./stepedge.js";
 import {
   dirVec, stepVec, snapCardinal, snapWind8, normYaw, yawDiff, rayDist, PROBE_DIST, ENTRY_STALL_T,
   oppositeYaw, isTwoWideMouth, ENTRY_COOL_T, mobHeadsToCooledMouth, insideCooledMouth,
 } from "./corridor.js";
 import {
   makeStepOk, makeCellFree, makeCellSolid, turnTo, moveClamped, moveVector, driveToward, strideTarget,
-  dropLane, TURN_RATE, VIRTUAL_W, NO_EXPIRY, SPIN, descendOk, slideDeflect,
+  dropLane, TURN_RATE, SERVO_TURN, VIRTUAL_W, NO_EXPIRY, SPIN, descendOk, slideDeflect,
   segmentWalkable, aabbIntersectsSolid, mobFloatDrive, commitStanceCellY, datumFlatAt, groundStepOk, outerCornerPass,
   SOFT_NOSE_GRACE, lipGraze,
 } from "./step.js";
@@ -28,7 +29,7 @@ import { isLiquid } from "../core/blocks.js";
 import { getBlock } from "../core/store.js";
 import { onewidePeers, isOnewideSeamEdge, seamPoint, seamLocked } from "./onewide.js";
 import { WALL_ALLOW } from "./collide.js";
-import { offerLevelChange, chainStepCommit, updateStepVia, isStepCommit, driveLockedStair, noteLedgeFailure, STEP_STALL_T, VIA_LEAVE_DROP } from "./stairs.js";
+import { offerLevelChange, chainStepCommit, leaveTread, walkToNose, isStepCommit, driveLockedStair, noteLedgeFailure, STEP_STALL_T } from "./stairs.js";
 
 // Whether the followed face is liquid: touch rides latched on a water
 // edge break at the first corner instead of rounding it, so the corner
@@ -1018,18 +1019,12 @@ export function tryGuidedErect(mob, dt, supported, floating, rand = Math.random)
 export function roamStep(mob, dt, supported, floating, rand = Math.random, pickTarget, blocked = null, forceHeading = null, turnGate = null, latched = false) {
   if (mob.lane) return false;
   const r = mob.roam;
-  updateStepVia(mob);
   if (!latched) {
     const broken = r && r.mode && mob.target !== r.tgt;
     // A step commit arrives by proximity AND level: reaching the landing
     // cell's XZ while still standing on the takeoff lip is not an arrival
     // (the mob would chain mid-air off a scan from the wrong level).
-    // A corner commit lands on its landing: it arrives when it stands on
-    // the landing cell at the landing level (the crossing point is behind
-    // it by then).
-    const near = r && (r.land
-      ? Math.hypot(r.land.x - mob.pos.x, r.land.z - mob.pos.z) < ARRIVE_D + 0.35
-      : Math.hypot(r.target.x - mob.pos.x, r.target.z - mob.pos.z) < ARRIVE_D);
+    const near = r && Math.hypot(r.target.x - mob.pos.x, r.target.z - mob.pos.z) < ARRIVE_D;
     // A two-phase violet's approach leg never arrives here: entryTick
     // owns the handoff and only flips onto the slot once centered and
     // facing it — a plain arrival here would decide the commit away
@@ -1047,7 +1042,7 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
       // next drop/rise within ±90° or hand back to roam. No ballistic
       // special: mid-air stance never equals the landing cell, so falls and
       // pops keep flying their locked line until touchdown.
-      if (chainStepCommit(mob)) chained = true;
+      if (chainStepCommit(mob) || leaveTread(mob)) chained = true;
       else { mob.roam = null; mob.target = null; mob._hopConsumedT = 6; }
     }
     if (!chained && (!r || !r.mode || broken || arrived || expired || timedOut || !mob.target)) {
@@ -1092,16 +1087,13 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     // grinding to a halt on it — the body stays exact, so this never
     // squeezes through anything the body cannot fit. Every other commit
     // keeps the exact nose.
-    // A corner crossing additionally passes over the void it steps off
-    // into: that void is the way down, not a wall.
     // A planned stair segment (diag) drives in edge mode for its whole
     // run: the void corner between corner-touching treads is the way
     // down, not a wall — without it the stride gate refuses the exact
     // corner point tread-to-tread and the body stalls there until the
     // replan net fires (the bottom-block stutter). The landing fit
     // (scan/planner) already validated every tread ahead.
-    const edge = c.diag === true
-      || (c.via != null && mob.pos.y >= c.viaY - VIA_LEAVE_DROP);
+    const edge = c.diag === true;
     const base = makeStepOk(mob, supported, floating, mob.nose.along, mob.yaw, 0, shrink,
       isStepCommit(mob) || latched === true, edge, c.entry === true ? Math.max(SOFT_NOSE_GRACE, lipGraze(mob)) : null);
     const inner0 = blocked ? (nx, nz) => base(nx, nz) && !blocked(nx, nz) : base;
@@ -1137,15 +1129,22 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
       c.detour = false; c.align = false; c.stallT = 0; c.latchTried = false;
     }
   }
+  // A flight that ends on its tread: up to the obstacle first, nose against
+  // it, then around (leaveTread).
+  if (c.nose != null) {
+    if (walkToNose(mob, dt)) return true;
+    c.nose = null;
+  }
+  // At the foot of a step the dock (mover.js) owns the feet: only turn to
+  // its axis here, the hop leaves as soon as the body faces it.
+  if (mob._dockFace != null) {
+    driveToward(mob, dt, mob._dockFace, () => () => false, moveClamped, { turnOk: turnGate, rate: SERVO_TURN });
+    return true;
+  }
   let yawGoal;
   if (c.detour) {
     const [fax, faz] = dirVec(c.axis);
     yawGoal = Math.atan2(c.target.x - fax - mob.pos.x, c.target.z - faz - mob.pos.z);
-  } else if (mob._dockFace != null && ((isStepCommit(mob) && c.stepSign === 1) || mob.nav != null)) {
-    // Dock alignment wait (mover): face the hop's axis while the
-    // install gate waits on alignment — the flight-line aim below
-    // would hold the yaw a few degrees off the axis forever.
-    yawGoal = mob._dockFace;
   } else if (forceHeading != null && !c.smooth && !c.entry && !c.escape && !driveLockedStair(mob) && !(mob._turnAway > 0)) {
     // Group-plan override (forecast.js): the latched evasion heading wins
     // over the point re-aim for the tick. Entries never steer (slow-only):
@@ -1201,13 +1200,8 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
   // plan's stair diagonal/crossing (driveLockedStair): the staircase owns
   // the segment (stairs.js). A soak dwell pin never deflects either: it
   // faces the block dead-on and the blocked step clamps, so the mob stops instead of
-  // sliding along it. A nav commit inside the step-up dock never
-  // deflects either (_climbDock, set by the mover): slideDeflect probes
-  // the forced dock heading, refuses it at the riser, and re-aims along
-  // the free axis — flipping the pivot bearing every tick so the mob
-  // can never turn head-on for the hop.
-  if (!cornerCut && !c.entry && !driveLockedStair(mob) && !c.soak
-    && !(mob._climbDock && c.nav === true)) {
+  // sliding along it.
+  if (!cornerCut && !c.entry && !driveLockedStair(mob) && !c.soak) {
     yawGoal = slideDeflect(mob, dt, yawGoal, supported, floating);
   }
   // Startle turn: a turn-away maneuver snaps at quintuple rate — a
@@ -1255,7 +1249,7 @@ export function roamStep(mob, dt, supported, floating, rand = Math.random, pickT
     // pivot never sweeps the nose through a pen mate; aligning turns
     // never accrue the stall (turning is not stuck).
     mob.yawTarget = yawGoal;
-    const range = TURN_RATE * dt;
+    const range = (isStepCommit(mob) ? SERVO_TURN : TURN_RATE) * dt;
     const want = normYaw(mob.yawTarget - mob.yaw);
     let step = Math.max(-range, Math.min(range, want));
     if (step !== 0 && turnGate) {
@@ -1423,6 +1417,7 @@ export function wallQuitCommit(mob, heading, rand = Math.random, pickTarget) {
 
 function decide(mob, dt, supported, floating, rand = Math.random, pickTarget, blocked = null) {
   const prev = mob.roam;
+  if (!prev?.entry && leaveTread(mob)) return;
   mob.roam = null;
   // Ground first: the open heading is chosen below; a staircase is
   // taken only when it lies in that heading (or when no ground
@@ -1508,6 +1503,7 @@ export const SHORT_MIN = 0.5;
 const SHORT_MAX = 3.0;
 function shortStride(mob, supported, floating, first, blocked = null) {
   let best = null, bestD = SHORT_MIN;
+  const lvl = commitStanceCellY(mob);
   for (const h of [first, mob.yaw, ...WINDS8]) {
     if (h == null) continue;
     // Ground-validated run: the base step gate plus the datum-flat
@@ -1516,8 +1512,8 @@ function shortStride(mob, supported, floating, first, blocked = null) {
     // edge. One scoped exception: a NON-RAIL pose already off-datum
     // (footprint straddling a rim — void or lower tread past the edge,
     // the usual pose at a micro-platform rim) walks out on the base
-    // gate alone until the first datum-flat sample, then the datum
-    // clause re-engages — with the clause applied literally every run
+    // gate (and never into a step it does not fit) until the first
+    // datum-flat sample, then the datum clause re-engages — with the clause applied literally every run
     // measures zero from such a pose and the mob freezes at the edge
     // with no commit ever installed. Rail members (a live trench
     // cell, closed or open) keep the strict clause from the first
@@ -1531,7 +1527,7 @@ function shortStride(mob, supported, floating, first, blocked = null) {
       if (!walkOut) return datumFlatAt(mob, x, z);
       if (!flatSeen) {
         if (datumFlatAt(mob, x, z)) flatSeen = true;
-        return true;
+        return !badStepInto(mob, lvl, mob.pos.x, mob.pos.z, x, z);
       }
       return datumFlatAt(mob, x, z);
     };

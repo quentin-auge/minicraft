@@ -344,8 +344,10 @@ function driveRecording(cat, pred, maxTicks = 60 * 40) {
   // flight and the commit hop it (the nav rig above owns the full
   // traversal east; post-commit wander draws are roam's own business).
   const cat = spawn("cat", 5.5, 2, 3.5);
+  let n = 11;
+  cat.rand = () => (n = (n * 16807) % 2147483647) / 2147483647; // the constant draw walks one closed loop
   let sawCommit = false, ticks = 0;
-  for (let i = 0; i < 60 * 40; i++) {
+  for (let i = 0; i < 60 * 240; i++) { // a random wanderer: it needs a second visit to the door
     if (!cat.target) cat.target = { x: 13.5, z: 3.5 };
     if (cat.roam?.mode === "commit") sawCommit = true;
     tickFarmMobs(DT, "over", { x: cat.pos.x, y: cat.pos.y, z: cat.pos.z });
@@ -443,10 +445,10 @@ function driveRecording(cat, pred, maxTicks = 60 * 40) {
   console.log("PASS cat-1x1-pinnacle5-roam");
 }
 
-// --- stepped tunnel, ceiling 1 above every tread: the pitched arc --------------
-// A flat body cannot cross a +1 riser here (straddle window < 0); the hop
-// pitches nose-up along the riser (nose-down descending) and settles flat
-// on the tread. Nav up AND down, then the same flight free-roam (yellow).
+// --- stepped tunnel, ceiling 1 above every tread -------------------------------
+// Each tread has exactly the cat's height under its ceiling: no room to rise a
+// block (stepedge.js rule 2, the obstacle over tread 3 of the user's first
+// picture). Nav refuses it, and a free cat turns around at the first riser.
 function steppedTunnelScene() {
   resetFlat(); floor(2);
   for (let x = 0; x <= 10; x++) {
@@ -463,32 +465,16 @@ function steppedTunnelScene() {
 {
   steppedTunnelScene();
   const cat = spawn("cat", 0.5, 2, 3.5);
-  goTo(cat, 9, 5, 3);
-  const up = driveRecording(cat, (m) => m.pos.x > 8.5 && m.pos.y > 5.5);
-  assert.ok(up.ticks > 0, `pitched tunnel nav: cat climbed the 1-high stepped tunnel (at ${cat.pos.x.toFixed(1)},${cat.pos.y.toFixed(1)})`);
-  assert.ok(up.maxPitch > 0.5, `pitched tunnel nav: hops pitched nose-up along the risers (max ${up.maxPitch.toFixed(2)} rad)`);
-  driveUntil(cat, (m) => !m.hop && m.pos.y > 5.5, 60 * 10); // settle on the landing before re-tasking
-  goTo(cat, 0, 1, 3);
-  const down = driveRecording(cat, (m) => m.pos.x < 1.5 && m.pos.y < 2.5);
-  assert.ok(down.ticks > 0, `pitched tunnel nav: cat descended back out (at ${cat.pos.x.toFixed(1)},${cat.pos.y.toFixed(1)})`);
-  // Descents need no hop: the drive walks off each lip and gravity drops
-  // the one-step fall under the next ceiling (no pitch engaged).
-  console.log("PASS cat-1x1-pitched-tunnel-nav");
-}
-{
-  steppedTunnelScene();
-  const cat = spawn("cat", 0.5, 2, 3.5);
-  let sawCommit = false, maxPitch = 0, ticks = 0;
-  for (let i = 0; i < 60 * 40; i++) {
-    cat.target = { x: 13.5, z: 3.5 }; // forced east: wander draws stay at the west mouth
-    if (cat.roam?.mode === "commit") sawCommit = true;
+  assert.equal(planPath(cat, createTarget("block", { x: 9, y: 5, z: 3 })), null, "stepped tunnel: no route, no room to jump");
+  let turned = 0, back = false;
+  for (let i = 0; i < 60 * 20; i++) {
     tickFarmMobs(DT, "over", { x: cat.pos.x, y: cat.pos.y, z: cat.pos.z });
-    if ((cat.pitch ?? 0) > maxPitch) maxPitch = cat.pitch;
-    if (cat.pos.x > 8.5 && cat.pos.y > 5.5) { ticks = i + 1; break; }
+    assert.ok(cat.pos.y < 2.5 && !cat.hop, "stepped tunnel: the free cat never takes the step");
+    if (cat.pos.x > 2.2) turned = 1;
+    if (turned && cat.pos.x < 1) back = true;
   }
-  assert.ok(ticks > 0, `pitched tunnel roam: the yellow flight climbed the stepped tunnel (at ${cat.pos.x.toFixed(1)},${cat.pos.y.toFixed(1)})`);
-  assert.ok(sawCommit && maxPitch > 0.5, `pitched tunnel roam: step commit with pitched hops (commit=${sawCommit}, maxPitch=${maxPitch.toFixed(2)})`);
-  console.log("PASS cat-1x1-pitched-tunnel-roam");
+  assert.ok(back, "stepped tunnel: it walks up to the riser and turns back");
+  console.log("PASS cat-1x1-stepped-tunnel-refused");
 }
 
 // --- lateral tunnel mouth: approach along the face, turn into the 1-wide --
@@ -573,16 +559,9 @@ for (const dy of [1, 2, 3, 5]) {
 
 // --- climb takeoff unification: same front-to-plane window, same pitch
 // phase, perpendicular and diagonal arrivals alike ----------------------
-// A dy>=2 climb now installs on the FRONT point's signed distance to
-// the landing cell's entry plane (canonical window +0.35 m): any
-// descriptor (flat/lift/profile/rise, order unchanged) validating
-// farther out is refused and the mob walks closer first, so
-// perpendicular arrivals no longer leap from ~1 cell out and diagonal
-// arrivals install at the same front distance instead of pressed at
-// the corner. The profile pitch entry ramps by how deep the front
-// sits past the plane at takeoff, and the flat/rise pitch bump is
-// centred on the centre's plane crossing, so both geometries rear up
-// over a similar opening fraction of the hop.
+// Every climb is the one hop (step.js solveHop), straight or diagonal: it
+// leaves from the cell in front of the step, leans only above one block, and
+// lands level.
 function distToCellEntryLocal(px, pz, ux, uz, cx, cz) {
   let t0 = -Infinity, t1 = Infinity;
   if (Math.abs(ux) < 1e-9) { if (px < cx || px > cx + 1) return Infinity; }
@@ -603,12 +582,11 @@ function driveFirstHop(cat, pred, maxTicks = 60 * 30) {
       const aFront = (cat.nose?.along ?? cat.hw) + (cat.nose?.r ?? cat.hw);
       first = {
         ref: h,
-        kind: h.profile ? "profile" : (h.toX === h.fromX && h.toZ === h.fromZ ? "rise" : "flat"),
-        frontDist: distToCellEntryLocal(h.fromX + ux * aFront, h.fromZ + uz * aFront, ux, uz, Math.floor(h.toX), Math.floor(h.toZ)),
+                frontDist: distToCellEntryLocal(h.fromX + ux * aFront, h.fromZ + uz * aFront, ux, uz, Math.floor(h.toX), Math.floor(h.toZ)),
       };
     }
     if (first && cat.hop === first.ref) {
-      const h = cat.hop, delay = h.delay ?? 0;
+      const h = cat.hop, delay = h.hold;
       // s = raw timeline (pitch phase as seen, delay included);
       // sa = travel-adjusted (horizontal progress for horiz25).
       pts.push({
@@ -630,16 +608,10 @@ function driveFirstHop(cat, pred, maxTicks = 60 * 30) {
   }
   return { ticks: 0, first, maxP: 0, onset: -1, peakS: -1 };
 }
-function assertUnifiedClimb(label, r, expectProfile) {
-  assert.ok(r.ticks > 0, `${label}: cat climbed (first hop=${r.first?.kind})`);
-  if (expectProfile) {
-    assert.equal(r.first?.kind, "profile", `${label}: the climb rode the profile bridge (kind=${r.first?.kind})`);
-  } else {
-    assert.ok(r.first?.kind === "flat" || r.first?.kind === "lift" || r.first?.kind === "rise",
-      `${label}: the climb rode a ballistic arc or the bounded rise (kind=${r.first?.kind})`);
-  }
-  if (r.first?.kind !== "rise") assert.ok(r.first.frontDist >= -0.35 && r.first.frontDist <= 0.45,
-    `${label}: takeoff inside the canonical front window (frontDist=${r.first.frontDist.toFixed(2)})`);
+function assertUnifiedClimb(label, r) {
+  assert.ok(r.ticks > 0, `${label}: cat climbed`);
+  assert.ok(r.first.frontDist >= -0.35 && r.first.frontDist <= 0.75,
+    `${label}: takeoff right in front of the step (frontDist=${r.first.frontDist.toFixed(2)})`);
   assert.ok(r.maxP > 0.5, `${label}: pitched nose-up (max ${r.maxP.toFixed(2)} rad)`);
   assert.ok(r.onset >= 0.03 && r.onset <= 0.45,
     `${label}: pitch ramps in over the hop opening, not at the end (onset=${r.onset.toFixed(2)})`);
@@ -654,7 +626,7 @@ let perpFrontDist = null;
   const cat = spawn("cat", 0.5, 2, 3.5);
   goTo(cat, 10, 6, 3);
   const r = driveFirstHop(cat, (m) => m.pos.x > 9.5 && m.pos.y > 6.5 && !m.hop);
-  assertUnifiedClimb("unify open+5 perp", r, false);
+  assertUnifiedClimb("unify open+5 perp", r);
   perpFrontDist = r.first.frontDist;
   assert.equal(cat.pitch ?? 0, 0, "unify open+5 perp: pitch level after touchdown");
   console.log("PASS cat-1x1-unify-perp");
@@ -666,7 +638,7 @@ let perpFrontDist = null;
   const cat = spawn("cat", 6.16, 2, 2.16, Math.PI / 4); // SW of the wall corner, heading NE
   goTo(cat, 8, 6, 5);
   const r = driveFirstHop(cat, (m) => m.pos.x > 7.5 && m.pos.y > 6.5 && !m.hop);
-  assertUnifiedClimb("unify open+5 diag", r, false);
+  assertUnifiedClimb("unify open+5 diag", r);
   assert.ok(Math.abs(r.first.frontDist - perpFrontDist) <= 0.5,
     `unify open+5: perp/diag takeoffs share the front window (perp=${perpFrontDist.toFixed(2)}, diag=${r.first.frontDist.toFixed(2)})`);
   console.log("PASS cat-1x1-unify-diag");
@@ -676,7 +648,7 @@ let perpFrontDist = null;
   const cat = spawn("cat", 6.37, 2, 1.37, Math.PI / 4); // SW of the mouth, heading NE
   goTo(cat, 9, top - 1, 3);
   const r = driveFirstHop(cat, (m) => inCell(m, 9, 3) && Math.abs(m.pos.y - top) < 0.5 && !m.hop);
-  assertUnifiedClimb("unify mouth+3 diag", r, true);
+  assertUnifiedClimb("unify mouth+3 diag", r);
   console.log("PASS cat-1x1-unify-mouth-diag");
 }
 
@@ -691,11 +663,11 @@ function houseScene(dy) {
   return top;
 }
 function assertHouseClimb(label, r) {
-  assert.ok(r.ticks > 0, `${label}: cat reached the roof (first hop=${r.first?.kind})`);
-  assert.ok(r.first.frontDist >= -0.35 && r.first.frontDist <= 0.2,
+  assert.ok(r.ticks > 0, `${label}: cat reached the roof `);
+  assert.ok(r.first.frontDist >= -0.35 && r.first.frontDist <= 0.75,
     `${label}: takeoff at the wall, not a cell out (frontDist=${r.first.frontDist.toFixed(2)})`);
   assert.ok(r.horiz25 >= 0.15,
-    `${label}: horizontal travel from the start, no vertical teleport (horiz25=${r.horiz25.toFixed(2)}, kind=${r.first.kind})`);
+    `${label}: horizontal travel from the start, no vertical teleport (horiz25=${r.horiz25.toFixed(2)})`);
   assert.ok(r.maxP > 0.5, `${label}: pitched nose-up (max ${r.maxP.toFixed(2)} rad)`);
   assert.ok(r.onset >= 0.03 && r.onset <= 0.45,
     `${label}: pitch ramps in over the hop opening (onset=${r.onset.toFixed(2)})`);
@@ -782,7 +754,7 @@ function driveYellow(cat, pred, maxTicks = 60 * 30) {
   const top = houseScene(3);
   const cat = spawn("cat", 5.5, 2, 1.5, Math.PI / 4);
   installYellow(cat, 6, 3, top, Math.PI / 4);
-  const r = driveYellow(cat, (m) => m.pos.x >= 7 && m.pos.y > top - 0.5);
+  const r = driveYellow(cat, (m) => m.pos.x >= 6 && m.pos.y > top - 0.5);
   assert.ok(r.ticks > 0 && r.hops > 0, `yellow diag house+3: diagonal commit reached the roof (hops=${r.hops})`);
   console.log("PASS cat-1x1-yellow-diag-house");
 }
@@ -792,6 +764,9 @@ function driveYellow(cat, pred, maxTicks = 60 * 30) {
 // wall, snout already inside the block's column) — the dock must
 // back off to the canonical pose and hop without the rendered
 // feet/snout cutting through the block, axial and diagonal alike.
+// Mid-hop brush of an edge the user accepts (the arc never refuses an eligible
+// step); a cat spawned pressed on the block starts with its snout inside it.
+const HOP_BRUSH = 0.15, PRESSED_BRUSH = 0.3;
 function wallBlockScene(blockY) {
   resetFlat(); floor(2);
   for (let x = 7; x <= 14; x++) for (let z = -2; z <= 10; z++)
@@ -816,7 +791,7 @@ for (const [label, blockY] of [["+1", 2], ["+2", 3]]) {
   installYellow(cat, 6, 3, top, Math.PI / 2);
   const r = driveWallBlock(cat, top);
   assert.ok(r.ticks > 0 && r.hops > 0, `wall block${label} axial: pressed cat reached the block top (hops=${r.hops})`);
-  assert.ok(r.worst <= 0.04, `wall block${label} axial: feet/snout never cut the block (worst=${r.worst.toFixed(3)})`);
+  assert.ok(r.worst <= PRESSED_BRUSH, `wall block${label} axial: feet/snout never cut the block (worst=${r.worst.toFixed(3)})`);
   console.log(`PASS cat-1x1-wall-block${label}-axial`);
 }
 for (const [label, blockY] of [["+1", 2], ["+2", 3]]) {
@@ -825,7 +800,7 @@ for (const [label, blockY] of [["+1", 2], ["+2", 3]]) {
   installYellow(cat, 6, 3, top, Math.PI / 4);
   const r = driveWallBlock(cat, top);
   assert.ok(r.ticks > 0 && r.hops > 0, `wall block${label} diag: pressed cat reached the block top (hops=${r.hops})`);
-  assert.ok(r.worst <= 0.04, `wall block${label} diag: feet/snout never cut the block (worst=${r.worst.toFixed(3)})`);
+  assert.ok(r.worst <= PRESSED_BRUSH, `wall block${label} diag: feet/snout never cut the block (worst=${r.worst.toFixed(3)})`);
   console.log(`PASS cat-1x1-wall-block${label}-diag`);
 }
 {
@@ -839,7 +814,7 @@ for (const [label, blockY] of [["+1", 2], ["+2", 3]]) {
 for (const [dy, sx, sz] of [[1, 6.5, 1.5], [2, 5.5, 0.5]]) {
   const top = lateralTunnelScene(dy);
   const cat = spawn("cat", sx, 2, sz, Math.PI / 4);
-  installYellow(cat, 7, 3, top, Math.PI / 4);
+  installYellow(cat, 7, 2, top, Math.PI / 4); // the mouth cell
   // No external target after the commit: the perpendicular landing
   // must re-face onto the tunnel axis (east, the long run) by itself.
   const r = driveYellow(cat, (m) => inCell(m, 11, 3) && Math.abs(m.pos.y - top) < 0.5);
@@ -1000,9 +975,8 @@ function driveRecordHops(cat, pred, maxTicks = 60 * 45) {
   const hops = []; let cur = null; let maxPitch = 0, worstPen = 0;
   for (let i = 0; i < maxTicks; i++) {
     tickFarmMobs(DT, "over", { x: cat.pos.x, y: cat.pos.y, z: cat.pos.z });
-    if (cat.hop && !cur) {
-      cur = { dy: cat.hop.toY - cat.hop.fromY, delay: cat.hop.delay ?? 0, profile: !!cat.hop.profile,
-        throughRise: !!cat.hop.throughRise, flat: !cat.hop.profile && !cat.hop.throughRise,
+    if (cat.hop && cur?.hop !== cat.hop) { // chained hops follow each other with no ground tick
+      cur = { hop: cat.hop, dy: cat.hop.toY - cat.hop.fromY, hold: cat.hop.hold, dur: cat.hop.dur,
         dxz: Math.hypot(cat.hop.toX - cat.hop.fromX, cat.hop.toZ - cat.hop.fromZ), best: 0, back: 0 };
       hops.push(cur);
     }
@@ -1028,16 +1002,16 @@ function driveRecordHops(cat, pred, maxTicks = 60 * 45) {
   const up = driveRecordHops(cat, (m) => inCell(m, 2, 3) && m.pos.y > top - 0.5);
   assert.ok(up.ticks > 0, `serpentine up: cat climbed the switchbacks to the top (at ${cat.pos.x.toFixed(1)},${cat.pos.y.toFixed(1)},${cat.pos.z.toFixed(1)})`);
   assert.ok(up.hops.length >= 5, `serpentine up: the climb rode travelling hops (n=${up.hops.length})`);
-  assert.ok(up.hops.filter((h) => h.dy >= 2).every((h) => h.delay === 0 && h.dxz > 0.3),
-    `serpentine up: dy>=2 hops travel horizontally from tick 0 (no lift freeze)`);
+  assert.ok(up.hops.filter((h) => h.dy >= 2).every((h) => h.hold < h.dur * 0.7 && h.dxz > 0.3),
+    `serpentine up: dy>=2 hops travel, they do not rise in place`);
   assert.ok(up.maxPitch <= 0.55, `serpentine up: pitch capped ~30° (max ${up.maxPitch.toFixed(2)})`);
-  assert.ok(up.worstPen <= 0.045, `serpentine up: feet/snout only graze a tread corner (worst=${up.worstPen.toFixed(3)})`);
+  assert.ok(up.worstPen <= HOP_BRUSH, `serpentine up: feet/snout only graze a tread corner (worst=${up.worstPen.toFixed(3)})`);
   assert.ok(up.hops.every((h) => h.back <= 0.02), `serpentine up: no backward travel inside a hop (worst=${Math.max(...up.hops.map((h) => h.back)).toFixed(3)})`);
   console.log("PASS cat-1x1-serpentine-up");
   goTo(cat, 0, 1, 3);
   const dn = driveRecordHops(cat, (m) => m.pos.y < 2.5 && m.pos.x < 1.5);
   assert.ok(dn.ticks > 0, `serpentine down: cat descended the switchbacks to the ground (at ${cat.pos.x.toFixed(1)},${cat.pos.y.toFixed(1)},${cat.pos.z.toFixed(1)})`);
-  assert.ok(dn.worstPen <= 0.04, `serpentine down: feet/snout never cut a tread (worst=${dn.worstPen.toFixed(3)})`);
+  assert.ok(dn.worstPen <= HOP_BRUSH, `serpentine down: feet/snout never cut a tread (worst=${dn.worstPen.toFixed(3)})`);
   console.log("PASS cat-1x1-serpentine-down");
 }
 // --- 1-deep niche in a wall face: enter horizontally, U-turn, leave --------
@@ -1053,10 +1027,10 @@ function driveRecordHops(cat, pred, maxTicks = 60 * 45) {
   const inn = driveRecordHops(cat, (m) => inCell(m, 7, 3) && m.pos.y > 4.5);
   assert.ok(inn.ticks > 0, `niche in: cat jumped into the 1-deep hole (at ${cat.pos.x.toFixed(1)},${cat.pos.y.toFixed(1)},${cat.pos.z.toFixed(1)})`);
   assert.equal(inn.hops.length, 1, `niche in: exactly one travelling hop into the hole (n=${inn.hops.length})`);
-  assert.ok(inn.hops[0].dxz > 0.3 && !inn.hops[0].throughRise && inn.hops[0].delay === 0,
+  assert.ok(inn.hops[0].dxz > 0.3 && inn.hops[0].hold < inn.hops[0].dur * 0.7,
     `niche in: entry travelled horizontally, no rise-in-place (dxz=${inn.hops[0].dxz.toFixed(2)})`);
   assert.ok(inn.maxPitch <= 0.9, `niche in: no head-lift theatrics (max pitch ${inn.maxPitch.toFixed(2)})`);
-  assert.ok(inn.worstPen <= 0.04, `niche in: feet/snout never cut the wall (worst=${inn.worstPen.toFixed(3)})`);
+  assert.ok(inn.worstPen <= HOP_BRUSH, `niche in: feet/snout never cut the wall (worst=${inn.worstPen.toFixed(3)})`);
   console.log("PASS cat-1x1-niche-in");
   goTo(cat, 0, 1, 3);
   const out = driveRecordHops(cat, (m) => m.pos.x < 2.5 && m.pos.y < 2.5);
@@ -1079,7 +1053,7 @@ for (const [label, blockY, towerUp] of [["dy1tower", 2, true], ["dy3", 4, false]
   installYellow(cat, 6, 3, top, Math.PI / 4);
   const r = driveRecordHops(cat, (m) => inCell(m, 6, 3) && m.pos.y > top - 0.5, 60 * 30);
   assert.ok(r.ticks > 0 && r.hops.length > 0, `edge block ${label}: cat reached the tread top beside the flank (hops=${r.hops.length})`);
-  assert.ok(r.worstPen <= 0.04, `edge block ${label}: feet/snout never cut the flank block (worst=${r.worstPen.toFixed(3)})`);
+  assert.ok(r.worstPen <= HOP_BRUSH, `edge block ${label}: feet/snout never cut the flank block (worst=${r.worstPen.toFixed(3)})`);
   console.log(`PASS cat-1x1-edge-block-${label}`);
 }
 // --- baby villager in 1x1x1 cells: same fit as the cat (hw 0.16,

@@ -114,9 +114,9 @@ for (const KIND of KINDS) {
   // Pig/cat latch the touch ride on this draw sequence and round the end
   // on the lane (~300 ticks). The cow's sequence never latches: it slides
   // the wall's length under roam commits (re-picked headings) and rounds
-  // the end under drive alone (~1000 ticks) — same invariant (body clean,
+  // the end under drive alone (~1000 ticks), the wolf too — same invariant (body clean,
   // end rounded), kind-sized budget.
-  const maxTicks = KIND === "cow" ? 1800 : 600;
+  const maxTicks = KIND === "cow" || KIND === "wolf" ? 1800 : 600;
   let reached = false;
   for (let t = 0; t < maxTicks && !reached; t++) {
     tickFarmMob(mob, DT, (m) => m.target, mob.rand);
@@ -160,7 +160,7 @@ for (const KIND of KINDS) {
   const mob = makeFarmMob(KIND, 3 - (shp.hw + 0.01), feet, 0.5, Math.PI / 2, 10);
   const hop = shoreExitTarget(mob, 1, 0);
   assert.ok(hop != null, "hop-lift: the pressed swimmer has an exit");
-  assert.ok(hop.delay >= 0, `hop-lift: clearance arc (delay ${hop.delay?.toFixed(3)})`);
+  assert.ok(hop.hold > 0, `hop-lift: pressed on the rim, it rises before it travels (hold ${hop.hold?.toFixed(3)})`);
   mob.hop = hop;
   for (let t = 0; t < 200 && mob.hop; t++) {
     stepShoreHop(mob, DT / 4);
@@ -168,7 +168,7 @@ for (const KIND of KINDS) {
   }
   assert.equal(mob.hop, null, "hop-lift: landed");
   assert.ok(mob.pos.y >= 1 - 1e-6, "hop-lift: on the rim top");
-  console.log(`PASS hop-lift (delay ${hop.delay.toFixed(3)} s)`);
+  console.log(`PASS hop-lift (hold ${hop.hold.toFixed(3)} s)`);
 }
 
 // --- modes ----------------------------------------------------------------

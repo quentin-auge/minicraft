@@ -14,7 +14,8 @@ import {
 import { createTarget } from "../../../src/mobs/targets.js";
 import { generateOverworld } from "../../../src/world/overworld.js";
 import { diagonalSweepFree } from "../../../src/mobs/step.js";
-import { scanStep as scanStepParity, stairDiagonal } from "../../../src/mobs/stairs.js";
+import { scanStep as scanStepParity } from "../../../src/mobs/stairs.js";
+import { stepEdge } from "../../../src/mobs/stepedge.js";
 
 const CAPS = { walk: true };
 const FEET = 1;
@@ -234,7 +235,7 @@ for (let x = -6; x <= 0; x++) for (let z = -6; z <= 6; z++) {
 // --- diagonal sweep: the sweep veto guards FLAT diagonals -------------
 // A 1-wide column rising through the swept band beside lower treads: the
 // flat diagonal through the column flank is refused (a pinch). A
-// level-CHANGING diagonal is governed by stairDiagonal instead (the
+// level-CHANGING diagonal is governed by the step rule instead (the
 // shared scan/planner rule): flanks at or below the takeoff never
 // intersect the body crossing at feet level, so the drop may cut the
 // corner diagonally — priced at its executed length √2, it beats the
@@ -257,7 +258,7 @@ for (const [x, z, s] of [[0, 0, 5], [0, 1, 5], [1, 0, 5], [1, 1, 4], [2, 1, 4], 
   const p = plan(mob, target);
   assert.ok(p, "sweep: a path exists around the column");
   assert.deepEqual(cellNames(p.cells), ["0,5,0", "1,5,0", "2,4,1"],
-    "sweep: the level-changing diagonal drops past the column flank (stairDiagonal's rule, at its executed cost)");
+    "sweep: the level-changing diagonal drops past the column flank (the step rule, at its executed cost)");
   for (let i = 1; i < p.cells.length; i++) {
     const a = p.cells[i - 1], b = p.cells[i];
     if (Math.abs(b.x - a.x) === 1 && Math.abs(b.z - a.z) === 1 && b.y === a.y) {
@@ -265,7 +266,7 @@ for (const [x, z, s] of [[0, 0, 5], [0, 1, 5], [1, 0, 5], [1, 1, 4], [2, 1, 4], 
         `sweep: flat diagonal ${a.x},${a.z}->${b.x},${b.z} clears the corner squares`);
     }
     if (Math.abs(b.x - a.x) === 1 && Math.abs(b.z - a.z) === 1 && b.y !== a.y) {
-      assert.ok(stairDiagonal(mob, a.x, a.z, b.x - a.x, b.z - a.z, a.y),
+      assert.ok(stepEdge(mob, a, b),
         `sweep: level-changing diagonal ${a.x},${a.z}->${b.x},${b.z} is a legal stair diagonal`);
     }
   }

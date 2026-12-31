@@ -362,4 +362,28 @@ assert.equal(legacy._lod ?? 0, 0, "lod: no playerPos keeps everyone near");
   console.log("PASS late-sync-wiring");
 }
 
+// --- far mobs take the same steps: none ever stands past a step it does not
+// fit on the two reference pictures (stepedge.js, step-rig.mjs) -------------
+{
+  const { BLOCKED, DIRS8, PICTURES, Y0, buildPicture } = await import("./step-rig.mjs");
+  const { commitStanceCellY } = await import("../../../src/mobs/step.js");
+  for (const kind of KINDS) for (const pic of ["ex1", "ex2"]) for (const dir of DIRS8) for (const down of [true, false]) {
+    const b = BLOCKED[pic][kind];
+    if (!b.length || (kind === "cat" && pic === "ex1")) continue; // the cat goes over X
+    clearFarmMobs();
+    const s = buildPicture(pic, dir, true), n = PICTURES[pic].treads;
+    const from = s.tread(down ? n : 1), end = s.tread(down ? 1 : n), stop = down ? Math.max(...b) + 1 : Math.min(...b);
+    const m = spawnQuadrupedAt(kind, scene, from.x + 0.5, from.z + 0.5, from.y, () => 0.5, "over", { exact: true, yaw: 0 });
+    if (!m) continue;
+    for (let i = 0; i < 600; i++) {
+      m.target = { x: end.x + 0.5, z: end.z + 0.5 };
+      tickFarmMobs(1 / 60, "over", { x: 500, y: 0, z: 500 });
+      const on = commitStanceCellY(m) - Y0 - 1, t = s.tread(on);
+      if (on < 1 || t.x !== Math.floor(m.pos.x) || t.z !== Math.floor(m.pos.z)) continue;
+      assert.ok(down ? on >= stop : on <= stop, `lite steps: ${kind} ${pic} ${dir} never past tread ${stop} (on ${on})`);
+    }
+  }
+  clearFarmMobs();
+  console.log("PASS lite-steps");
+}
 console.log("lod: all PASS");

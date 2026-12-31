@@ -17,10 +17,11 @@
 //
 // Three-free: plain cell math over the voxel store.
 import {
-  groundBelow, windowGroundAt, groundWindowAt, centerHeadroom, aabbIntersectsSolid, hasSupport, NO_EXPIRY,
+  windowGroundAt, groundWindowAt, centerHeadroom, aabbIntersectsSolid, hasSupport, NO_EXPIRY,
   cellFitsLevel, floatLevelAt, commitStanceCellY, mobFloatDrive, effStepUp, stepWindowDepth,
-  stairStepEdge, shoreHopFromCell, ceilingBandBlocked, drySurfacesList, sameLevelStanceAt,
+  wetStepEdge, sameLevelStanceAt,
 } from "./step.js";
+import { DIRS8, stepEdge, stancesInto, flatCornerFree, standingCell } from "./stepedge.js";
 import { isLiquid } from "../core/blocks.js";
 import { getBlock, worldRevision } from "../core/store.js";
 import { mobCanFloat } from "./registry.js";
@@ -30,12 +31,6 @@ import { probeYOverlap, worstPairPenAt, CROSS_BUDGET } from "./collide.js";
 import { onewideMeetingLive, isOnewideCell, isOnewideSeamEdge, seamPoint, lockSeamPoint, SEAM_LOCK_R } from "./onewide.js";
 import { normYaw } from "./corridor.js";
 
-// The 8 directions a step may take: cardinals first, then diagonals, so
-// ties prefer the straight walk.
-export const STEP_DIRS = [
-  [1, 0], [-1, 0], [0, 1], [0, -1],
-  [1, 1], [1, -1], [-1, 1], [-1, -1],
-];
 // How far ahead the mob looks for an eligible drop/jump (cells).
 export const STEP_SCAN = 3;
 // Flight scan range (cells): a flight's tread runs — the flat walk to
@@ -61,128 +56,10 @@ export const STEP_CLEAR_TURN = 0.35;
 // a diagonal landing's centre sits √2 past the shared corner, so the
 // lip gate measures to the tread edge, never the centre.
 export const STEP_CLEAR_DIST = 1.5;
-// How far below the takeoff level the mob must have fallen to count as
-// having left the tread: the shared threshold behind the corner-crossing
-// switch (updateStepVia), the roam drive's void-edge flag, and the plan's
-// crossing keep — one rule, three readers.
-export const VIA_LEAVE_DROP = 0.05;
-// How close the mob must walk to the crossing point to count it reached.
-export const VIA_REACH_DIST = 0.4;
-// How far past a solid corner the body passes when it takes the corner
-// wide (metres): the body's own half width plus this hair.
-export const CORNER_MARGIN = 0.02;
-
 // The surface level of a cell, searched downward from the reference level:
 // the walkable top the mob would stand on.
 function surfaceAt(mob, cx, cz, refY) {
   return windowGroundAt(mob, cx + 0.5, cz + 0.5, refY);
-}
-
-// The two cells flanking a diagonal step, with their surface levels: the
-// single read behind every corner rule, so the scan and the planner agree.
-// Deliberately the RAW scan, not the windowed surfaceAt: a flank whose
-// column contains any solid above the takeoff (a lidded tunnel cell's
-// ceiling included) sticks into the hop's swept band at the shared
-// corner — the climb arc rises while the footprint still overlaps that
-// corner cell, and the arc validator refuses it. Reading the flank's
-// floor instead would offer diagonals the executor can never fly.
-function flankTops(mob, cx0, cz0, dx, dz, level) {
-  const cells = [[cx0 + dx, cz0], [cx0, cz0 + dz]];
-  return cells.map(([cx, cz]) => ({ x: cx, z: cz, g: groundBelow(cx + 0.5, level + 1, cz + 0.5) }));
-}
-
-// A diagonal step squeezes between its corner cells: the mob walks the
-// diagonal straight over the corner, so only a corner sticking up above
-// the takeoff blocks the move (the body would grind into it). Void corners
-// never block. One rule with cornerCore below: a free diagonal is exactly
-// a diagonal with no core.
-function cornerFree(mob, ax, az, fromLevel, bx, bz) {
-  const dx = bx - ax, dz = bz - az;
-  if (!dx || !dz) return true;
-  return cornerCore(mob, ax, az, dx, dz, fromLevel) == null;
-}
-
-// The crossing point of a diagonal step: the corner the two cells share.
-function crossingPoint(cx0, cz0, dx, dz) {
-  return { x: cx0 + (dx > 0 ? 1 : 0), z: cz0 + (dz > 0 ? 1 : 0) };
-}
-
-// The corner cell that stands above the takeoff: the core the mob has to
-// walk around (a newel post, a solid column in the middle of a spiral).
-function cornerCore(mob, cx0, cz0, dx, dz, level) {
-  return flankTops(mob, cx0, cz0, dx, dz, level).find((c) => c.g != null && c.g > level + 1e-3) ?? null;
-}
-
-// The wide crossing point of a diagonal around a core: the crossing corner
-// itself, pushed clear of the core by the body's own half width (plus a
-// hair). The mob walks there — its body never touches the core — and drops
-// onto the tread beyond, exactly as it would walk a stair corner. Null
-// when the core leaves no room for the body to pass.
-export function cornerVia(mob, cx0, cz0, dx, dz, level) {
-  const core = cornerCore(mob, cx0, cz0, dx, dz, level);
-  if (!core) return null;
-  const p = crossingPoint(cx0, cz0, dx, dz);
-  const off = (mob.hw ?? 0.3) + CORNER_MARGIN;
-  // Away from the core: the crossing point sits on one of the core's edges.
-  const vx = p.x === core.x ? -1 : 1;
-  const vz = p.z === core.z ? -1 : 1;
-  const via = { x: p.x + vx * off, z: p.z + vz * off };
-  // The body must fit the crossing point, and the leg from there to the
-  // landing must stay clear of the core too.
-  if (aabbIntersectsSolid(via.x, level, via.z, mob.hw, mob.h)) return null;
-  if (!centerHeadroom(via.x, level, via.z, mob.h)) return null;
-  // The swing cell must be reachable: the mob steps onto it (it stands
-  // at the takeoff level) before it drops. A cell two levels down is a
-  // hole, not a swing — the diagonal stays refused.
-  const g = windowGroundAt(mob, via.x, via.z, level);
-  if (g != null && !dropAllowed(level, g, mob.maxDrop, mob.stepUp ?? 0)) return null;
-  return via;
-}
-
-// The landing must be clear of the core on the way in: the leg from the
-// crossing point to the landing centre may not sweep the core. The leg
-// runs at the TAKEOFF level: the mob walks the swing cell (which stands
-// at its own level) and drops onto the landing from there.
-export function cornerLegFree(mob, via, cx, cz, g) {
-  const lx = cx + 0.5, lz = cz + 0.5;
-  for (const t of [0.25, 0.5, 0.75]) {
-    const px = via.x + (lx - via.x) * t, pz = via.z + (lz - via.z) * t;
-    if (aabbIntersectsSolid(px, g, pz, mob.hw, mob.h)) return false;
-  }
-  return true;
-}
-
-// Can this diagonal be taken around a solid corner? The mob walks the
-// crossing point clear of the core and drops onto the landing beyond.
-// Shared by the step scan and the planner: a staircase that turns around
-// a newel post is walkable, and both must agree on it.
-export function cornerCrossing(mob, cx0, cz0, dx, dz, level, lcx, lcz) {
-  const via = cornerVia(mob, cx0, cz0, dx, dz, level);
-  if (!via) return null;
-  if (!cornerLegFree(mob, via, lcx, lcz, level)) return null;
-  return via;
-}
-
-// A diagonal DROP: the body leaves the takeoff cell on the diagonal and
-// lands one level down. The two cells flanking the diagonal are its
-// corners: a corner sticking up above the takeoff blocks the sweep (the
-// body would grind into its flank), and the mob then walks the crossing
-// point clear of that core instead.
-//
-// One rule, shared by the step scan and the planner, so both walk the
-// same staircase: `{via}` — `via` is the crossing point to walk (null
-// when the body sweeps the diagonal directly) — or null when the
-// diagonal cannot be walked at all.
-export function stairDiagonal(mob, cx0, cz0, dx, dz, fromLevel) {
-  if (!dx || !dz) return null;
-  const lcx = cx0 + dx, lcz = cz0 + dz;
-  if (!cornerFree(mob, cx0, cz0, fromLevel, lcx, lcz)) {
-    // The corner blocks the sweep: the mob walks the crossing point clear
-    // of it and drops onto the tread beyond.
-    const via = cornerCrossing(mob, cx0, cz0, dx, dz, fromLevel, lcx, lcz);
-    return via ? { via } : null;
-  }
-  return { via: null };
 }
 
 // A landing holds the body: dry feet on the level — or, for float-capable
@@ -199,21 +76,12 @@ function landingHolds(mob, cx, cy, cz) {
   return centerHeadroom(cx + 0.5, fl.y, cz + 0.5, mob.h);
 }
 
-// Eligibility of one landing cell: the body fits it standing on its own
-// level with headroom — feet dry, or wet-but-floatable (see
-// landingHolds) — and it is not a trap: a
-// same-level fitting neighbour walks on, or another eligible drop/jump
-// lies within scan range of the landing (the staircase continues). The
-// level change itself is checked by the caller.
-//
-// `allowEnd` releases the trap rule: the bottom of a flight is a dead end
 // A dedicated pad tread at (cx, cz, g) — dry only, a wet landing is
 // a swim, not a tread: no fitting same-level neighbour
 // escapes it (the excluded cells aside — a platform landing, where the
 // mob could simply walk on, is ground, not a tread) and it steps onward
-// to a further holding cell in the window. The one pad read behind
-// flightContinues' opposite neighbour and immediateSawtooth's reversal
-// landing: what separates a zigzag stair (pads all the way) from a
+// to a further holding cell in the window. Read by immediateSawtooth's
+// reversal landing: what separates a zigzag stair (pads all the way) from a
 // mound crossed diagonally onto its floor.
 function padStepsOnward(mob, cx, cz, g, backA, backB) {
   // A pad tread is dry by definition: a wet landing (a trough's
@@ -222,7 +90,7 @@ function padStepsOnward(mob, cx, cz, g, backA, backB) {
   // flight (the trough rim stays a counted mound climb instead).
   if (isLiquid(getBlock(cx, Math.floor(g), cz))) return false;
   let onward = false;
-  for (const [dx, dz] of STEP_DIRS) {
+  for (const [dx, dz] of DIRS8) {
     const nx = cx + dx, nz = cz + dz;
     if ((backA && nx === backA[0] && nz === backA[1])
       || (backB && nx === backB[0] && nz === backB[1])) continue;
@@ -240,66 +108,6 @@ function padStepsOnward(mob, cx, cz, g, backA, backB) {
   return onward;
 }
 
-// Whether the landing continues the flight: a fitting same-level neighbour
-// walks on, another same-sign step lies within the window, or an
-// immediate opposite step (this landing is its takeoff) itself steps
-// onward — the sawtooth tread of a zigzag flight. The takeoff cell never
-// counts: a lone drop stays a dead end, and a pit rim that only walks
-// flat onward does not rescue the pit bottom (the opposite neighbour
-// must step again, not merely stand on a platform). A wet landing never
-// continues sideways: flat water is a swim, not a stair.
-function flightContinues(mob, cx, cz, g, sign, exX = null, exZ = null) {
-  const landingWet = isLiquid(getBlock(cx, Math.floor(g), cz));
-  const inWindow = (from, to) => to > from
-    ? to - from <= effStepUp(mob) + 1e-3
-    : from - to <= (mob.maxDrop ?? 1) + 1e-3;
-  for (const [dx, dz] of STEP_DIRS) {
-    const nx = cx + dx, nz = cz + dz;
-    if (nx === exX && nz === exZ) continue;
-    const ng = surfaceAt(mob, nx, nz, g);
-    if (ng == null) continue;
-    if (Math.abs(ng - g) <= 1e-3) {
-      if (!landingWet && landingHolds(mob, nx, ng, nz)) return true;
-      continue;
-    }
-    if (!inWindow(g, ng) || !landingHolds(mob, nx, ng, nz)) continue;
-    const sameSign = sign < 0 ? ng < g : ng > g;
-    if (sameSign) return true;
-    // Immediate reversal: counts only when the neighbour is a pad
-    // tread stepping onward (padStepsOnward — never back here or to
-    // the excluded takeoff).
-    if (padStepsOnward(mob, nx, nz, ng, [cx, cz], exX != null ? [exX, exZ] : null)) return true;
-  }
-  return false;
-}
-
-// An isolated landing (cx, cz, g) with NO same-level stance beside it
-// still reads eligible when the way back to the takeoff is legal: the
-// takeoff cell stands at its level and the reverse step sits inside
-// the opposite window (down by maxDrop after a climb, up by stepUp
-// after a drop). What is under the landing — full wall, floating
-// block, holed column — is never asked: eligibility is the arc and
-// the landing (checked by the caller), isolation + a legal return is
-// the whole pad rule, both signs alike. The one isolation read is
-// step.js sameLevelStanceAt, shared with the planner's extra edges.
-function padReturnLegal(mob, cx, cz, g, sign, exX = null, exZ = null, fromY = null) {
-  if (sign === 0 || exX == null || exZ == null || fromY == null) return false;
-  if (isLiquid(getBlock(cx, Math.floor(g), cz))) return false;
-  const backInWindow = g > fromY
-    ? g - fromY <= (mob.maxDrop ?? 1) + 1e-3
-    : fromY - g <= (mob.stepUp ?? 0) + 1e-3;
-  if (!backInWindow) return false;
-  if (!landingHolds(mob, exX, fromY, exZ)) return false;
-  return !sameLevelStanceAt(mob, cx, cz, g, exX, exZ);
-}
-
-function landingOk(mob, cx, cz, g, sign, allowEnd = false, exX = null, exZ = null, fromY = null) {
-  if (!landingHolds(mob, cx, g, cz)) return false;
-  if (flightContinues(mob, cx, cz, g, sign, exX, exZ)) return true;
-  if (allowEnd) return true;
-  return padReturnLegal(mob, cx, cz, g, sign, exX, exZ, fromY);
-}
-
 // Yaw error from a heading to an 8-wind step.
 function turnToDir(yaw, dx, dz) {
   const dirYaw = Math.atan2(dx, dz);
@@ -308,26 +116,20 @@ function turnToDir(yaw, dx, dz) {
 
 // The nearest of the eight directions to a heading: the flight's axis.
 function nearestDir(yaw) {
-  let best = STEP_DIRS[0], bestTurn = Infinity;
-  for (const d of STEP_DIRS) {
+  let best = DIRS8[0], bestTurn = Infinity;
+  for (const d of DIRS8) {
     const turn = turnToDir(yaw, d[0], d[1]);
     if (turn < bestTurn) { bestTurn = turn; best = d; }
   }
   return best;
 }
 
-// The walk to the lip stays flat: every intermediate cell stands at the
-// mob's level and fits the body, and every intermediate diagonal never
-// squeezes through a sticking-up corner.
-function walkFlatTo(mob, cx0, cz0, dx, dz, k, L) {
-  for (let j = 1; j < k; j++) {
-    const ix = cx0 + dx * j, iz = cz0 + dz * j;
-    const jx = cx0 + dx * (j - 1), jz = cz0 + dz * (j - 1);
-    const ig = surfaceAt(mob, ix, iz, L);
-    if (ig == null || Math.abs(ig - L) > 1e-3 || !landingHolds(mob, ix, L, iz)) return false;
-    if (!cornerFree(mob, jx, jz, L, ix, iz)) return false;
-  }
-  return true;
+// The cell walks on flat: it stands at the mob's level, holds the body, and
+// a diagonal into it never squeezes past a solid corner.
+function walksOnFlat(mob, x, z, dx, dz, L) {
+  const cx = x + dx, cz = z + dz;
+  const g = surfaceAt(mob, cx, cz, L);
+  return g != null && Math.abs(g - L) <= 1e-3 && landingHolds(mob, cx, L, cz) && flatCornerFree(mob, x, z, dx, dz, L);
 }
 
 // The flight's own axis: the heading the mob walks. When the flight can
@@ -339,13 +141,6 @@ function flightAxisBlocked(mob, cx0, cz0, yaw, L) {
   const aheadSurf = surfaceAt(mob, cx0 + ahead[0], cz0 + ahead[1], L);
   return !(aheadSurf != null && Math.abs(aheadSurf - L) <= 1e-3 &&
     landingHolds(mob, cx0 + ahead[0], L, cz0 + ahead[1]));
-}
-
-// The flight may end on a dead-end landing (the flight's own last tread),
-// but only when it cannot continue straight ahead.
-function mayEndFlight(turn, via, aheadBlocked, allowEnd) {
-  if (!allowEnd) return false;
-  return turn <= STEP_CLEAR_TURN || via != null || (turn <= STEP_TURN_MAX && aheadBlocked);
 }
 
 // One commit install behind the take and the chain: a step commit owns a
@@ -378,29 +173,11 @@ export function installStepCommit(mob, found, heading, flightCells = null) {
   mob.stepTrail = trail.slice(-8);
   mob.roam = {
     mode: "commit", heading, target, tgt: target, stepY: found.y,
-    stepSign: found.sign ?? 0, stepYaw: found.yaw ?? null,
+    stepSign: found.sign ?? 0, stepYaw: found.yaw ?? heading,
+    stepWet: found.wet === true, via: found.via ?? null,
     t: 0, span: NO_EXPIRY, runT: 0, step: true, stallT: 0,
     flight: flightCells ? [...flightCells] : null,
   };
-  applyVia(mob, found);
-}
-
-// The one arc gate, iso the nav latch (nav.js) and the chain below: a
-// dy>=2 climb must validate its hop arc from the canonical takeoff
-// pose (shoreHopFromCell — the same solver the dock executes, judged
-// at the pose the dock takes off from, never mid-crossing). Dy1
-// marches and descents keep the cell-level read. Every install door
-// (flight take, encounter, escape step) consults it, so a scan or
-// plan that believes a hop the arc cannot fly never latches.
-export function climbArcOk(mob, found) {
-  if (!found || found.sign <= 0 || (found.y - found.fromY) < 2) return true;
-  // The canonical takeoff pose is the scan cell (found.fromX/Z, the
-  // cell the mob stands in): the dock hops from there, chaining onto
-  // intermediate rim cells at slot level when a flat run precedes the
-  // riser — validating from the lip cell instead would judge arcs
-  // from under overhangs the dock never takes off from.
-  return shoreHopFromCell(mob, Math.sin(found.yaw), Math.cos(found.yaw), found.fromX, found.fromZ,
-    { targetY: found.y, fromY: found.fromY });
 }
 
 // Landing peer veto (density rule, every install source): a step
@@ -448,120 +225,67 @@ export function landingBlockedByPeer(mob, found, peers = null) {
 // Recency ban: ground stood on lately (takeoffs and landings, expiring
 // after STEP_TRAIL_T) refuses a fresh take — chains keep direction,
 // a fresh take never reverses straight back into its flight.
+// A queued dry step is still legal from its own lip (the world may have
+// changed since the scan); wet landings re-read on arrival.
+function stillLegal(mob, f) {
+  return f.wet || stepEdge(mob, { x: f.lipX, y: f.fromY, z: f.lipZ }, { x: f.cx, y: f.y, z: f.cz }) != null;
+}
 function onStepTrail(mob, x, z) {
   const now = mob._ledgeClock ?? 0;
   return (mob.stepTrail ?? []).some((t) => t.t != null && now - t.t < STEP_TRAIL_T &&
     Math.hypot(x - t.x, z - t.z) < 0.6);
 }
 
-// The best eligible drop/jump from (cx0, cz0, level L): nearest first,
-// tie-break smallest turn from refYaw. A diagonal target refuses a corner
-// sticking up above the takeoff — unless the corner is a core the mob can
-// walk around (the crossing point), which the candidate then carries as
-// its `via`. Intermediate cells walk flat at L.
-function scanRaw(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false, opts = {}) {
+// The level changes into cell (cx, cz) from the flat cell `lip`: every legal
+// dry step (stepedge.js, the planner's own read), else — for a
+// float-capable mob — a wet landing in the same window. A drop must land
+// below the feet, not merely below the datum: a rim graze lifts the float
+// datum a cell over ground the mob already stands on.
+function levelChangesInto(mob, lip, cx, cz, afloat) {
+  const up = effStepUp(mob), drop = mob.maxDrop ?? 1;
+  const below = (dy, y) => dy > 0 || y < mob.pos.y - 1e-3;
+  const climbs = !afloat || (mob.stepUp ?? 0) >= 1; // dry banks need a climber
+  const dry = stancesInto(mob, { ...lip, wet: afloat }, cx, cz, up, drop)
+    .filter((s) => s.dy !== 0 && below(s.dy, s.y) && (s.dy < 0 || climbs));
+  if (dry.length) return dry.map((s) => ({ ...s, wet: false }));
+  const bed = groundWindowAt(cx + 0.5, cz + 0.5, lip.y, up, stepWindowDepth(up, drop));
+  if (bed == null || bed === lip.y) return [];
+  const wet = wetStepEdge(mob, lip.y, cx, cz, bed);
+  return wet && below(wet.dy, bed) ? [{ y: wet.cell, dy: wet.dy, via: null, wet: true }] : [];
+}
+
+// Every level change the mob could take from here along the 8 directions,
+// over flat ground at its own level L: up to the first cell that is not flat.
+function scanRaw(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, opts = {}) {
   // The step trail is an anti-orbit rule for fresh draws (witness, chain),
   // never for the scan itself: the counted-failure doors (exposure, escape
   // step) pass ignoreTrail so a sole exit stamped by the flight that
   // arrived here stays visible to the very doors built to take it.
-  const ignoreTrail = opts?.ignoreTrail === true;
-  const cx0 = Math.floor(mob.pos.x), cz0 = Math.floor(mob.pos.z);
+  const ignoreTrail = opts.ignoreTrail === true;
   // Stance level from the commit datum, not the raw feet: a floating mob
-  // scans from the middle of its float cell like a walker scans from its
-  // tread, so step down -1 and step up +1 read identically wet or dry.
+  // scans from the middle of its float cell like a walker from its tread.
   const L = commitStanceCellY(mob);
+  const here = standingCell(mob, L);
+  const cx0 = here?.x ?? Math.floor(mob.pos.x), cz0 = here?.z ?? Math.floor(mob.pos.z);
   const yaw = refYaw ?? mob.yaw;
-  // Step up (ex-climb): registry climbers (stepUp >= 1) climb solid ground
-  // wet or dry; a floating mob without registry climb steps up through the
-  // datum onto wet landings only (buoyancy executes the rise), while dry
-  // banks stay violet/hop business for it.
   const afloat = mobFloatDrive(mob);
-  const aheadBlocked = flightAxisBlocked(mob, cx0, cz0, yaw, L);
   const list = [];
-  for (const [dx, dz] of STEP_DIRS) {
-    const dirYaw = Math.atan2(dx, dz);
+  for (const [dx, dz] of DIRS8) {
     const turn = turnToDir(yaw, dx, dz);
     if (turn > maxTurn + 1e-9) continue;
     for (let k = 1; k <= maxDist; k++) {
       const cx = cx0 + dx * k, cz = cz0 + dz * k;
-      if (k > 1 && !walkFlatTo(mob, cx0, cz0, dx, dz, k, L)) break;
-      // Windowed level reads: the primary surface is the nearest in
-      // the window (groundWindowAt — wet beds included, the datum
-      // masking the planner also reads first). On top of it, every
-      // ISOLATED higher dry surface in the same column is a candidate
-      // too (drySurfacesList — the planner's extra-surface edges,
-      // moves.js): a floating block over a datum-fitting floor is
-      // reached by its top, not masked by the floor beneath. A higher
-      // surface that continues sideways (sameLevelStanceAt) is a tread
-      // of a run and is never proposed directly — the walk reaches it
-      // tread by tread. What is under a candidate — wall, air, hole —
-      // is never asked; the arc gate at install decides.
-      const upWin = mob.stepUp ?? 0;
-      const g0 = groundWindowAt(cx + 0.5, cz + 0.5, L, upWin,
-        stepWindowDepth(upWin, mob.maxDrop ?? 1));
-      if (g0 == null) break;
-      const surfaces = [g0];
-      for (const gs of drySurfacesList(mob, cx + 0.5, cz + 0.5, L, upWin, mob.maxDrop ?? 1)) {
-        if (gs === g0 || gs <= L) continue;
-        if (sameLevelStanceAt(mob, cx, cz, gs)) continue;
-        surfaces.push(gs);
-      }
-      let sawLevel = false;
-      for (const g of surfaces) {
-        if (Math.abs(g - L) <= 1e-3) continue;
-        sawLevel = true;
-        const dl = g - L;
-        const sign = dl > 0 ? 1 : -1;
-        // One datum window both signs (step.js stairStepEdge): the change
-        // must sit in [-maxDrop, +effStepUp] and the landing must hold
-        // the body at its stance level, dry or wet. Direction enters
-        // only through the two capability facts below, not the window.
-        const edge = stairStepEdge(mob, L, cx, cz, g, { yaw: dirYaw });
-        if (!edge) continue;
-        // Ceiling-band rule, iso the planner graph (step.js
-        // ceilingBandBlocked): a climb whose swept band crosses a lid
-        // segment that does not follow onto the landing column is never
-        // proposed (a casquette over a roof strip at any clearance).
-        if (!opts.ignoreCeilingRule && sign > 0 && ceilingBandBlocked(cx0, cz0, L, cx, cz, g, mob.h)) continue;
-        // A drop must land below the feet, never just below the datum: a rim
-        // graze lifts the float datum a cell over ground the mob already
-        // stands on, and the flat field around it would read as -1 drops —
-        // no-op commits that own the mob and steer it off its line (e.g. past
-        // a liquid mouth instead of grazing into it). Real descents land
-        // below the feet wet or dry.
-        if (sign < 0 && !(g < mob.pos.y - 1e-3)) continue;
-        // A floating step up without registry climb only rises onto wet
-        // (dry banks stay violet + hop business for such a mob).
-        const solidClimbs = (mob.stepUp ?? 0) >= 1;
-        if (sign > 0 && !(solidClimbs || (afloat && edge.wet))) continue;
-        if (!ignoreTrail && onStepTrail(mob, cx + 0.5, cz + 0.5)) continue;
-        // A diagonal around a core: the body cannot sweep the corner, so the
-        // mob takes it wide (the crossing point clear of the core) and drops
-        // onto the tread beyond. The planner reads the same rule.
-        let via = null;
-        if (dx !== 0 && dz !== 0) {
-          const stair = stairDiagonal(mob, cx0, cz0, dx, dz, L);
-          if (!stair) continue;
-          via = stair.via;
-        }
-        const endOk = mayEndFlight(turn, via, aheadBlocked, allowEnd);
-        // First draws never walk back out: the takeoff cell is not a
-        // continuation (a chain owns onward flight, with allowEnd for bottoms).
-        const ex = allowEnd ? null : { x: cx0, z: cz0 };
-        if (!landingOk(mob, cx, cz, g, sign, endOk, ex?.x ?? null, ex?.z ?? null, L)) continue;
-        if (via && !cornerLegFree(mob, via, cx, cz, L)) continue;
-        const d = Math.hypot(cx + 0.5 - mob.pos.x, cz + 0.5 - mob.pos.z);
+      const lip = { x: cx - dx, y: L, z: cz - dz };
+      const banned = !ignoreTrail && onStepTrail(mob, cx + 0.5, cz + 0.5);
+      for (const [i, s] of (banned ? [] : levelChangesInto(mob, lip, cx, cz, afloat && k === 1)).entries()) {
         list.push({
-          x: cx + 0.5, z: cz + 0.5, y: edge.cell, yaw: dirYaw, d, turn, via,
-          sign, cx, cz, fromX: cx0, fromZ: cz0, fromY: L,
-          lipX: cx0 + dx * (k - 1), lipZ: cz0 + dz * (k - 1),
+          stacked: i > 0,
+          x: cx + 0.5, z: cz + 0.5, y: s.y, yaw: Math.atan2(dx, dz),
+          d: Math.hypot(cx + 0.5 - mob.pos.x, cz + 0.5 - mob.pos.z), turn, via: s.via,
+          sign: Math.sign(s.dy), wet: s.wet, cx, cz, fromX: cx0, fromZ: cz0, fromY: L, lipX: lip.x, lipZ: lip.z,
         });
-        break;
       }
-      // A level change in this cell ends the direction walk whether or
-      // not a surface was accepted (a riser or drop ahead is never
-      // looked through); a flat cell walks on.
-      if (sawLevel) break;
+      if (!walksOnFlat(mob, lip.x, lip.z, dx, dz, L)) break;
     }
   }
   return list;
@@ -578,7 +302,7 @@ function onwardRun(mob, cx, cz, g, exX, exZ, fwdX = 1, fwdZ = 0) {
   let count = 0, exit = false;
   while (stack.length) {
     const [x, z] = stack.pop();
-    for (const [dx, dz] of STEP_DIRS) {
+    for (const [dx, dz] of DIRS8) {
       const nx = x + dx, nz = z + dz, key = `${nx},${nz}`;
       if (seen.has(key) || (nx === exX && nz === exZ)) continue;
       const ng = surfaceAt(mob, nx, nz, g);
@@ -620,55 +344,50 @@ function immediateSawtooth(mob, prev, s) {
 // next level change in scan is a run-separated opposite-sign step,
 // takeoff excluded), 'ledge' (walks on briefly, no onward change),
 // 'trap' (no onward).
+// A landing with no ground beside it is still worth taking when the body can
+// step back the way it came (what stands under it is never asked).
+function returnsAlone(mob, f) {
+  const lip = { x: f.lipX, y: f.fromY, z: f.lipZ };
+  return stepEdge(mob, { x: f.cx, y: f.y, z: f.cz }, lip) != null && !sameLevelStanceAt(mob, f.cx, f.cz, f.y, lip.x, lip.z);
+}
+
 function classifyStep(mob, found, opts = {}) {
   if (!found) return null;
   const { count: onward } = onwardRun(mob, found.cx, found.cz, found.y, found.fromX, found.fromZ,
     Math.round(Math.sin(found.yaw)), Math.round(Math.cos(found.yaw)));
   // Classification horizon stays STEP_SCAN; complete flights with tread
   // runs up to FLIGHT_SCAN are read by detectStairFlights.
-  const second = scanRaw(ghostAt(mob, found), STEP_SCAN, STEP_TURN_MAX, found.yaw, true, { ...opts, ignoreCeilingRule: true });
+  const second = scanRaw(ghostAt(mob, found), STEP_SCAN, STEP_TURN_MAX, found.yaw, opts);
   const immediate = (s) => immediateSawtooth(mob, found, s);
   const marches = 1 + (second.some((s) => s.sign === found.sign || immediate(s)) ? 1 : 0);
   const reversal = second.some((s) => s.sign !== found.sign && !immediate(s) &&
     !(s.cx === found.fromX && s.cz === found.fromZ));
   const quality = marches >= 2 ? "flight"
     : reversal ? (found.sign < 0 ? "basin" : "mound")
-    : onward >= 1 || padReturnLegal(mob, found.cx, found.cz, found.y, found.sign, found.fromX, found.fromZ, found.fromY)
+    : onward >= 1 || returnsAlone(mob, found)
       ? "ledge" : "trap";
   return { ...found, onward, marches, quality };
 }
 
 // Every eligible candidate, classified (the exposure tracker reads
 // these; the best-only scan below serves the draws).
-export function scanStepAll(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false, opts = {}) {
-  return scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd, opts).map((f) => classifyStep(mob, f, opts));
+export function scanStepAll(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, opts = {}) {
+  return scanRaw(mob, maxDist, maxTurn, refYaw, opts).map((f) => classifyStep(mob, f, opts));
 }
 
 // Nearest-first order (tie-break smallest turn) behind every scan: the
 // single ranking the best-candidate reads below share.
 function rankCandidates(list) {
   return [...list].sort((a, b) =>
-    (a.d - b.d) || (a.turn - b.turn));
+    (a.d - b.d) || (a.turn - b.turn) || (a.stacked - b.stacked));
 }
 
 // The best eligible drop/jump from (cx0, cz0, level L): nearest first,
 // tie-break smallest turn from refYaw, classified (see classifyStep).
-export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false, opts = {}) {
-  const list = rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd, opts));
+export function scanStep(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, opts = {}) {
+  const list = rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, opts));
   if (!list.length) return null;
   return classifyStep(mob, list[0], opts);
-}
-
-// The best classified FLIGHT (escalier) in the same ranking: candidates
-// classify nearest-first and the first flight wins, so a nearer ledge or
-// mound never masks a flight behind it (the witness door's question is
-// "is any flight on offer", never "is the nearest edge a flight").
-export function scanFlight(mob, maxDist = STEP_SCAN, maxTurn = Infinity, refYaw = null, allowEnd = false, opts = {}) {
-  for (const f of rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd, opts))) {
-    const c = classifyStep(mob, f, opts);
-    if (c.quality === "flight") return c;
-  }
-  return null;
 }
 
 // A flight is more than one marche: at least FLIGHT_MIN_CELLS level
@@ -706,11 +425,11 @@ function extendFlight(mob, first, opts = {}) {
   while (path.length < maxCells) {
     const last = path[path.length - 1];
     const ghost = ghostAt(mob, last);
-    const cands = scanRaw(ghost, FLIGHT_SCAN, STEP_TURN_MAX, last.yaw, true, { ignoreTrail, ignoreCeilingRule: true })
-      .filter((s) => continues(last, s) && !visited.has(`${s.cx},${s.cz}`));
+    const cands = scanRaw(ghost, FLIGHT_SCAN, STEP_TURN_MAX, last.yaw, { ignoreTrail })
+      .filter((s) => !s.stacked && continues(last, s) && !visited.has(`${s.cx},${s.cz}`));
     if (!cands.length) break;
     const scored = cands.map((s) => {
-      const ahead = scanRaw(ghostAt(mob, s), FLIGHT_SCAN, STEP_TURN_MAX, s.yaw, true, { ignoreTrail, ignoreCeilingRule: true })
+      const ahead = scanRaw(ghostAt(mob, s), FLIGHT_SCAN, STEP_TURN_MAX, s.yaw, { ignoreTrail })
         .some((n) => continues(s, n) && !visited.has(`${n.cx},${n.cz}`));
       return { s, ahead };
     }).sort((a, b) =>
@@ -733,12 +452,19 @@ function extendFlight(mob, first, opts = {}) {
 export function detectStairFlights(mob, opts = {}) {
   const {
     maxDist = FLIGHT_SCAN, maxTurn = Infinity, refYaw = null,
-    allowEnd = false, ignoreTrail = true,
-    minCells = FLIGHT_MIN_CELLS, maxCells = FLIGHT_MAX_CELLS,
+    ignoreTrail = true,
+    minCells = FLIGHT_MIN_CELLS, maxCells = FLIGHT_MAX_CELLS, straightFirst = false,
   } = opts;
   const scanOpts = { ignoreTrail };
   const out = [];
-  for (const first of rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, allowEnd, scanOpts))) {
+  // A flight follows the nearest tread of each column; a surface stacked
+  // above it is a jump of its own (the encounter door's).
+  const ranked = rankCandidates(scanRaw(mob, maxDist, maxTurn, refYaw, scanOpts).filter((s) => !s.stacked));
+  // A chained flight takes the step right in front before any nearer one to
+  // the side (a diagonal tread stands farther than a cardinal drop beside it).
+  const ahead = (f) => f.turn <= STEP_STRAIGHT && f.lipX === f.fromX && f.lipZ === f.fromZ;
+  if (straightFirst) ranked.sort((a, b) => ahead(b) - ahead(a));
+  for (const first of ranked) {
     const cells = extendFlight(mob, first, { maxCells, ignoreTrail });
     if (cells.length >= minCells) {
       out.push({ ...first, cells, flightCells: cells.slice(1), marches: cells.length, quality: "flight" });
@@ -890,11 +616,6 @@ export function maybeTakeStair(mob, rand = Math.random, ctx = {}) {
   if (onTrail && !((clear || head || onlyOnward) &&
     flightAxisBlocked(mob, Math.floor(mob.pos.x), Math.floor(mob.pos.z), found.yaw, L))) return false;
   if (cornerCycleBlocked(mob, found, mob._ledgeClock ?? 0)) return false;
-  // The first march's arc validates before install, iso the nav
-  // latch; queued marches validate one by one as the chain installs
-  // them (chainStepCommit), so a greedy extension onto a face the
-  // arc cannot fly ends the flight there instead of refusing it all.
-  if (!climbArcOk(mob, found)) return false;
   installStepCommit(mob, found, found.yaw, found.flightCells ?? null);
   return true;
 }
@@ -918,12 +639,12 @@ function sameLevelPocket(mob, cap = 256) {
   const queue = [[sx, sz]];
   for (let i = 0; i < queue.length; i++) {
     const [cx, cz] = queue[i];
-    for (const [dx, dz] of STEP_DIRS) {
+    for (const [dx, dz] of DIRS8) {
       const nx = cx + dx, nz = cz + dz, key = `${nx},${nz}`;
       if (seen.has(key)) continue;
       const g = surfaceAt(mob, nx, nz, L);
       if (g == null || Math.abs(g - L) > 1e-3 || !landingHolds(mob, nx, L, nz)) continue;
-      if (dx && dz && !cornerFree(mob, cx, cz, nx, nz, L)) continue;
+      if (!flatCornerFree(mob, cx, cz, dx, dz, L)) continue;
       seen.add(key);
       queue.push([nx, nz]);
       if (seen.size > cap) return false;
@@ -1046,13 +767,13 @@ function basinOk(mob, cands) {
 export function tryEscapeStep(mob, peers = null) {
   if (!canStepDraw(mob) || isStepCommit(mob) || mob.hop || mob.liquid) return false;
   if (!hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw) && !mobFloatDrive(mob)) return false;
-  const cands = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true }).filter((f) => f.quality !== "trap");
+  const cands = scanStepAll(mob, STEP_SCAN, Infinity, null, { ignoreTrail: true }).filter((f) => f.quality !== "trap");
   if (!cands.length) return false;
   const meet = onewideMeetingLive(mob, MEETING_STUCK_T);
   if (meet.live && sameLevelPocket(mob, 32) !== true && !meet.stuckLong) return false;
   const basinAllowed = cands.some((f) => f.quality === "basin") && basinOk(mob, cands);
   const eligible = cands.filter((f) => f.quality !== "basin" || basinAllowed)
-    .filter((f) => climbArcOk(mob, f) && !landingBlockedByPeer(mob, f, peers));
+    .filter((f) => !landingBlockedByPeer(mob, f, peers));
   if (!eligible.length) return false;
   const best = pickEscapeStep(mob, eligible);
   if (!best) return false;
@@ -1091,8 +812,11 @@ function countFace(mob, found, now, kind = "own") {
   return rec;
 }
 
+// Edges remembered at once: a lap around a small structure passes up to
+// three (straight and both diagonals) per cell.
+const LEDGE_MEMORY = 96;
 function pruneSeen(seen) {
-  while (seen.size > 24) {
+  while (seen.size > LEDGE_MEMORY) {
     let dropped = false;
     for (const [key, rec] of seen) {
       if (rec.n >= STEP_FACE_TAKE || rec.pending) continue;
@@ -1226,7 +950,7 @@ export function tickLedgeExposure(mob, dt = 0, _stuck = false, fairGame = true, 
   };
   const atUsableLip = (f) => atOwnLip(f) || atVirtualLip(f);
   if (scanNow) {
-    cands = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true });
+    cands = scanStepAll(mob, STEP_SCAN, Infinity, null, { ignoreTrail: true });
     mob._ledgeCands = cands;
     // Approach heading: direction of entry into this cell, the
     // stable reference for exit preference (immune to in-cell turns).
@@ -1367,7 +1091,7 @@ export function tickLedgeExposure(mob, dt = 0, _stuck = false, fairGame = true, 
       // mob spawned mid-way toward, or never counted because its
       // lip is the next cell) outranks this lesser exit. Wide
       // scan only at install moments — rare and cheap.
-      const wide = scanStepAll(mob, 8, Infinity, null, false, { ignoreTrail: true });
+      const wide = scanStepAll(mob, 8, Infinity, null, { ignoreTrail: true });
       for (const f of wide) {
         if (f.quality === "trap" || ledgeKey(f) === ledgeKey(chosen)) continue;
         if (escapeTier(refYaw, f) >= chosenTier) continue;
@@ -1381,7 +1105,7 @@ export function tickLedgeExposure(mob, dt = 0, _stuck = false, fairGame = true, 
   // candidate (world edits since the cell scan).
   let cand = chosen;
   if (!scanNow) {
-    cand = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true }).find((s) => ledgeKey(s) === ledgeKey(chosen));
+    cand = scanStepAll(mob, STEP_SCAN, Infinity, null, { ignoreTrail: true }).find((s) => ledgeKey(s) === ledgeKey(chosen));
     if (!cand) return false;
     const rec0 = seen.get(ledgeKey(chosen));
     if (cand.quality === "trap" && !(soleLip && (rec0?.n ?? 0) >= STEP_FACE_ESCALATE)) return false;
@@ -1399,7 +1123,6 @@ export function tickLedgeExposure(mob, dt = 0, _stuck = false, fairGame = true, 
   // Corner-cycle guard (cornerCycleBlocked above): installs near
   // a just-settled seam corner defer while in its episode radius.
   if (cornerCycleBlocked(mob, cand, now)) return false;
-  if (!climbArcOk(mob, cand)) return false;
   const rec = seen.get(ledgeKey(cand)) ?? countFace(mob, cand, now);
   rec.pending = { lx: cand.cx, lz: cand.cz, y: cand.y };
   installStepCommit(mob, cand, cand.yaw);
@@ -1414,7 +1137,7 @@ export function tickLedgeExposure(mob, dt = 0, _stuck = false, fairGame = true, 
 // encounters instead of waiting out cooldowns. One call per abort
 // (the commit drops with it).
 export function noteLedgeFailure(mob) {
-  const cands = scanStepAll(mob, STEP_SCAN, Infinity, null, false, { ignoreTrail: true });
+  const cands = scanStepAll(mob, STEP_SCAN, Infinity, null, { ignoreTrail: true });
   mob._ledgeCands = cands;
   mob._ledgeCell = `${Math.floor(mob.pos.x)},${Math.floor(mob.pos.z)}`;
   let best = null;
@@ -1440,14 +1163,11 @@ export function chainStepCommit(mob, peers = null) {
   const queue = mob.roam?.flight;
   if (Array.isArray(queue) && queue.length) {
     const next = queue[0];
-    // Queued treads ride peer-unvetoed (a peer standing on the next
-    // tread is a meeting the gates/stall release already own —
-    // vetoing the chain here deadlocks two flights waiting on each
-    // other's treads forever, measured on the onewide stair-cross
-    // pads), but the arc gate still applies per march: a queued
-    // climb the validator refuses ends the flight here and falls
-    // through to re-detection below.
-    if (climbArcOk(mob, next)) {
+    // Queued treads ride peer-unvetoed: a peer standing on the next tread is
+    // a meeting the gates and the stall release own, and vetoing here
+    // deadlocks two flights waiting on each other's treads. A step the
+    // world has closed since ends the queue and re-detects below.
+    if (stillLegal(mob, next)) {
       const keepQ = next.turn <= STEP_STRAIGHT;
       installStepCommit(mob, next, keepQ ? refYaw : next.yaw, queue.slice(1));
       return true;
@@ -1459,13 +1179,9 @@ export function chainStepCommit(mob, peers = null) {
   // no ground-exit veto; visited cells in the queue rule keep the
   // chain from ping-ponging back onto a tread it just left).
   const flight = detectStairFlight(mob, {
-    maxTurn: STEP_TURN_MAX, refYaw, allowEnd: true, ignoreTrail: true, minCells: 1,
+    maxTurn: STEP_TURN_MAX, refYaw, ignoreTrail: true, minCells: 1, straightFirst: true,
   });
-  // A chained dy>=2 climb must pass the one arc gate (climbArcOk):
-  // the cell-level scan cannot see a casquette over the tread
-  // blocking the hop. An invalid climb ends the chain here — the
-  // rail/servo handover owns the tread from here.
-  if (flight && climbArcOk(mob, flight) && !landingBlockedByPeer(mob, flight, peers)) {
+  if (flight && !landingBlockedByPeer(mob, flight, peers)) {
     // Corner-cycle guard on chain continuations that are NOT the
     // queued treads of a detected flight (those ride unguarded
     // above): a re-detected hop is the loop engine around a seam
@@ -1475,8 +1191,8 @@ export function chainStepCommit(mob, peers = null) {
     return true;
   }
   // Fallback: a single continuing step (straight first, landing free).
-  const cands = scanStepAll(mob, FLIGHT_SCAN, STEP_TURN_MAX, refYaw, true, { ignoreTrail: true })
-    .filter((s) => climbArcOk(mob, s) && !landingBlockedByPeer(mob, s, peers))
+  const cands = scanStepAll(mob, FLIGHT_SCAN, STEP_TURN_MAX, refYaw, { ignoreTrail: true })
+    .filter((s) => !landingBlockedByPeer(mob, s, peers))
     .sort((a, b) =>
       ((a.turn > STEP_STRAIGHT ? 1 : 0) - (b.turn > STEP_STRAIGHT ? 1 : 0)) ||
       (a.turn - b.turn) || (a.d - b.d));
@@ -1485,6 +1201,39 @@ export function chainStepCommit(mob, peers = null) {
   if (cornerCycleBlocked(mob, found, mob._ledgeClock ?? 0)) return false;
   const keep = found.turn <= STEP_STRAIGHT;
   installStepCommit(mob, found, keep ? refYaw : found.yaw);
+  return true;
+}
+
+// On a lone tread nothing flat leaves, so the mob takes a step at once (no
+// idling, no anti-orbit ban): straight on when it can. When the way on is
+// refused it does what it does at a 1-wide dead end — up to the obstacle,
+// nose against it (`nose`), a turn in place, and back the way it came.
+export function leaveTread(mob, peers = null) {
+  if (!canStepDraw(mob) || mobFloatDrive(mob) || !hasSupport(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw)) return false;
+  const L = commitStanceCellY(mob), tread = standingCell(mob, L);
+  if (!tread || DIRS8.some(([dx, dz]) => walksOnFlat(mob, tread.x, tread.z, dx, dz, L))) return false;
+  const ahead = mob.roam?.stepYaw ?? mob.yaw;
+  const step = scanStepAll(mob, 1, Infinity, ahead, { ignoreTrail: true })
+    .filter((s) => !landingBlockedByPeer(mob, s, peers))
+    .sort((a, b) => (a.turn - b.turn) || (a.stacked - b.stacked))[0];
+  if (!step) return false;
+  installStepCommit(mob, step, step.yaw);
+  if (step.turn > STEP_TURN_MAX) mob.roam.nose = ahead;
+  mob.roam.align = true;
+  return true;
+}
+
+// One stride toward the obstacle that ended the flight, along `roam.nose`:
+// false once the snout touches it, or the body's centre reaches the edge of
+// its tread (an obstacle lower than the feet, or nothing at all).
+export function walkToNose(mob, dt) {
+  const st = (mob.speed ?? 1) * dt, ux = Math.sin(mob.roam.nose), uz = Math.cos(mob.roam.nose);
+  const x = mob.pos.x + ux * st, z = mob.pos.z + uz * st, y = mob.pos.y;
+  if (Math.floor(x + ux * 0.02) !== Math.floor(mob.pos.x) || Math.floor(z + uz * 0.02) !== Math.floor(mob.pos.z)) return false;
+  const along = mob.nose?.along ?? 0;
+  if (aabbIntersectsSolid(x, y, z, mob.hw, mob.h)
+    || aabbIntersectsSolid(x + ux * along, y, z + uz * along, mob.nose?.r ?? mob.hw, mob.h)) return false;
+  mob.pos.x = x; mob.pos.z = z;
   return true;
 }
 
@@ -1500,48 +1249,8 @@ export function stepBeforeTakeoff(mob) {
 }
 
 // Drive lock for a stair segment already owned by a commit: a step
-// commit, or a plan's stair diagonal (`diag`) / core crossing (`cross`).
+// commit, a plan's stair segment (`diag`) or its wait at a corner (`cross`).
 // Drive only — the label, colour and chaining stay with isStepCommit,
 // so a planned diagonal reads nav, never step.
 export const driveLockedStair = (mob) => isStepCommit(mob)
   || mob.roam?.diag === true || mob.roam?.cross === true;
-
-// A corner crossing walks the crossing point clear of the core, then the
-// mob leaves the tread and drops onto the landing beyond — from there it
-// aims at the landing, so the fall carries it onto the tread. Read by the
-// roam drive every tick; the mover fallback (airborne only) aims at the
-// landing directly instead.
-export function updateStepVia(mob) {
-  const r = mob.roam;
-  if (!r?.via) return false;
-  if (!(mob.pos.y < r.viaY - VIA_LEAVE_DROP ||
-      Math.hypot(r.via.x - mob.pos.x, r.via.z - mob.pos.z) < VIA_REACH_DIST)) return false;
-  // The crossing point is reached (or the mob has left the tread): it
-  // aims at the tread beyond and steps down onto it.
-  r.target = r.land;
-  r.tgt = r.land;
-  mob.target = r.land;
-  return true;
-}
-
-// A corner crossing: the drop is diagonal around a solid corner, so the
-// body cannot sweep it — the mob walks the crossing point clear of the
-// core instead and drops onto the tread beyond. The commit then carries
-// the crossing point (`via`), the landing it must end on (`land`) and the
-// level it leaves from (`viaY`): the drive walks the crossing point, and
-// once the mob has left the tread it aims at the landing.
-export function applyVia(mob, found) {
-  const c = mob.roam;
-  if (!c) return;
-  if (!found.via) {
-    c.via = null; c.land = null; c.viaY = null;
-    return;
-  }
-  c.via = { x: found.via.x, z: found.via.z };
-  c.land = { x: found.x, z: found.z };
-  c.viaY = mob.pos.y;
-  c.target = c.via;
-  c.tgt = c.via;
-  c.heading = Math.atan2(c.via.x - mob.pos.x, c.via.z - mob.pos.z);
-  mob.target = c.via;
-}

@@ -74,8 +74,8 @@ function buildCorridor(cells) {
   for (const [x, z] of cells) {
     for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
       if (ps.has(`${x + dx},${z + dz}`)) continue;
-      setBlock(x + dx, 1, z + dz, STONE);
-      setBlock(x + dx, 2, z + dz, STONE);
+      // Out of every kind's reach: the cat would hop over a lower wall.
+      for (let y = 1; y <= 6; y++) setBlock(x + dx, y, z + dz, STONE);
     }
   }
 }

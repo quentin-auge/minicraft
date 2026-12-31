@@ -178,6 +178,8 @@ export function unstick(mob, trip, ctx) {
   if (mob.nav && ctx.navUnstick && ctx.navUnstick(mob)) return "nav";
   // A 1-wide body keeps its rail (onewide.js R10): the rail is its escape.
   if (ctx.railEscape && ctx.railEscape(mob, trip)) return "rail";
+  // A lone tread has no heading to escape along, only steps (stairs.js).
+  if (ctx.leaveTread && ctx.leaveTread(mob)) return "step";
   const avoid = p.level > 0 ? p.lastHeading : null;
   const pick = () => escapeHeading(mob, ctx.supported, ctx.floating, p.level > 1 ? null : ctx.peerBlocked, avoid) ??
     (ctx.peerBlocked ? escapeHeading(mob, ctx.supported, ctx.floating, null, avoid) : null);

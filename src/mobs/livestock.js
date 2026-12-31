@@ -186,11 +186,8 @@ function villagerSpec(label, hw, h) {
 }
 const _villagerAdult = villagerSpec("Villager", 0.27, 1.82);
 const _babyS = 0.98 / 1.82;
-const _villagerBaby = villagerSpec("Villager Baby", 0.16, 0.98);
-for (const k of ["body", "head", "eyes", "legs"]) _villagerBaby[k] = scaleBoxPart(_villagerAdult[k], _babyS);
-_villagerBaby.extras = _villagerAdult.extras.map((e) => scaleBoxPart(e, _babyS));
 LIVESTOCK_SPECS.villager = _villagerAdult;
-LIVESTOCK_SPECS.baby_villager = _villagerBaby;
+LIVESTOCK_SPECS.baby_villager = { ...scalePlan(_villagerAdult, _babyS), hw: 0.16, h: 0.98, label: "Villager Baby" };
 // The wolf is master's plan scaled down so its ear crown (1.24) fits under
 // one block like the cat's (0.98): a 2x1 body, tail to snout.
 const _wolfS = 0.98 / 1.24;
@@ -330,6 +327,11 @@ function partsExtent(parts, origin = [0, 0, 0]) {
 //   fits in ([length, height]) — the size every step eligibility reads.
 // Pure and headless-testable.
 const wholeCells = (v) => Math.max(1, Math.ceil(v - 1e-6));
+// The whole-cell box of any body carrying the measured circles.
+export function bodyBox({ hw = 0.3, h = 1, nose, tail }) {
+  const front = nose ? nose.along + nose.r : hw, back = tail ? tail.r - tail.along : hw;
+  return [wholeCells(front + back), wholeCells(h)];
+}
 export function specCircles(spec) {
   const hw = spec.hw ?? 0.3;
   const body = drawnParts(spec, "static");
@@ -342,11 +344,10 @@ export function specCircles(spec) {
   const noseW = Math.max(spec.head?.size[0] ?? 0, spec.snout?.size[0] ?? 0) / 2;
   const noseR = Math.min(hw, noseW || hw);
   const tailR = Math.min(hw * 0.7, 0.22);
-  const length = front - back;
+  const nose = { along: front - noseR, r: noseR }, tail = { along: back + tailR, r: tailR };
   return {
-    hw, h: top, length, box: [wholeCells(length), wholeCells(top)],
+    hw, h: top, length: front - back, box: bodyBox({ hw, h: top, nose, tail }), nose, tail,
     grabR: Math.max(front, -back, side), grabH: top, grabSide: side, grabFront: front, grabBack: -back,
-    nose: { along: front - noseR, r: noseR }, tail: { along: back + tailR, r: tailR },
   };
 }
 

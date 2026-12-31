@@ -14,7 +14,8 @@ import { assignNav } from "../../../src/mobs/nav.js";
 import { createTarget } from "../../../src/mobs/targets.js";
 import { peerPenAt, peerStepOk } from "../../../src/mobs/mover.js";
 import { mobMode } from "../../../src/mobs/modes.js";
-import { LIVESTOCK_SPECS } from "../../../src/mobs/livestock.js";
+import { resetMobMotion } from "../../../src/mobs/carry.js";
+import { LIVESTOCK_SPECS, specCircles } from "../../../src/mobs/livestock.js";
 import { runScene, makeFarmMob } from "./audit/harness.mjs";
 import { ONEWIDE_SHAPES, placeOnShape } from "./audit/scenes.mjs";
 
@@ -359,6 +360,11 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
       const inTrench = cx >= 0 && cx < len && cz === 0 && Math.abs(m.pos.y - 1) < 0.01;
       if (!inTrench && Math.abs(m.pos.y - 2) < 0.1) exited = true;
     });
+    // A 2-long body does not fit a one-cell pit: it cannot climb out of it.
+    if (len < specCircles(LIVESTOCK_SPECS[animal]).box[0]) {
+      assert.ok(!sawStep && !exited, `trench-${animal}-${len}x1: too long for the pit, it stays`);
+      continue;
+    }
     assert.ok(sawStep, `trench-${animal}-${len}x1: a step commit installs out of the trench`);
     assert.ok(exited, `trench-${animal}-${len}x1: the lone mob steps back out to rim level`);
   }
@@ -383,7 +389,9 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
         firstStep = t;
         // At the install the crossing is only armed (counters kept);
         // the settle on the landing forgets the whole episode.
-        clearedAtTake = [...(m._ledgeSeen?.values() ?? [])].some((r) => r.pending != null);
+        // The unstick door, the other way out, forgets it on the spot.
+        const seen = [...(m._ledgeSeen?.values() ?? [])];
+        clearedAtTake = seen.every((r) => r.n <= 1) || seen.some((r) => r.pending != null);
       }
       if (m.pos.y > 1.05 && m.pos.y < 1.95) climbModes.add(mobMode(m));
       const cx = Math.floor(m.pos.x), cz = Math.floor(m.pos.z);
@@ -401,6 +409,7 @@ for (const name of Object.keys(ONEWIDE_SHAPES)) {
   m.vel.x = 0; m.vel.y = 0; m.vel.z = 0;
   m.lane = null; m.roam = null; m.followLine = null;
   m.yaw = Math.PI / 2; m.yawTarget = Math.PI / 2; m.stuckT = 0;
+  resetMobMotion(m); // what a real put-back runs (carry.js)
   const p2 = phase("put-back");
   assert.ok(p2.firstStep > 30, `trench-putback put-back: no stale-memory instant re-take (first step @${p2.firstStep})`);
   assert.ok(p2.clearedAtTake, "trench-putback put-back: the second exit arms again");
@@ -1395,7 +1404,8 @@ function seamCrossRun(mobSeed = 31) {
   resetWorld("over"); setDimension("over");
   const tops = [];
   for (let i = 0; i <= 7; i++) { const top = i % 2 === 0 ? 2 : 3; tops.push(top); setBlock(i, top - 1, i, STONE); }
-  const a = makeFarmMob("pig", 0.5, tops[0], 0.5, Math.PI / 4, 201);
+  // One-cell bodies: a 2-long one has no room at the bottom of these Vs.
+  const a = makeFarmMob("baby_villager", 0.5, tops[0], 0.5, Math.PI / 4, 201);
   const b = makeFarmMob("cat", 7.5, tops[7], 7.5, -3 * Math.PI / 4, 202);
   assert.ok(assignNav(a, createTarget("block", { x: 7, y: tops[7] - 1, z: 7 })), "stair-cross: plan A exists");
   assert.ok(assignNav(b, createTarget("block", { x: 0, y: tops[0] - 1, z: 0 })), "stair-cross: plan B exists");

@@ -25,6 +25,7 @@ import {
   groundWindowAt, effStepUp, wetDropOf, mobFloatDrive, commitStanceCellY, stepWindowDepth,
   centerHeadroom, liquidSurface,
 } from "./step.js";
+import { stepEdge, standingCell } from "./stepedge.js";
 import { floatVelY, dampFloatEntryVelY } from "../core/floatability.js";
 import { normYaw } from "./corridor.js";
 import { gravityAt, stepAir } from "../core/launch.js";
@@ -349,8 +350,7 @@ function writeMobInstances(mob, target, qi, legIdx, tintedMeshes) {
   const bodyYaw = typeof mob.root?.rotation?.y === "number" ? mob.root.rotation.y : mob.yaw;
   const sY = Math.sin(bodyYaw), cY = Math.cos(bodyYaw);
   const robe = mob.robe ?? 0;
-  // Hop pitch (step.js profile arcs: the body rears along a riser in a
-  // 1-high stepped tunnel). The whole mob — body, tail, legs — leans as
+  // Hop pitch (step.js: only a jump above one block leans). The whole mob — body, tail, legs — leans as
   // one rigid plan about its grounded edge (hind feet nose-up, fore
   // feet nose-down); pitch 0 is the flat pose bit-for-bit. Nose-up is
   // rotation.x = -pitch (forward is +Z local).
@@ -516,7 +516,7 @@ function makeFarmMob(kind, { x, z, y, dim, yaw, rand = Math.random }) {
   sceneRef.add(root);
   const mob = {
     type: kind, dim, pos: root.position, vel: new THREE.Vector3(),
-    hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail, box: shape.box,
+    hw: shape.hw, h: shape.h, nose: shape.nose, tail: shape.tail,
     grabR: shape.grabR, grabH: shape.grabH,
     grabSide: shape.grabSide, grabFront: shape.grabFront, grabBack: shape.grabBack,
     maxDrop: spec.drop ?? 1, stepUp: spec.stepUp ?? 0,
@@ -923,7 +923,7 @@ function liteMoveTo(mob, nx, nz, spot, dt) {
 // headroom. Tread lips still reject even shrunk fits -> hop triggers.
 function liteSpotAt(mob, x, z) {
   const spot = datumSupportAt(mob, x, z);
-  if (spot) return spot;
+  if (spot) return spot.dry && !liteStepOk(mob, x, z, spot.cell) ? null : spot;
   const fromCell = commitStanceCellY(mob);
   const up = effStepUp(mob);
   const go = groundWindowAt(x, z, fromCell, up, stepWindowDepth(up, mob.maxDrop ?? 1));
@@ -934,8 +934,18 @@ function liteSpotAt(mob, x, z) {
   if (isLiquid(getBlockIn(mob.dim, Math.floor(x), go, Math.floor(z)))) return null;
   if (liquidSurface(x, go + 0.01, z, mob.hw, mob.h) != null) return null;
   if (discHitsSolid(mob, x, z, go)) return null;
-  if (!centerHeadroom(x, go + 0.01, z, mob.h)) return null;
+  if (!centerHeadroom(x, go + 0.01, z, mob.h) || !liteStepOk(mob, x, z, go)) return null;
   return { cell: go, y: go + 0.01, dry: true };
+}
+
+// A far mob takes the steps a near one does, no others (stepedge.js): the
+// level change from the cell it stands on into the one under (x, z).
+function liteStepOk(mob, x, z, y) {
+  const level = commitStanceCellY(mob);
+  if (y === level || mobFloatDrive(mob)) return true;
+  const from = standingCell(mob, level), to = { x: Math.floor(x), y, z: Math.floor(z) };
+  if (!from || Math.max(Math.abs(to.x - from.x), Math.abs(to.z - from.z)) !== 1) return true;
+  return stepEdge(mob, from, to) != null;
 }
 
 // Circle-vs-cells penetration at a stance (the mover's core-disc rule):
@@ -1092,7 +1102,7 @@ function driftTick(mob, dt, rand, peers = null, grid = null) {
   const go = groundWindowAt(fx, fz, fromCell, up, stepWindowDepth(up, mob.maxDrop ?? 1));
   const hopDy = go == null ? 0 : go - fromCell;
   if (go != null && hopDy !== 0 && hopDy <= up + 1e-3 && hopDy >= -down - 1e-3 &&
-      !isLiquid(getBlockIn(mob.dim, Math.floor(fx), go, Math.floor(fz)))) {
+      !isLiquid(getBlockIn(mob.dim, Math.floor(fx), go, Math.floor(fz))) && liteStepOk(mob, fx, fz, go)) {
     const toX = Math.floor(fx) + 0.5, toZ = Math.floor(fz) + 0.5;
     const hopDist = Math.hypot(toX - mob.pos.x, toZ - mob.pos.z);
     mob._liteHop = {

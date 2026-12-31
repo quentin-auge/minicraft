@@ -276,8 +276,10 @@ for (const KIND of KINDS) {
   mob.target = null;
   assert.equal(escapeHeading(mob, true, false, null, null), null, "step-escape: no datum heading out of the pit");
   const act = unstick(mob, "stuck", { supported: true, floating: false, stepEscape: (m) => tryEscapeStep(m) });
-  assert.equal(act, "step", "step-escape: the trip takes the generic escape step");
-  assert.equal(mob.roam?.step, true, "step-escape: a step commit owns the mob");
+  // A 2-long body has no room to step from a one-cell pit (stepedge.js).
+  const fits = specCircles(LIVESTOCK_SPECS[KIND]).box[0] === 1;
+  assert.equal(act, fits ? "step" : "boxed", "step-escape: the trip takes the generic escape step");
+  assert.equal(mob.roam?.step === true, fits, "step-escape: a step commit owns the mob");
   console.log("PASS unstick-step-escape");
 }
 } // KINDS

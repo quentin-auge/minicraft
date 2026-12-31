@@ -5,8 +5,8 @@
 // (step.js supportCellAt: dry steps, shallow entries, shore hops), the
 // liquid volume (liquidcolumn.js ride levels: cruise through a graze,
 // entry into a tall column, surface-to-surface transfer inside one body,
-// deep lateral air exits) and the corner rules (stairs.js stairDiagonal,
-// step.js diagonalSweepFree) — so the planner's graph and the free
+// deep lateral air exits), the one step rule (stepedge.js) and the flat
+// corner rule (step.js diagonalSweepFree) — so the planner's graph and the free
 // stepper can never disagree about whether a step exists. Nav owns only
 // the A* over these edges (costs, tiers, caps); the executor owns the
 // non-geometric gates (peers, facing, cooldowns, liquid phases).
@@ -14,9 +14,9 @@
 import { getBlock } from "../core/store.js";
 import { isLiquid } from "../core/blocks.js";
 import {
-  groundBelow, centerHeadroom, aabbIntersectsSolid, supportCellAt, supportSurfacesAt,
-  liquidSurface, diagonalSweepFree, diagSweepSupportOk, stairStepEdge, shoreHopFromCell,
-  wetStepUpOf, wetDropOf, ceilingBandBlocked, sameLevelStanceAt,
+  groundBelow, centerHeadroom, aabbIntersectsSolid, supportCellAt,
+  liquidSurface, diagonalSweepFree, diagSweepSupportOk,
+  wetStepUpOf, wetDropOf,
 } from "./step.js";
 import {
   liquidLandingBelow, liquidRideLevelFor, liquidSurfaceTopAt,
@@ -24,14 +24,10 @@ import {
 } from "./liquidcolumn.js";
 import { mobCanFloat } from "./registry.js";
 import { floatTargetY } from "./livestock.js";
-import { stairDiagonal } from "./stairs.js";
+import { DIRS8, stancesInto } from "./stepedge.js";
 
-// 8-way neighbour order: cardinals first, then diagonals — fixed, so two
-// plans over the same world always return the same path.
-export const DIRS8 = [
-  [1, 0], [-1, 0], [0, 1], [0, -1],
-  [1, 1], [1, -1], [-1, 1], [-1, -1],
-];
+// 8-way neighbour order (stepedge.js DIRS8): cardinals first, then diagonals
+// — fixed, so two plans over the same world always return the same path.
 // Edge costs are the executed walk length (neighborEdges): a clear
 // stair diagonal crosses the shared corner straight at √2, a corner
 // crossing walks centre -> via -> landing centre around the core and
@@ -110,24 +106,18 @@ export function stanceEdge(ctx, from, x, z) {
   const up = from.wet ? wetStepUpOf(mob) : (mob.stepUp ?? 0);
   const fromCell = stanceCellOf(from);
 
-  // Datum support: the commit rule (dry window, shore hop onto a bank at
-  // the surface, shallow wet entry / stepped surface within the window).
+  // Dry support: the one step rule (stepedge.js) from a dry stance; from the
+  // water, a bank within the wet window with both columns clear for the hop.
+  // The nearest stance is the edge; the others ride along (neighborEdges).
+  const dry = stancesInto(smob, { x: from.x, y: fromCell, z: from.z, wet: from.wet }, x, z, up, from.wet ? wetDropOf(mob) : mob.maxDrop ?? 1)
+    .filter((s) => !ctx.walkable || ctx.walkable(x, s.y, z));
+  if (dry.length) {
+    const [s] = dry;
+    return { y: s.y, wet: false, surface: null, kind: "support", via: s.via, others: dry.slice(1) };
+  }
   const sup = supportCellAt(smob, cx, cz, fromCell, up, from.wet ? wetDropOf(mob) : null);
+  if (sup?.dry) return null; // it holds the body, but the step onto it does not
   if (sup) {
-    if (sup.dry) {
-      // The one stair edge (step.js): the datum support above must
-      // also read as a legal stair edge in the shared window — the
-      // same predicate the yellow scan walks, so plan and commit
-      // agree on every dry step up or down.
-      if (!stairStepEdge(smob, fromCell, x, z, sup.cell, { up })) return null;
-      // Ceiling-band rule (step.js ceilingBandBlocked): a climb whose
-      // swept band crosses a lid segment that does not follow onto
-      // the landing column does not exist (a casquette over a roof
-      // strip at any clearance); stepped tunnels keep their edges.
-      if (ceilingBandBlocked(from.x, from.z, fromCell, x, z, sup.cell, smob.h)) return null;
-      if (ctx.walkable && !ctx.walkable(x, sup.cell, z)) return null;
-      return { y: sup.cell, wet: false, surface: null, kind: "support" };
-    }
     return { y: sup.y, wet: true, surface: sup.surface, ...(sup.lidded === true ? { lidded: true } : {}), kind: "support" };
   }
 
@@ -185,86 +175,35 @@ export function stanceEdge(ctx, from, x, z) {
   return null;
 }
 
-// Every edge out of a stance: the 8 neighbouring cells through
-// stanceEdge, with the shared corner law — a dry level-changing diagonal
-// reads stairDiagonal (the step scan's rule, core crossing included); a
-// flat diagonal is free only when both corners walk dry AT the takeoff
-// level (axis-separated) or the body sweeps the shared corner clear
-// (diagonalSweepFree), never through a pinch between diagonal blocks;
-// wet or level-changing wet diagonals keep the existence rule (both
-// orthogonal edges must exist — the float drive grazes banks by contact
-// slide, so a wet corner never needs the sweep). One exception: a flat
-// dry diagonal whose BOTH corners fail the datum stance is a SEAM edge
-// (two surfaces touching at the corner point — onewide.js seamAt): the
-// orthogonal stances need not exist at all, sampled support at the
-// shared corner point (diagSweepSupportOk) gates it instead, exactly
-// the passage the seam lane executes.
+// Every edge out of a stance: the 8 neighbouring cells through stanceEdge,
+// one edge per dry stance the column holds (a block-top goal over a floor
+// stays reachable). Corners: a dry step carries its own corner rule
+// (stepedge.js: straight, or `via` around a post); a flat diagonal is free
+// when both corners walk dry AT the takeoff level or the body sweeps the
+// shared corner clear (diagonalSweepFree), never through a pinch; wet
+// diagonals keep the existence rule (both orthogonal edges must exist — the
+// float drive grazes banks by contact slide). One exception: a flat dry
+// diagonal whose BOTH corners fail the datum stance is a SEAM edge (two
+// surfaces touching at the corner point — onewide.js seamAt): sampled
+// support at the shared corner point (diagSweepSupportOk) gates it instead,
+// exactly the passage the seam lane executes.
 export function neighborEdges(ctx, node) {
   const out = [];
-  const mob = ctx.mob;
-  // Multi-surface edges read the same smob/up pair stanceEdge decides
-  // with (planner capabilities are authoritative over the registry read).
-  const canFloat = ctx.canFloat ?? mobCanFloat(mob);
-  const smob = ctx.canFloat != null && canFloat !== mobCanFloat(mob)
-    ? { ...mob, floatCapable: canFloat }
-    : mob;
-  const up = node.wet ? wetStepUpOf(mob) : (mob.stepUp ?? 0);
   for (const [dx, dz] of DIRS8) {
     const tx = node.x + dx, tz = node.z + dz;
     const to = stanceEdge(ctx, node, tx, tz);
     if (!to) continue;
-    // One edge per fitting dry surface in the column, datum-first surface
-    // as the primary (its walk-under route stays preferred — extras carry
-    // an epsilon penalty); the extras make a block-top goal reachable
-    // when a datum-fitting floor under a floating block would otherwise
-    // shadow the top surface the goal stands on.
     const tos = [to];
-    if (!node.wet && !to.wet && to.kind === "support") {
-      const fromCell = stanceCellOf(node);
-      for (const g of supportSurfacesAt(smob, tx + 0.5, tz + 0.5, fromCell, up, null)) {
-        if (g === to.y) continue;
-        if (!stairStepEdge(smob, fromCell, tx, tz, g, { up })) continue;
-        // Same ceiling-band rule as the primary edge above.
-        if (ceilingBandBlocked(node.x, node.z, fromCell, tx, tz, g, smob.h)) continue;
-        if (ctx.walkable && !ctx.walkable(tx, g, tz)) continue;
-        // An extra surface ABOVE the stance that continues sideways at
-        // the same level is a tread of a run (a restamped spiral plate
-        // overhead): the datum route reaches it tread by tread, and a
-        // direct edge would dock a hop through the stack. Only an
-        // ISOLATED top needs the upward extra edge — the one shared
-        // isolation read (step.js sameLevelStanceAt, also the step
-        // scan's pad rule). Downward extras stay: descending to a
-        // lower run the primary missed (a ceiling top fitting first
-        // in the column) is the only way down.
-        if (g > fromCell && sameLevelStanceAt(smob, tx, tz, g)) continue;
-        // An upward extra edge must be flyable onto ITS surface from
-        // the canonical takeoff pose: surface existence alone plans
-        // shortcuts over intermediate treads stacked in the same
-        // column (a dy4 over the dy2 tread below the goal) that no
-        // arc can fly — the dock refuses them forever and the plan
-        // stalls on an edge that never executes. Judge the edge with
-        // the same solver the dock runs, aimed at this surface.
-        if (g > fromCell && !shoreHopFromCell(smob, dx, dz, node.x, node.z,
-          { targetY: g, fromY: fromCell, fromX: node.x + 0.5, fromZ: node.z + 0.5 })) continue;
-        tos.push({ y: g, wet: false, surface: null, kind: "support", extraSurface: true });
-      }
+    // The other stances cost an epsilon more: the nearest route wins ties.
+    if (!node.wet) for (const s of to.others ?? []) {
+      tos.push({ y: s.y, wet: false, surface: null, kind: "support", via: s.via, extraSurface: true });
     }
     for (const cand of tos) {
-      let stair = null;
       let seam = false;
       if (dx && dz) {
         const dryPair = !node.wet && !cand.wet;
-        // Dry level-changing diagonals: the ground walk reads the step
-        // scan's stairDiagonal (core crossing included) — for EVERY
-        // mover, float-capable included: both nodes are dry, and the
-        // ground drive (the yellow/nav hop arc) executes the same
-        // crossing point the scan validates. Wet level-changing
-        // diagonals keep the existence rule below — their drive
-        // resolves corners by contact slide at the ride level.
-        if (dryPair && cand.y !== node.y) {
-          stair = stairDiagonal(ctx.mob, node.x, node.z, dx, dz, node.y);
-          if (!stair) continue;
-        } else {
+        // A dry step already carries the corner rule (stepEdge).
+        if (!(dryPair && cand.y !== node.y)) {
           const ox = stanceEdge(ctx, node, node.x + dx, node.z);
           const oz = stanceEdge(ctx, node, node.x, node.z + dz);
           // Wet diagonals keep the orthogonal-existence rule (contact
@@ -300,10 +239,10 @@ export function neighborEdges(ctx, node) {
       let segLen = 1;
       if (dx && dz) {
         segLen = Math.SQRT2;
-        if (stair?.via) {
+        if (cand.via) {
           const fx = node.x + 0.5, fz = node.z + 0.5;
-          segLen = Math.hypot(stair.via.x - fx, stair.via.z - fz)
-            + Math.hypot(node.x + dx + 0.5 - stair.via.x, node.z + dz + 0.5 - stair.via.z);
+          segLen = Math.hypot(cand.via.x - fx, cand.via.z - fz)
+            + Math.hypot(node.x + dx + 0.5 - cand.via.x, node.z + dz + 0.5 - cand.via.z);
         }
       }
       out.push({

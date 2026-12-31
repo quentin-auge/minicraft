@@ -151,7 +151,7 @@ function liddedColumn({ lid = null, pillar = null, pillarTop = 10, n = 16 }) {
       beforeTick() {
         mobs.forEach((m, i) => {
           const g = goals[i];
-          if (m.target === g || m._detour) return;
+          if (m.target === g || m._detour || m.roam?.step || m.hop) return; // a step under way ends first
           m.target = g; m.wanderT = NO_EXPIRY;
           const h = Math.atan2(g.x - m.pos.x, g.z - m.pos.z);
           m.roam = { mode: "commit", heading: h, target: g, tgt: g, t: 0, span: 99, runT: 0 };
@@ -199,7 +199,7 @@ export function shuttle(mobs, goals, swap) {
       mobs.forEach((m, i) => {
         if (m._liquidShuttle) return;
         const g = goals[i];
-        if (m.target === g || m._detour) return;
+        if (m.target === g || m._detour || m.roam?.step || m.hop) return; // a step under way ends first
         m.target = g; m.wanderT = NO_EXPIRY;
         const h = Math.atan2(g.x - m.pos.x, g.z - m.pos.z);
         m.roam = { mode: "commit", heading: h, target: g, tgt: g, t: 0, span: 99, runT: 0 };

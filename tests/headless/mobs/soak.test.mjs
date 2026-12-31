@@ -1445,6 +1445,9 @@ if (roof.h > 1) {
   assert.equal(soakPending("over").length, 1, "nofit: the block stays pending");
   assert.equal(variantAt(0, 1, 0), "wet_water", "nofit: the block stays soaked");
   setBlock(-1, 2, 0, AIR); // roof off: the west stance fits again
+  // A body taller than the gap was pushed out on top of the 2-high ring, a
+  // drop it may not take: put it back in front.
+  roof.pos.x = -1.5; roof.pos.y = 1; roof.pos.z = 0.5; roof.fallFrom = 1; roof.roam = null; roof.target = null;
   for (let t = 0; t < 600 && !roof._soakQueue?.length; t++) stepAll([roof]);
   assert.ok(roof._soakQueue?.length === 1, "nofit: removing the roof reopens the stance");
 } else {

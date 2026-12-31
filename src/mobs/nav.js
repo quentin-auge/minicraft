@@ -30,11 +30,11 @@ import { isLiquid } from "../core/blocks.js";
 import { mobXZLimit } from "../world/level.js";
 import {
   groundBelow, windowGroundAt, centerHeadroom, aabbIntersectsSolid, hasSupport, liquidSurface,
-  NO_EXPIRY, commitStanceCellY, effStepUp, segmentWalkable, dropLane, diagSweepSupportOk, shoreHopFromCell,
+  NO_EXPIRY, commitStanceCellY, effStepUp, segmentWalkable, dropLane, diagSweepSupportOk,
 } from "./step.js";
 import { dirVec, normYaw } from "./corridor.js";
 import { peerYOverlap } from "./collide.js";
-import { cornerCrossing, VIA_LEAVE_DROP, VIA_REACH_DIST } from "./stairs.js";
+import { stepEdge } from "./stepedge.js";
 import { ARRIVE_D, ALIGN_T, INTENT_ALIGN_TOL, STAIR_AXIS_TOL, stairAimYaw, stairLat } from "./roam.js";
 import { mobType } from "./registry.js";
 import { neighborEdges, stanceEdge, floatStartStance } from "./moves.js";
@@ -1616,7 +1616,7 @@ function flightEdgeAt(nav, mob, j) {
   const dx = b.x - a.x, dz = b.z - a.z;
   if (Math.abs(dx) > 1 || Math.abs(dz) > 1 || (!dx && !dz)) return null;
   if (b.y === a.y) return null;
-  const via = dx && dz ? cornerCrossing(mob, a.x, a.z, dx, dz, a.y, b.x, b.z) : null;
+  const via = stepEdge(mob, a, b)?.via ?? null;
   return {
     j, from: a, to: b, sign: Math.sign(b.y - a.y),
     heading: Math.atan2(dx, dz),
@@ -1671,12 +1671,14 @@ function nextMarch(nav, mob, fl) {
     }
   }
   if (!point) return null;
-  const prev = nav.path[cellJ - 1];
-  const dx = cell.x - prev.x, dz = cell.z - prev.z;
-  const via = dx && dz ? cornerCrossing(mob, prev.x, prev.z, dx, dz, prev.y, cell.x, cell.z) : null;
+  // The march is a step like any other when the axis runs cell to cell; where
+  // the plan weaves off it, the dock reads the plan's own cells instead.
+  const to = { x: Math.floor(point.x), y: want, z: Math.floor(point.z) };
+  const lip = { x: to.x - Math.round(dirX), y: fl.level, z: to.z - Math.round(dirZ) };
+  const step = stepEdge(mob, lip, to);
   fl.planJ = cellJ;
   fl.marchAlong = pointAlong;
-  return { point, level: want, viaY: fl.level, via, cell };
+  return { point, level: want, viaY: fl.level, via: step?.via ?? null, cell, step: step && { lip, cell: to, ...step } };
 }
 
 // Build the flight issuing at plan index j0 (a level edge): axis and
@@ -1690,7 +1692,10 @@ function buildFlight(nav, mob, j0) {
     ref: first.land, level: first.viaY, planJ: j0 + 1, marchAlong: 0,
     march: null, fromCell: first.from, fresh: true,
   };
-  fl.march = { point: first.land, level: first.landY, viaY: first.viaY, via: first.via, cell: first.to };
+  fl.march = {
+    point: first.land, level: first.landY, viaY: first.viaY, via: first.via, cell: first.to,
+    step: { lip: first.from, cell: first.to, dy: first.landY - first.viaY, via: first.via },
+  };
   return fl;
 }
 
@@ -1731,6 +1736,21 @@ function publishNavCommit(mob, tx, tz, extra = {}) {
   const rot = mob.roam?.nav === true ? (mob.roam.rot ?? 0) : 0;
   mob.roam = { mode: "commit", heading, target, tgt: target, t: 0, span: NO_EXPIRY, runT: 0, nav: true, rot, ...extra };
   return true;
+}
+
+// Does the step turn away from the direction the mob still has to walk to
+// reach its takeoff cell?
+function doublesBack(mob, e) {
+  const wx = e.from.x + 0.5 - mob.pos.x, wz = e.from.z + 0.5 - mob.pos.z;
+  return wx * (e.to.x - e.from.x) + wz * (e.to.z - e.from.z) < 0;
+}
+
+// Walk onto a takeoff cell before a step around a corner. The plan's own
+// direction already bends past it there, so the rails are told this one.
+function walkOnto(mob, cell) {
+  const dx = cell.x + 0.5 - mob.pos.x, dz = cell.z + 0.5 - mob.pos.z, d = Math.hypot(dx, dz);
+  if (d > 1e-3) mob.nav.plan = { x: dx / d, z: dz / d };
+  return publishNavCommit(mob, cell.x + 0.5, cell.z + 0.5);
 }
 
 // The path-cell index `nav.index` (a point index on the planned line,
@@ -1947,26 +1967,17 @@ export function navCommit(mob) {
           && segmentWalkable(mob, mob.pos.x, mob.pos.z, viaPt.x, viaPt.z);
         if (onTakeoff || early) {
           const built = buildFlight(nav, mob, j);
-          // The planner's cell graph believes the march hop; the shore
-          // validator owns the arc. Dy1 marches walk and keep the
-          // cell-level read; a dy>=2 march hop must validate. A casquette over the takeoff cell
-          // blocks the arc the graph cannot see — latching the flight
-          // anyway would drop the corridor lane every tick (below) and
-          // grind the wall until the watchdog. An invalid march never
-          // latches: ordinary pursuit + the servo corridor carry the
-          // mob to a cell whose hop validates, and the replan follows.
-          if (built && ((built.march.level - built.march.viaY) < 2 || shoreHopFromCell(mob, Math.sin(built.axisYaw), Math.cos(built.axisYaw), built.fromCell.x, built.fromCell.z))) {
+          if (built) {
             fl = built;
             nav._flight = fl;
             if (mob.lane != null
               && Math.abs(normYaw(mob.lane.axis - fl.axisYaw)) > 0.35) dropLane(mob);
           }
-        } else if (e.via && stanceY === e.viaY && supportedHere) {
-          // A core crossing must start from its tread: hold in place at
-          // the takeoff level instead of letting pursuit walk the body
-          // into the corner beside it. Everywhere else the pursuit
-          // below owns the approach.
-          return publishNavCommit(mob, mob.pos.x, mob.pos.z, { heading: mob.yaw, hold: true });
+        } else if (stanceY === e.viaY && supportedHere && (e.via || doublesBack(mob, e))) {
+          // A step around a corner, or one that turns back on the way to it,
+          // is taken from its own tread: walk onto it first, not along the
+          // pursuit arc that already bends past it.
+          return walkOnto(mob, e.from);
         }
       }
       break;
@@ -2015,16 +2026,13 @@ export function navCommit(mob) {
     return publishNavCommit(mob, tx, tz);
   }
 
-  // Drive the head march, iso yellow: a via crossing walks its crossing
-  // point first (the switch to the landing is updateStepVia's read,
-  // shared), a clear march drives the flight axis to the march point
-  // in the oblique vector move (driveLockedStair).
+  // Drive the head march, iso yellow: the flight axis to the march point in
+  // the oblique vector move (driveLockedStair). A step around a corner is
+  // hopped from its tread: walk there and wait for the dock (mover.js).
   const e = fl.march;
-  const viaDone = !e.via || mob.pos.y < e.viaY - VIA_LEAVE_DROP
-    || Math.hypot(e.via.x - mob.pos.x, e.via.z - mob.pos.z) < VIA_REACH_DIST;
-  if (e.via && !viaDone) {
-    return publishNavCommit(mob, e.via.x, e.via.z,
-      { via: { x: e.via.x, z: e.via.z }, land: e.point, viaY: e.viaY, landY: e.level, cross: true });
+  if (e.via) {
+    const f = fl.fromCell, on = standingAt(f, fl.level);
+    return on ? publishNavCommit(mob, mob.pos.x, mob.pos.z, { heading: fl.axisYaw, hold: true, cross: true }) : walkOnto(mob, f);
   }
   const onTakeoffLevel = standingAt(fl.fromCell, fl.level);
   return publishNavCommit(mob, e.point.x, e.point.z,

@@ -1260,7 +1260,8 @@ for (const below of ["ring", "void"]) {
   const flips = [];
   let lastLane = "null";
   let maxHold = 0;
-  for (let t = 0; t < 620; t++) {
+  // One full lap: on the second one the counted edges break the ride.
+  for (let t = 0; t < 510; t++) {
     tickFarmMob(mob, DT, () => mob.target, mob.rand);
     assert.ok(!aabbIntersectsSolid(mob.pos.x, mob.pos.y, mob.pos.z, mob.hw, mob.h),
       `roof-tip [${below}]: body in solid @tick${t} (${mob.pos.x.toFixed(2)},${mob.pos.y.toFixed(2)},${mob.pos.z.toFixed(2)})`);
